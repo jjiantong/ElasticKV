@@ -19,8 +19,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
 from vllm.logger import init_logger
 from vllm.plugins import STAT_LOGGER_PLUGINS_GROUP, load_plugins_by_group
 from vllm.v1.engine import FinishReason
-from vllm.v1.metrics.perf import PerfMetricsLogging
 from vllm.v1.metrics.prometheus import unregister_vllm_metrics
+from vllm.v1.metrics.perf import PerfMetricsLogging
 from vllm.v1.metrics.stats import (
     CachingMetrics,
     IterationStats,
@@ -407,6 +407,9 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
         self.kv_cache_metrics_enabled = (
             vllm_config.observability_config.kv_cache_metrics
         )
+        self._last_benchmark_counters: dict[int, SchedulerStats] = {
+            idx: SchedulerStats() for idx in engine_indexes
+        }
 
         labelnames = ["model_name", "engine"]
         model_name = vllm_config.model_config.served_model_name
@@ -579,6 +582,89 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
         )
         self.counter_num_preempted_reqs = make_per_engine(
             counter_num_preempted_reqs, engine_indexes, model_name
+        )
+
+        counter_benchmark_native_preemptions = self._counter_cls(
+            name="vllm:benchmark_native_preemptions",
+            documentation=(
+                "Cumulative number of native scheduler preemptions during serving."
+            ),
+            labelnames=labelnames,
+        )
+        self.counter_benchmark_native_preemptions = make_per_engine(
+            counter_benchmark_native_preemptions, engine_indexes, model_name
+        )
+
+        counter_benchmark_unique_preempted_requests = self._counter_cls(
+            name="vllm:benchmark_unique_preempted_requests",
+            documentation=(
+                "Cumulative number of unique requests that were native-preempted."
+            ),
+            labelnames=labelnames,
+        )
+        self.counter_benchmark_unique_preempted_requests = make_per_engine(
+            counter_benchmark_unique_preempted_requests, engine_indexes, model_name
+        )
+
+        counter_benchmark_steps_with_native_preempt = self._counter_cls(
+            name="vllm:benchmark_steps_with_native_preempt",
+            documentation=(
+                "Cumulative number of scheduler steps with at least one "
+                "native preemption."
+            ),
+            labelnames=labelnames,
+        )
+        self.counter_benchmark_steps_with_native_preempt = make_per_engine(
+            counter_benchmark_steps_with_native_preempt, engine_indexes, model_name
+        )
+
+        counter_benchmark_attention_total_time_ms = self._counter_cls(
+            name="vllm:benchmark_attention_total_time_ms",
+            documentation=(
+                "Cumulative CUDA event attention backend time in milliseconds "
+                "timed in Python."
+            ),
+            labelnames=labelnames,
+        )
+        self.counter_benchmark_attention_total_time_ms = make_per_engine(
+            counter_benchmark_attention_total_time_ms, engine_indexes, model_name
+        )
+
+        counter_benchmark_attention_layer_calls = self._counter_cls(
+            name="vllm:benchmark_attention_layer_calls",
+            documentation=(
+                "Cumulative number of layer-level attention backend calls "
+                "timed in Python."
+            ),
+            labelnames=labelnames,
+        )
+        self.counter_benchmark_attention_layer_calls = make_per_engine(
+            counter_benchmark_attention_layer_calls, engine_indexes, model_name
+        )
+
+        counter_benchmark_model_execution_total_time_ms = self._counter_cls(
+            name="vllm:benchmark_model_execution_total_time_ms",
+            documentation=(
+                "Cumulative CUDA event model execution time in milliseconds "
+                "timed in Python."
+            ),
+            labelnames=labelnames,
+        )
+        self.counter_benchmark_model_execution_total_time_ms = make_per_engine(
+            counter_benchmark_model_execution_total_time_ms,
+            engine_indexes,
+            model_name,
+        )
+
+        counter_benchmark_model_execution_calls = self._counter_cls(
+            name="vllm:benchmark_model_execution_calls",
+            documentation=(
+                "Cumulative number of model execution calls timed in Python."
+            ),
+            labelnames=labelnames,
+        )
+        self.counter_benchmark_model_execution_calls = make_per_engine(
+            counter_benchmark_model_execution_calls, engine_indexes, model_name
         )
 
         counter_prompt_tokens = self._counter_cls(
@@ -1002,6 +1088,76 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                 scheduler_stats.num_waiting_reqs
             )
             self.gauge_kv_cache_usage[engine_idx].set(scheduler_stats.kv_cache_usage)
+
+            last_benchmark = self._last_benchmark_counters[engine_idx]
+            native_preempt_delta = (
+                scheduler_stats.native_preempt_count
+                - last_benchmark.native_preempt_count
+            )
+            unique_preempted_delta = (
+                scheduler_stats.unique_preempted_requests
+                - last_benchmark.unique_preempted_requests
+            )
+            steps_with_preempt_delta = (
+                scheduler_stats.steps_with_native_preempt
+                - last_benchmark.steps_with_native_preempt
+            )
+            attention_total_time_delta = (
+                scheduler_stats.attention_total_time_ms
+                - last_benchmark.attention_total_time_ms
+            )
+            attention_layer_calls_delta = (
+                scheduler_stats.attention_layer_calls
+                - last_benchmark.attention_layer_calls
+            )
+            model_execution_total_time_delta = (
+                scheduler_stats.model_execution_total_time_ms
+                - last_benchmark.model_execution_total_time_ms
+            )
+            model_execution_calls_delta = (
+                scheduler_stats.model_execution_calls
+                - last_benchmark.model_execution_calls
+            )
+
+            if native_preempt_delta > 0:
+                self.counter_benchmark_native_preemptions[engine_idx].inc(
+                    native_preempt_delta
+                )
+            if unique_preempted_delta > 0:
+                self.counter_benchmark_unique_preempted_requests[engine_idx].inc(
+                    unique_preempted_delta
+                )
+            if steps_with_preempt_delta > 0:
+                self.counter_benchmark_steps_with_native_preempt[engine_idx].inc(
+                    steps_with_preempt_delta
+                )
+            if attention_total_time_delta > 0:
+                self.counter_benchmark_attention_total_time_ms[engine_idx].inc(
+                    attention_total_time_delta
+                )
+            if attention_layer_calls_delta > 0:
+                self.counter_benchmark_attention_layer_calls[engine_idx].inc(
+                    attention_layer_calls_delta
+                )
+            if model_execution_total_time_delta > 0:
+                self.counter_benchmark_model_execution_total_time_ms[engine_idx].inc(
+                    model_execution_total_time_delta
+                )
+            if model_execution_calls_delta > 0:
+                self.counter_benchmark_model_execution_calls[engine_idx].inc(
+                    model_execution_calls_delta
+                )
+            self._last_benchmark_counters[engine_idx] = SchedulerStats(
+                native_preempt_count=scheduler_stats.native_preempt_count,
+                unique_preempted_requests=scheduler_stats.unique_preempted_requests,
+                steps_with_native_preempt=scheduler_stats.steps_with_native_preempt,
+                attention_total_time_ms=scheduler_stats.attention_total_time_ms,
+                attention_layer_calls=scheduler_stats.attention_layer_calls,
+                model_execution_total_time_ms=(
+                    scheduler_stats.model_execution_total_time_ms
+                ),
+                model_execution_calls=scheduler_stats.model_execution_calls,
+            )
 
             self.counter_prefix_cache_queries[engine_idx].inc(
                 scheduler_stats.prefix_cache_stats.queries

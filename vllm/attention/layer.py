@@ -43,6 +43,7 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
     SlidingWindowSpec,
 )
+from vllm.v1.metrics.benchmark_stats import time_attention_backend_call
 
 logger = init_logger(__name__)
 
@@ -637,19 +638,25 @@ class MLAAttention(nn.Module, AttentionLayerBase):
 
             if self.attn_backend.accept_output_buffer:
                 output = torch.empty(output_shape, dtype=q.dtype, device=q.device)
-                self.impl.forward(
-                    self,
+                time_attention_backend_call(
                     q,
-                    kv_c_normed,
-                    k_pe,
-                    self_kv_cache,
-                    attn_metadata,
-                    output=output,
+                    lambda: self.impl.forward(
+                        self,
+                        q,
+                        kv_c_normed,
+                        k_pe,
+                        self_kv_cache,
+                        attn_metadata,
+                        output=output,
+                    ),
                 )
                 return output
             else:
-                return self.impl.forward(
-                    self, q, kv_c_normed, k_pe, self_kv_cache, attn_metadata
+                return time_attention_backend_call(
+                    q,
+                    lambda: self.impl.forward(
+                        self, q, kv_c_normed, k_pe, self_kv_cache, attn_metadata
+                    ),
                 )
         else:
             if self.attn_backend.accept_output_buffer:
@@ -795,7 +802,10 @@ def unified_attention(
     layer_name: str,
 ) -> torch.Tensor:
     attn_metadata, self, kv_cache = get_attention_context(layer_name)
-    output = self.impl.forward(self, query, key, value, kv_cache, attn_metadata)
+    output = time_attention_backend_call(
+        query,
+        lambda: self.impl.forward(self, query, key, value, kv_cache, attn_metadata),
+    )
 
     return output
 
@@ -881,17 +891,19 @@ def unified_attention_with_output(
     # attention forward.
     del kv_cache_dummy_dep
     attn_metadata, self, kv_cache = get_attention_context(layer_name)
-
-    self.impl.forward(
-        self,
+    time_attention_backend_call(
         query,
-        key,
-        value,
-        kv_cache,
-        attn_metadata,
-        output=output,
-        output_scale=output_scale,
-        output_block_scale=output_block_scale,
+        lambda: self.impl.forward(
+            self,
+            query,
+            key,
+            value,
+            kv_cache,
+            attn_metadata,
+            output=output,
+            output_scale=output_scale,
+            output_block_scale=output_block_scale,
+        ),
     )
 
 
@@ -924,7 +936,10 @@ def unified_mla_attention(
     layer_name: str,
 ) -> torch.Tensor:
     attn_metadata, self, kv_cache = get_attention_context(layer_name)
-    output = self.impl.forward(self, q, kv_c_normed, k_pe, kv_cache, attn_metadata)
+    output = time_attention_backend_call(
+        q,
+        lambda: self.impl.forward(self, q, kv_c_normed, k_pe, kv_cache, attn_metadata),
+    )
 
     return output
 
@@ -958,16 +973,19 @@ def unified_mla_attention_with_output(
     output_block_scale: torch.Tensor | None = None,
 ) -> None:
     attn_metadata, self, kv_cache = get_attention_context(layer_name)
-    self.impl.forward(
-        self,
+    time_attention_backend_call(
         q,
-        kv_c_normed,
-        k_pe,
-        kv_cache,
-        attn_metadata,
-        output=output,
-        output_scale=output_scale,
-        output_block_scale=output_block_scale,
+        lambda: self.impl.forward(
+            self,
+            q,
+            kv_c_normed,
+            k_pe,
+            kv_cache,
+            attn_metadata,
+            output=output,
+            output_scale=output_scale,
+            output_block_scale=output_block_scale,
+        ),
     )
 
 

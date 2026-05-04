@@ -96,6 +96,13 @@ class Scheduler(SchedulerInterface):
             defaultdict(set) if include_finished_set else None
         )
         self.prev_step_scheduled_req_ids: set[str] = set()
+        self._native_preempt_count = 0
+        self._steps_with_native_preempt = 0
+        self._native_preempted_request_ids: set[str] = set()
+        self._attention_total_time_ms = 0.0
+        self._attention_layer_calls = 0
+        self._model_execution_total_time_ms = 0.0
+        self._model_execution_calls = 0
 
         # Scheduling constraints.
         self.max_num_running_reqs = self.scheduler_config.max_num_seqs
@@ -793,6 +800,13 @@ class Scheduler(SchedulerInterface):
         if skipped_waiting_requests:
             self.waiting.prepend_requests(skipped_waiting_requests)
 
+        if preempted_reqs:
+            self._native_preempt_count += len(preempted_reqs)
+            self._steps_with_native_preempt += 1
+            self._native_preempted_request_ids.update(
+                req.request_id for req in preempted_reqs
+            )
+
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
         assert total_num_scheduled_tokens <= self.max_num_scheduled_tokens
@@ -1235,6 +1249,22 @@ class Scheduler(SchedulerInterface):
         num_nans_in_logits = model_runner_output.num_nans_in_logits
         kv_connector_output = model_runner_output.kv_connector_output
         cudagraph_stats = model_runner_output.cudagraph_stats
+        benchmark_stats = model_runner_output.benchmark_stats
+
+        if benchmark_stats and benchmark_stats.attention_stats is not None:
+            self._attention_total_time_ms += (
+                benchmark_stats.attention_stats.attention_total_time_ms
+            )
+            self._attention_layer_calls += (
+                benchmark_stats.attention_stats.attention_layer_calls
+            )
+        if benchmark_stats and benchmark_stats.model_execution_stats is not None:
+            self._model_execution_total_time_ms += (
+                benchmark_stats.model_execution_stats.model_execution_total_time_ms
+            )
+            self._model_execution_calls += (
+                benchmark_stats.model_execution_stats.model_execution_calls
+            )
 
         perf_stats: PerfStats | None = None
         if self.perf_metrics and self.perf_metrics.is_enabled():
@@ -1799,6 +1829,13 @@ class Scheduler(SchedulerInterface):
             kv_connector_stats=connector_stats_payload,
             cudagraph_stats=cudagraph_stats,
             perf_stats=perf_stats,
+            native_preempt_count=self._native_preempt_count,
+            unique_preempted_requests=len(self._native_preempted_request_ids),
+            steps_with_native_preempt=self._steps_with_native_preempt,
+            attention_total_time_ms=self._attention_total_time_ms,
+            attention_layer_calls=self._attention_layer_calls,
+            model_execution_total_time_ms=self._model_execution_total_time_ms,
+            model_execution_calls=self._model_execution_calls,
         )
 
     def make_spec_decoding_stats(

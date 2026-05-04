@@ -10,6 +10,10 @@ import torch
 
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.metrics.benchmark_stats import (
+    AttentionStatsDelta,
+    ModelExecutionStatsDelta,
+)
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_events import KVConnectorKVEvents
@@ -146,6 +150,12 @@ class ECConnectorOutput:
     finished_recving: set[str] | None = None
 
 
+@dataclass
+class BenchmarkOutputStats:
+    attention_stats: AttentionStatsDelta | None = None
+    model_execution_stats: ModelExecutionStatsDelta | None = None
+
+
 # ModelRunnerOutput is serialized and sent to the scheduler process.
 # This is expensive for torch.Tensor so prefer to use list instead.
 @dataclass
@@ -186,6 +196,8 @@ class ModelRunnerOutput:
 
     # information related to cudagraph execution
     cudagraph_stats: CUDAGraphStat | None = None
+
+    benchmark_stats: BenchmarkOutputStats | None = None
 
 
 # ModelRunnerOutput wrapper for async scheduling.

@@ -189,6 +189,14 @@ class SchedulerStats:
 
     perf_stats: PerfStats | None = None
 
+    native_preempt_count: int = 0
+    unique_preempted_requests: int = 0
+    steps_with_native_preempt: int = 0
+    attention_total_time_ms: float = 0.0
+    attention_layer_calls: int = 0
+    model_execution_total_time_ms: float = 0.0
+    model_execution_calls: int = 0
+
 
 @dataclass
 class RequestStateStats:
