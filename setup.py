@@ -290,6 +290,9 @@ class cmake_build_ext(build_ext):
         other_cmake_args = os.environ.get("CMAKE_ARGS")
         if other_cmake_args:
             cmake_args += other_cmake_args.split()
+        elif os.getenv("VLLM_BUILD_FLASHMLA") is not None:
+            build_flashmla = "ON" if _build_flashmla() else "OFF"
+            cmake_args += [f"-DVLLM_BUILD_FLASHMLA={build_flashmla}"]
 
         subprocess.check_call(
             ["cmake", ext.cmake_lists_dir, *build_tool, *cmake_args],
@@ -821,6 +824,27 @@ def _build_custom_ops() -> bool:
     return _is_cuda() or _is_hip() or _is_cpu()
 
 
+def _is_enabled_option(value: str) -> bool:
+    return value.strip().lower() in ("1", "on", "true", "yes")
+
+
+def _cmake_bool_option_enabled(option_name: str, default: bool = False) -> bool:
+    cmake_args = os.environ.get("CMAKE_ARGS", "")
+    match = re.search(rf"(?:^|\s)-D{re.escape(option_name)}=(\S+)", cmake_args)
+    if match is not None:
+        return _is_enabled_option(match.group(1))
+
+    env_value = os.getenv(option_name)
+    if env_value is None:
+        return default
+
+    return _is_enabled_option(env_value)
+
+
+def _build_flashmla() -> bool:
+    return _cmake_bool_option_enabled("VLLM_BUILD_FLASHMLA", default=False)
+
+
 def get_rocm_version():
     # Get the Rocm version from the ROCM_HOME/bin/librocm-core.so
     # see https://github.com/ROCm/rocm-core/blob/d11f5c20d500f729c393680a01fa902ebf92094b/rocm_version.cpp#L21
@@ -976,16 +1000,26 @@ if _is_cuda():
     ):
         # FA3 requires CUDA 12.3 or later
         ext_modules.append(CMakeExtension(name="vllm.vllm_flash_attn._vllm_fa3_C"))
+    if _build_flashmla():
+        print("FlashMLA build enabled.")
+    else:
+        print(
+            "FlashMLA build disabled by default. "
+            "Set VLLM_BUILD_FLASHMLA=1 or -DVLLM_BUILD_FLASHMLA=ON to enable."
+        )
     if envs.VLLM_USE_PRECOMPILED or (
         CUDA_HOME and get_nvcc_cuda_version() >= Version("12.9")
     ):
         # FlashMLA requires CUDA 12.9 or later
         # Optional since this doesn't get built (produce an .so file) when
         # not targeting a hopper system
-        ext_modules.append(CMakeExtension(name="vllm._flashmla_C", optional=True))
-        ext_modules.append(
-            CMakeExtension(name="vllm._flashmla_extension_C", optional=True)
-        )
+        if _build_flashmla():
+            ext_modules.append(
+                CMakeExtension(name="vllm._flashmla_C", optional=True)
+            )
+            ext_modules.append(
+                CMakeExtension(name="vllm._flashmla_extension_C", optional=True)
+            )
 
 if _build_custom_ops():
     ext_modules.append(CMakeExtension(name="vllm._C"))

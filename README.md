@@ -46,7 +46,10 @@ pip download "vllm==0.15.0" -d _wheels
 VLLM_USE_PRECOMPILED=1 VLLM_PRECOMPILED_WHEEL_LOCATION="$(ls _wheels/vllm-0.15.0-*.whl | head -n 1)" uv pip install --editable . --torch-backend=auto
 ```
 
-## Quick Start (Firt Example)
+> [!WARNING]
+> Prebuilt wheels may include FlashMLA, but source builds disable FlashMLA by default. To enable it, set `VLLM_BUILD_FLASHMLA=1` for pip/uv builds or pass `-DVLLM_BUILD_FLASHMLA=ON` to CMake.
+
+## Quick Start (First Example)
 
 (0) Make sure the `kv-env` environment is activated and your current working directory is `ElasticKV`.`
 

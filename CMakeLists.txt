@@ -15,6 +15,7 @@ project(vllm_extensions LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+option(VLLM_BUILD_FLASHMLA "Build FlashMLA external project and extensions" OFF)
 
 
 # CUDA by default, can be overridden by using -DVLLM_TARGET_DEVICE=... (used by setup.py)
@@ -1124,7 +1125,14 @@ endif()
 
 # For CUDA we also build and ship some external projects.
 if (VLLM_GPU_LANG STREQUAL "CUDA")
-    include(cmake/external_projects/flashmla.cmake)
+    if(VLLM_BUILD_FLASHMLA)
+        message(STATUS "FlashMLA build enabled.")
+        include(cmake/external_projects/flashmla.cmake)
+    else()
+        message(STATUS
+            "FlashMLA build disabled by default. Set VLLM_BUILD_FLASHMLA=1 or "
+            "-DVLLM_BUILD_FLASHMLA=ON to enable.")
+    endif()
     include(cmake/external_projects/qutlass.cmake)
 
     # vllm-flash-attn should be last as it overwrites some CMake functions
