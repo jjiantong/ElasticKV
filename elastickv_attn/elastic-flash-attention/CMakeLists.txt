@@ -128,6 +128,45 @@ list(APPEND VLLM_FA_GPU_FLAGS -DCUTLASS_ENABLE_DIRECT_CUDA_DRIVER_CALL=1)
 # Replace instead of appending, nvcc doesn't like duplicate -O flags.
 string(REPLACE "-O2" "-O3" CMAKE_CUDA_FLAGS_RELWITHDEBINFO "${CMAKE_CUDA_FLAGS_RELWITHDEBINFO}")
 
+# Reuse the CUTLASS prepared by the vLLM build instead of assuming 
+# csrc/cutlass/include exists locally.
+set(ELASTIC_FA_CUTLASS_INCLUDE_DIR "")
+set(_ELASTIC_FA_CUTLASS_CANDIDATES)
+
+if(EXISTS "${vllm-flash-attn_SOURCE_DIR}/csrc/cutlass/include/cutlass/numeric_types.h")
+    list(APPEND _ELASTIC_FA_CUTLASS_CANDIDATES
+        "${vllm-flash-attn_SOURCE_DIR}/csrc/cutlass/include")
+endif()
+
+if(EXISTS "${qutlass_SOURCE_DIR}/qutlass/third_party/cutlass/include/cutlass/numeric_types.h")
+    list(APPEND _ELASTIC_FA_CUTLASS_CANDIDATES
+        "${qutlass_SOURCE_DIR}/qutlass/third_party/cutlass/include")
+endif()
+
+list(APPEND _ELASTIC_FA_CUTLASS_CANDIDATES
+    "${CMAKE_SOURCE_DIR}/.deps/vllm-flash-attn-src/csrc/cutlass/include"
+    "${CMAKE_BINARY_DIR}/_deps/vllm-flash-attn-src/csrc/cutlass/include"
+    "${CMAKE_SOURCE_DIR}/.deps/qutlass-src/third_party/cutlass/include"
+    "${CMAKE_BINARY_DIR}/_deps/qutlass-src/third_party/cutlass/include")
+
+foreach(_CUTLASS_INCLUDE_DIR IN LISTS _ELASTIC_FA_CUTLASS_CANDIDATES)
+    if(EXISTS "${_CUTLASS_INCLUDE_DIR}/cutlass/numeric_types.h")
+        set(ELASTIC_FA_CUTLASS_INCLUDE_DIR "${_CUTLASS_INCLUDE_DIR}")
+        break()
+    endif()
+endforeach()
+
+if(NOT ELASTIC_FA_CUTLASS_INCLUDE_DIR)
+    message(FATAL_ERROR
+        "Elastic FlashAttention could not resolve a CUTLASS include directory "
+        "containing cutlass/numeric_types.h. Checked candidates: "
+        "${_ELASTIC_FA_CUTLASS_CANDIDATES}")
+endif()
+
+message(STATUS
+    "Elastic FlashAttention using CUTLASS headers from "
+    "${ELASTIC_FA_CUTLASS_INCLUDE_DIR}")
+
 #
 # _C extension
 #
@@ -162,7 +201,7 @@ if (FA2_ENABLED)
         csrc/flash_attn
         csrc/flash_attn/src
         csrc/common
-        csrc/cutlass/include)
+        ${ELASTIC_FA_CUTLASS_INCLUDE_DIR})
 
     # custom definitions
     target_compile_definitions(_elastic_fa2_C PRIVATE
@@ -254,7 +293,7 @@ if (FA3_ENABLED AND ${CMAKE_CUDA_COMPILER_VERSION} GREATER_EQUAL 12.0)
     target_include_directories(_elastic_fa3_C PRIVATE
         hopper
         csrc/common
-        csrc/cutlass/include)
+        ${ELASTIC_FA_CUTLASS_INCLUDE_DIR})
 
     # custom definitions
     target_compile_definitions(_elastic_fa3_C PRIVATE
