@@ -375,6 +375,10 @@ class KVConnectorBase_V1(ABC):
         """
         return set()
 
+    def get_elastic_backup_events(self) -> list[Any]:
+        """Return worker-completed ElasticKV CPU backup events, if any."""
+        return []
+
     def shutdown(self):
         """
         Shutdown the connector. This is called when the worker process

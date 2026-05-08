@@ -9,6 +9,12 @@ from vllm import _custom_ops as ops
 from vllm.logger import init_logger
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.v1.attention.backend import AttentionBackend
+from vllm.v1.kv_offload.elastic_cpu_backing import (
+    ElasticCPUBackingManager,
+    ElasticCPUBackingStats,
+    ElasticKVBackupCompletedEvent,
+    reconstruct_full_block_bytes_from_base_refine,
+)
 from vllm.v1.kv_offload.mediums import BlockIDsLoadStoreSpec
 from vllm.v1.kv_offload.worker.worker import (
     OffloadingHandler,
@@ -17,6 +23,16 @@ from vllm.v1.kv_offload.worker.worker import (
 )
 
 logger = init_logger(__name__)
+
+
+def tensor_to_raw_byte_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    """Return a flat CPU uint8 tensor containing the tensor's raw bytes.
+
+    This preserves the original dtype bit pattern and performs no dtype
+    conversion. It is safe for dtypes such as float16 and bfloat16 where
+    `tensor.numpy()` may not be supported directly.
+    """
+    return tensor.contiguous().view(torch.uint8).reshape(-1).cpu().clone()
 
 
 def expand_block_ids(
@@ -186,9 +202,12 @@ class CpuGpuOffloadingHandlers:
         num_cpu_blocks: int,
         gpu_caches: dict[str, torch.Tensor],
         attn_backends: dict[str, type[AttentionBackend]],
+        elastic_cpu_sidecar_capacity_bytes: int | None = None,
     ):
         assert gpu_caches
         assert cpu_block_size % gpu_block_size == 0
+        self.gpu_block_size = gpu_block_size
+        self.cpu_block_size = cpu_block_size
 
         # find kernel block size and determine layout per each gpu tensor
         kernel_block_size: int | None = None
@@ -242,6 +261,10 @@ class CpuGpuOffloadingHandlers:
         cpu_block_size_factor = cpu_block_size // kernel_block_size
         gpu_block_size_factor = gpu_block_size // kernel_block_size
         num_cpu_kernel_blocks = num_cpu_blocks * cpu_block_size_factor
+        self.kernel_block_size = kernel_block_size
+        self.cpu_block_size_factor = cpu_block_size_factor
+        self.gpu_block_size_factor = gpu_block_size_factor
+        self.elastic_cpu_sidecar_capacity_bytes = elastic_cpu_sidecar_capacity_bytes
 
         # allocate cpu tensors
         pin_memory = is_pin_memory_available()
@@ -263,6 +286,8 @@ class CpuGpuOffloadingHandlers:
             gpu_tensors.extend(gpu_tensor.unbind(0) if split_k_and_v else [gpu_tensor])
             cpu_tensors.extend(cpu_tensor.unbind(0) if split_k_and_v else [cpu_tensor])
 
+        self._cpu_tensors = cpu_tensors
+
         self.gpu_to_cpu_handler = SingleDirectionOffloadingHandler(
             src_tensors=gpu_tensors,
             dst_tensors=cpu_tensors,
@@ -276,3 +301,100 @@ class CpuGpuOffloadingHandlers:
             src_block_size_factor=cpu_block_size_factor,
             dst_block_size_factor=gpu_block_size_factor,
         )
+
+        native_block_size_bytes = sum(self.gpu_to_cpu_handler.block_size_in_bytes)
+        self.elastic_cpu_backing_manager = ElasticCPUBackingManager(
+            native_block_size_bytes=native_block_size_bytes,
+            total_capacity_bytes=self.elastic_cpu_sidecar_capacity_bytes,
+        )
+
+    def set_elastic_object_id_namespace(self, namespace: int) -> None:
+        native_block_size_bytes = self.elastic_cpu_backing_manager.native_block_size_bytes
+        self.elastic_cpu_backing_manager = ElasticCPUBackingManager(
+            native_block_size_bytes=native_block_size_bytes,
+            object_id_namespace=namespace,
+            total_capacity_bytes=self.elastic_cpu_sidecar_capacity_bytes,
+        )
+
+    def read_full_block_bytes(
+        self,
+        cpu_block_id: int,
+        cpu_block_sub_index: int = 0,
+    ) -> torch.Tensor:
+        if cpu_block_sub_index < 0:
+            raise ValueError("cpu_block_sub_index must be non-negative")
+        max_sub_index = self.cpu_block_size // self.gpu_block_size
+        if cpu_block_sub_index >= max_sub_index:
+            raise ValueError(
+                "cpu_block_sub_index out of range: "
+                f"{cpu_block_sub_index} >= {max_sub_index}"
+            )
+
+        cpu_kernel_start = (
+            cpu_block_id * self.cpu_block_size_factor
+            + cpu_block_sub_index * self.gpu_block_size_factor
+        )
+        full_block_parts: list[torch.Tensor] = []
+        for tensor in self._cpu_tensors:
+            tensor_slice = tensor.narrow(
+                0, cpu_kernel_start, self.gpu_block_size_factor
+            ).contiguous()
+            raw_bytes = tensor_to_raw_byte_tensor(tensor_slice)
+            full_block_parts.append(raw_bytes)
+
+        return torch.cat(full_block_parts, dim=0)
+
+    def backup_block_to_elastic_cpu(
+        self,
+        request_id: str,
+        logical_block_id_in_req: int,
+        native_block_id: int,
+        cpu_block_id: int,
+        cpu_block_sub_index: int = 0,
+    ) -> ElasticKVBackupCompletedEvent:
+        raw_bytes = self.read_full_block_bytes(
+            cpu_block_id=cpu_block_id,
+            cpu_block_sub_index=cpu_block_sub_index,
+        )
+        base_object_id, refine_object_id = (
+            self.elastic_cpu_backing_manager.store_split_block(
+                raw_bytes=raw_bytes,
+                request_id=request_id,
+                logical_block_id_in_req=logical_block_id_in_req,
+                source_cpu_block_id=cpu_block_id,
+                source_native_block_id=native_block_id,
+            )
+        )
+        return ElasticKVBackupCompletedEvent(
+            request_id=request_id,
+            logical_block_id_in_req=logical_block_id_in_req,
+            native_block_id=native_block_id,
+            base_object_id=base_object_id,
+            refine_object_id=refine_object_id,
+        )
+
+    def verify_round_trip_for_block(
+        self,
+        cpu_block_id: int,
+        cpu_block_sub_index: int = 0,
+    ) -> bool:
+        raw_bytes = self.read_full_block_bytes(cpu_block_id, cpu_block_sub_index)
+        base_obj, refine_obj = self.elastic_cpu_backing_manager.store_split_block(
+            raw_bytes=raw_bytes,
+            request_id="__round_trip__",
+            logical_block_id_in_req=-1,
+            source_cpu_block_id=cpu_block_id,
+            source_native_block_id=-1,
+        )
+        base = self.elastic_cpu_backing_manager.get_object(base_obj)
+        refine = self.elastic_cpu_backing_manager.get_object(refine_obj)
+        assert base is not None and refine is not None
+        reconstructed = reconstruct_full_block_bytes_from_base_refine(
+            base.data, refine.data
+        )
+        self.elastic_cpu_backing_manager.free_object(base_obj)
+        self.elastic_cpu_backing_manager.free_object(refine_obj)
+        return torch.equal(raw_bytes, reconstructed)
+
+    def get_elastic_cpu_backing_stats(self) -> ElasticCPUBackingStats:
+        return self.elastic_cpu_backing_manager.stats()

@@ -68,3 +68,10 @@ class OffloadingSpec(ABC):
             Tuples of (src_type, dst_type, offloading_handler).
         """
         pass
+
+    def get_elastic_cpu_handlers(self):
+        """Return worker-side CPU staging handlers for ElasticKV sidecar backup.
+
+        Specs that do not expose CPU staging buffers should return None.
+        """
+        return None

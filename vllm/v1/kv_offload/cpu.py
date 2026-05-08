@@ -27,6 +27,11 @@ class CPUOffloadingSpec(OffloadingSpec):
             raise Exception(
                 "cpu_bytes_to_use must be specified in kv_connector_extra_config"
             )
+        self.total_cpu_bytes_to_use = int(cpu_bytes_to_use)
+        self.native_cpu_bytes_to_use = self.total_cpu_bytes_to_use // 2
+        self.elastic_sidecar_cpu_bytes_to_use = (
+            self.total_cpu_bytes_to_use - self.native_cpu_bytes_to_use
+        )
 
         # calculate kv_bytes_per_offloaded_block
         assert kv_cache_config is not None
@@ -46,7 +51,7 @@ class CPUOffloadingSpec(OffloadingSpec):
         )
 
         self.num_blocks = (
-            int(cpu_bytes_to_use) // kv_bytes_per_offloaded_block
+            self.native_cpu_bytes_to_use // kv_bytes_per_offloaded_block
             if kv_bytes_per_offloaded_block > 0
             else 0
         )
@@ -102,8 +107,12 @@ class CPUOffloadingSpec(OffloadingSpec):
                 cpu_block_size=self.offloaded_block_size,
                 num_cpu_blocks=self.num_blocks,
                 gpu_caches=kv_caches,
+                elastic_cpu_sidecar_capacity_bytes=self.elastic_sidecar_cpu_bytes_to_use,
             )
 
         assert self._handlers is not None
         yield GPULoadStoreSpec, CPULoadStoreSpec, self._handlers.gpu_to_cpu_handler
         yield CPULoadStoreSpec, GPULoadStoreSpec, self._handlers.cpu_to_gpu_handler
+
+    def get_elastic_cpu_handlers(self) -> CpuGpuOffloadingHandlers | None:
+        return self._handlers

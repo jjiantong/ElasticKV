@@ -60,8 +60,11 @@ class LogicalBlockStateTable:
     def _validate_representation(self, record: LogicalBlockRecord) -> None:
         if record.representation == ElasticBlockRepresentation.NATIVE_FULL:
             assert record.native_block_id is not None
-            assert record.base_object_id is None
-            assert record.refine_object_id is None
+            if record.base_object_id is None or record.refine_object_id is None:
+                assert record.base_object_id is None
+                assert record.refine_object_id is None
+            else:
+                assert record.base_object_id != record.refine_object_id
         elif record.representation == ElasticBlockRepresentation.BASE:
             assert record.native_block_id is None
             assert record.base_object_id is not None
@@ -229,6 +232,54 @@ class LogicalBlockStateTable:
         for logical_block_id in logical_block_ids:
             self.remove_by_id(logical_block_id)
         self.request_to_ids.pop(request_id, None)
+
+    def mark_cpu_backup_completed(
+        self,
+        request_id: str,
+        logical_block_id_in_req: int,
+        native_block_id: int,
+        base_object_id: int,
+        refine_object_id: int,
+    ) -> bool:
+        record = self.get_by_request_block(request_id, logical_block_id_in_req)
+        if record is None:
+            return False
+        if record.native_block_id != native_block_id:
+            raise ValueError(
+                "Native block mismatch while applying CPU backup completion: "
+                f"request_id={request_id}, "
+                f"logical_block_id_in_req={logical_block_id_in_req}, "
+                f"expected_native_block_id={record.native_block_id}, "
+                f"actual_native_block_id={native_block_id}"
+            )
+        if record.base_object_id is not None or record.refine_object_id is not None:
+            if (
+                record.base_object_id == base_object_id
+                and record.refine_object_id == refine_object_id
+            ):
+                record.base_on_cpu = True
+                record.refine_on_cpu = True
+                return True
+            raise ValueError(
+                "Conflicting CPU backup completion event for logical block: "
+                f"request_id={request_id}, "
+                f"logical_block_id_in_req={logical_block_id_in_req}, "
+                f"existing_base_object_id={record.base_object_id}, "
+                f"existing_refine_object_id={record.refine_object_id}, "
+                f"new_base_object_id={base_object_id}, "
+                f"new_refine_object_id={refine_object_id}"
+            )
+
+        self._remove_object_mapping(record.base_object_id, record.logical_block_id)
+        self._remove_object_mapping(record.refine_object_id, record.logical_block_id)
+        self._add_object_mapping(base_object_id, record.logical_block_id)
+        self._add_object_mapping(refine_object_id, record.logical_block_id)
+
+        record.base_object_id = base_object_id
+        record.refine_object_id = refine_object_id
+        record.base_on_cpu = True
+        record.refine_on_cpu = True
+        return True
 
     def stats(self) -> LogicalBlockStateTableStats:
         num_native_full_blocks = 0

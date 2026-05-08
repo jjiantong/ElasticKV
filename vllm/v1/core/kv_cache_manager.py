@@ -13,6 +13,7 @@ from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.kv_cache_interface import CrossAttentionSpec, KVCacheConfig
+from vllm.v1.kv_offload.elastic_cpu_backing import ElasticKVBackupCompletedEvent
 from vllm.v1.metrics.stats import PrefixCacheStats
 from vllm.v1.request import Request
 
@@ -509,6 +510,30 @@ class KVCacheManager:
         """
         self.coordinator.free(request.request_id)
         self.logical_block_state_table.remove_request(request.request_id)
+
+    def apply_elastic_cpu_backup_events(
+        self, events: Sequence[ElasticKVBackupCompletedEvent]
+    ) -> None:
+        for event in events:
+            try:
+                updated = self.logical_block_state_table.mark_cpu_backup_completed(
+                    request_id=event.request_id,
+                    logical_block_id_in_req=event.logical_block_id_in_req,
+                    native_block_id=event.native_block_id,
+                    base_object_id=event.base_object_id,
+                    refine_object_id=event.refine_object_id,
+                )
+            except ValueError as exc:
+                logger.warning("Ignoring invalid ElasticKV backup event: %s", exc)
+                continue
+            if not updated:
+                logger.warning(
+                    "Ignoring ElasticKV backup event for unknown logical block: "
+                    "request_id=%s logical_block_id_in_req=%d native_block_id=%d",
+                    event.request_id,
+                    event.logical_block_id_in_req,
+                    event.native_block_id,
+                )
 
     def remove_skipped_blocks(
         self, request_id: str, total_computed_tokens: int

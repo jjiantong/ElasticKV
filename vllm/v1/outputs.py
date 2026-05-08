@@ -18,9 +18,11 @@ from vllm.v1.metrics.benchmark_stats import (
 if TYPE_CHECKING:
     from vllm.distributed.kv_events import KVConnectorKVEvents
     from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
+    from vllm.v1.kv_offload.elastic_cpu_backing import ElasticKVBackupCompletedEvent
 else:
     KVConnectorStats = object
     KVConnectorKVEvents = object
+    ElasticKVBackupCompletedEvent = object
 
 
 class LogprobsLists(NamedTuple):
@@ -123,6 +125,9 @@ class KVConnectorOutput:
     finished_recving: set[str] | None = None
     kv_connector_stats: KVConnectorStats | None = None
     kv_cache_events: KVConnectorKVEvents | None = None
+    elastic_backup_events: list[ElasticKVBackupCompletedEvent] = field(
+        default_factory=list
+    )
     # IDs of externally computed KV blocks that failed to load.
     # Requests referencing these blocks should be rescheduled to recompute them
     invalid_block_ids: set[int] = field(default_factory=set)
@@ -139,6 +144,7 @@ class KVConnectorOutput:
             and not self.finished_recving
             and not self.kv_connector_stats
             and not self.kv_cache_events
+            and not self.elastic_backup_events
             and not self.invalid_block_ids
         )
 
