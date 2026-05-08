@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections import defaultdict
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import islice
+import time
 from typing import Any
 
 import torch
@@ -25,6 +26,11 @@ from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.kv_offload.abstract import OffloadingManager
+from vllm.v1.kv_offload.elastic_cpu_backup_debug import (
+    ElasticCPUBackupDebugStats,
+    elastic_kv_cpu_backup_debug_enabled,
+    elastic_kv_cpu_backup_debug_log_every,
+)
 from vllm.v1.kv_offload.elastic_cpu_backing import (
     ElasticKVBackupCompletedEvent,
     ElasticKVBackupTarget,
@@ -168,6 +174,13 @@ class OffloadingConnectorScheduler:
         self.offloaded_block_size = spec.offloaded_block_size
         self.block_size_factor = self.offloaded_block_size // self.gpu_block_size
         self.manager: OffloadingManager = spec.get_manager()
+        self.elastic_cpu_backup_debug_stats = (
+            ElasticCPUBackupDebugStats(
+                log_every=elastic_kv_cpu_backup_debug_log_every()
+            )
+            if elastic_kv_cpu_backup_debug_enabled()
+            else None
+        )
 
         self._requests: dict[ReqId, Request] = {}
         # list of GPU block IDs per request
@@ -323,6 +336,10 @@ class OffloadingConnectorScheduler:
     def _get_reqs_to_store(self, scheduler_output: SchedulerOutput):
         reqs_to_store: dict[ReqId, TransferSpec] = {}
         elastic_backup_targets: dict[ReqId, list[ElasticKVBackupTarget]] = {}
+        debug_stats = self.elastic_cpu_backup_debug_stats
+        total_considered = 0
+        total_scheduled = 0
+        reqs_with_targets = 0
         # iterate over both new and cached requests
         for req_id, new_block_id_groups, preempted in yield_req_data(scheduler_output):
             if preempted:
@@ -379,6 +396,10 @@ class OffloadingConnectorScheduler:
                 gpu_block_idx = offloaded_block_idx * self.block_size_factor
                 cpu_block_id = dst_spec.block_ids[len(req_backup_targets) // self.block_size_factor]
                 for i in range(self.block_size_factor):
+                    total_considered += 1
+                    scheduled_time_ns = (
+                        time.perf_counter_ns() if debug_stats is not None else None
+                    )
                     src_block_ids.append(block_ids[gpu_block_idx + i])
                     req_backup_targets.append(
                         ElasticKVBackupTarget(
@@ -387,13 +408,17 @@ class OffloadingConnectorScheduler:
                             native_block_id=block_ids[gpu_block_idx + i],
                             cpu_block_id=int(cpu_block_id),
                             cpu_block_sub_index=i,
+                            scheduled_time_ns=scheduled_time_ns,
                         )
                     )
+                    total_scheduled += 1
             src_spec = GPULoadStoreSpec(src_block_ids)
 
             reqs_to_store[req_id] = (src_spec, dst_spec)
             elastic_backup_targets[req_id] = req_backup_targets
             self._reqs_being_stored[req_id] |= block_hashes_to_store
+            if req_backup_targets:
+                reqs_with_targets += 1
 
             logger.debug(
                 "Request %s offloading %s blocks starting from block #%d",
@@ -402,6 +427,16 @@ class OffloadingConnectorScheduler:
                 start_block_idx,
             )
 
+        if debug_stats is not None:
+            debug_stats.record_scheduler_targets(
+                considered=total_considered,
+                scheduled=total_scheduled,
+                reqs_with_targets=reqs_with_targets,
+            )
+            if debug_stats.should_log_summary(
+                debug_stats.elastic_backup_targets_scheduled
+            ):
+                logger.info(debug_stats.summary_line("scheduler_targets"))
         return reqs_to_store, elastic_backup_targets
 
     def build_connector_meta(
@@ -497,6 +532,13 @@ class OffloadingConnectorWorker:
     def __init__(self, spec: OffloadingSpec):
         self.spec = spec
         self.worker = OffloadingWorker()
+        self.elastic_cpu_backup_debug_stats = (
+            ElasticCPUBackupDebugStats(
+                log_every=elastic_kv_cpu_backup_debug_log_every()
+            )
+            if elastic_kv_cpu_backup_debug_enabled()
+            else None
+        )
         self._elastic_cpu_handlers = None
         self._elastic_backup_enabled = False
 
@@ -609,7 +651,12 @@ class OffloadingConnectorWorker:
     def _complete_elastic_backup_job(self, job: OffloadingJob) -> None:
         if not self._elastic_backup_enabled or self._elastic_cpu_handlers is None:
             return
+        debug_stats = self.elastic_cpu_backup_debug_stats
+        split_bytes = (
+            self._elastic_cpu_handlers.elastic_cpu_backing_manager.native_block_size_bytes
+        )
         for target in job.elastic_backup_targets:
+            split_start_ns = time.perf_counter_ns() if debug_stats is not None else None
             try:
                 event = self._elastic_cpu_handlers.backup_block_to_elastic_cpu(
                     request_id=target.request_id,
@@ -618,7 +665,13 @@ class OffloadingConnectorWorker:
                     cpu_block_id=target.cpu_block_id,
                     cpu_block_sub_index=target.cpu_block_sub_index,
                 )
+            except MemoryError:
+                if debug_stats is not None:
+                    debug_stats.record_worker_capacity_skip()
+                continue
             except Exception:
+                if debug_stats is not None:
+                    debug_stats.record_worker_split_failed()
                 logger.warning(
                     "ElasticKV CPU backup failed for request_id=%s "
                     "logical_block_id_in_req=%d native_block_id=%d",
@@ -628,6 +681,21 @@ class OffloadingConnectorWorker:
                     exc_info=True,
                 )
                 continue
+            split_end_ns = time.perf_counter_ns() if debug_stats is not None else None
+            if debug_stats is not None and split_start_ns is not None and split_end_ns is not None:
+                schedule_to_complete_ns = None
+                if target.scheduled_time_ns is not None:
+                    schedule_to_complete_ns = split_end_ns - target.scheduled_time_ns
+                debug_stats.record_worker_split_success(
+                    split_bytes=split_bytes,
+                    split_time_ns=split_end_ns - split_start_ns,
+                    schedule_to_worker_complete_ns=schedule_to_complete_ns,
+                )
+                event = replace(
+                    event,
+                    scheduled_time_ns=target.scheduled_time_ns,
+                    completed_time_ns=split_end_ns,
+                )
             self._completed_elastic_backup_events.append(event)
 
     def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str], set[str]]:
@@ -672,6 +740,12 @@ class OffloadingConnectorWorker:
                 finished_sending.add(req_id)
                 del self._store_jobs[req_id]
 
+        debug_stats = self.elastic_cpu_backup_debug_stats
+        if (
+            debug_stats is not None
+            and debug_stats.should_log_summary(debug_stats.elastic_backup_events_completed)
+        ):
+            logger.info(debug_stats.summary_line("worker"))
         return finished_sending, finished_recving
 
     def get_elastic_backup_events(self) -> list[ElasticKVBackupCompletedEvent]:

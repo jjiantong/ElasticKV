@@ -201,6 +201,9 @@ class LogicalBlockStateTable:
         logical_block_ids = self.request_to_ids.get(request_id, ())
         return [self.records[logical_block_id] for logical_block_id in logical_block_ids]
 
+    def has_request(self, request_id: str) -> bool:
+        return request_id in self.request_to_ids
+
     def remove_by_id(self, logical_block_id: int) -> None:
         record = self.records.pop(logical_block_id, None)
         if record is None:
@@ -240,10 +243,10 @@ class LogicalBlockStateTable:
         native_block_id: int,
         base_object_id: int,
         refine_object_id: int,
-    ) -> bool:
+    ) -> str:
         record = self.get_by_request_block(request_id, logical_block_id_in_req)
         if record is None:
-            return False
+            return "missing"
         if record.native_block_id != native_block_id:
             raise ValueError(
                 "Native block mismatch while applying CPU backup completion: "
@@ -259,7 +262,7 @@ class LogicalBlockStateTable:
             ):
                 record.base_on_cpu = True
                 record.refine_on_cpu = True
-                return True
+                return "duplicate_idempotent"
             raise ValueError(
                 "Conflicting CPU backup completion event for logical block: "
                 f"request_id={request_id}, "
@@ -279,7 +282,7 @@ class LogicalBlockStateTable:
         record.refine_object_id = refine_object_id
         record.base_on_cpu = True
         record.refine_on_cpu = True
-        return True
+        return "applied"
 
     def stats(self) -> LogicalBlockStateTableStats:
         num_native_full_blocks = 0

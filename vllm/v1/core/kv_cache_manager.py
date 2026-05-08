@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import itertools
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal, overload
@@ -13,6 +14,11 @@ from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.kv_cache_interface import CrossAttentionSpec, KVCacheConfig
+from vllm.v1.kv_offload.elastic_cpu_backup_debug import (
+    ElasticCPUBackupDebugStats,
+    elastic_kv_cpu_backup_debug_enabled,
+    elastic_kv_cpu_backup_debug_log_every,
+)
 from vllm.v1.kv_offload.elastic_cpu_backing import ElasticKVBackupCompletedEvent
 from vllm.v1.metrics.stats import PrefixCacheStats
 from vllm.v1.request import Request
@@ -133,6 +139,14 @@ class KVCacheManager:
         self.block_pool = self.coordinator.block_pool
         self.kv_cache_config = kv_cache_config
         self.logical_block_state_table = LogicalBlockStateTable()
+        self.elastic_cpu_backup_debug_stats = (
+            ElasticCPUBackupDebugStats(
+                log_every=elastic_kv_cpu_backup_debug_log_every()
+            )
+            if elastic_kv_cpu_backup_debug_enabled()
+            else None
+        )
+        self._elastic_cpu_backup_warning_counts: dict[str, int] = {}
         self._logical_block_canonical_group_index = next(
             (
                 i
@@ -152,6 +166,11 @@ class KVCacheManager:
         self.empty_kv_cache_blocks = KVCacheBlocks(
             tuple(() for _ in range(self.num_kv_cache_groups))
         )
+
+    def _should_log_elastic_cpu_backup_warning(self, key: str) -> bool:
+        count = self._elastic_cpu_backup_warning_counts.get(key, 0) + 1
+        self._elastic_cpu_backup_warning_counts[key] = count
+        return count <= 3 or count % 1000 == 0
 
     @property
     def usage(self) -> float:
@@ -514,9 +533,12 @@ class KVCacheManager:
     def apply_elastic_cpu_backup_events(
         self, events: Sequence[ElasticKVBackupCompletedEvent]
     ) -> None:
+        debug_stats = self.elastic_cpu_backup_debug_stats
+        if debug_stats is not None:
+            debug_stats.record_events_received(len(events))
         for event in events:
             try:
-                updated = self.logical_block_state_table.mark_cpu_backup_completed(
+                status = self.logical_block_state_table.mark_cpu_backup_completed(
                     request_id=event.request_id,
                     logical_block_id_in_req=event.logical_block_id_in_req,
                     native_block_id=event.native_block_id,
@@ -524,16 +546,65 @@ class KVCacheManager:
                     refine_object_id=event.refine_object_id,
                 )
             except ValueError as exc:
-                logger.warning("Ignoring invalid ElasticKV backup event: %s", exc)
+                if debug_stats is not None:
+                    exc_text = str(exc)
+                    if "Native block mismatch" in exc_text:
+                        debug_stats.record_event_native_block_mismatch()
+                        if (
+                            debug_stats.should_log_warning("native_block_mismatch")
+                            or self._should_log_elastic_cpu_backup_warning(
+                                "native_block_mismatch"
+                            )
+                        ):
+                            logger.warning(
+                                "ElasticKV CPU backup native block mismatch: %s", exc
+                            )
+                    elif "Conflicting CPU backup completion event" in exc_text:
+                        debug_stats.record_event_conflicting_duplicate()
+                        if (
+                            debug_stats.should_log_warning("conflicting_duplicate")
+                            or self._should_log_elastic_cpu_backup_warning(
+                                "conflicting_duplicate"
+                            )
+                        ):
+                            logger.warning(
+                                "ElasticKV CPU backup conflicting duplicate event: %s",
+                                exc,
+                            )
+                else:
+                    if self._should_log_elastic_cpu_backup_warning("invalid_event"):
+                        logger.warning("Ignoring invalid ElasticKV backup event: %s", exc)
                 continue
-            if not updated:
-                logger.warning(
-                    "Ignoring ElasticKV backup event for unknown logical block: "
-                    "request_id=%s logical_block_id_in_req=%d native_block_id=%d",
-                    event.request_id,
-                    event.logical_block_id_in_req,
-                    event.native_block_id,
-                )
+            if status == "missing":
+                if debug_stats is not None:
+                    if self.logical_block_state_table.has_request(event.request_id):
+                        debug_stats.record_event_unknown_live_block()
+                        if debug_stats.should_log_warning("unknown_live_block"):
+                            logger.warning(
+                                "ElasticKV CPU backup event for live request has "
+                                "missing block: request_id=%s "
+                                "logical_block_id_in_req=%d native_block_id=%d",
+                                event.request_id,
+                                event.logical_block_id_in_req,
+                                event.native_block_id,
+                            )
+                    else:
+                        debug_stats.record_event_dropped_request_finished()
+                continue
+            if status == "duplicate_idempotent":
+                if debug_stats is not None:
+                    debug_stats.record_event_duplicate_idempotent()
+                continue
+            if debug_stats is not None:
+                schedule_to_apply_ns = None
+                if event.scheduled_time_ns is not None:
+                    schedule_to_apply_ns = time.perf_counter_ns() - event.scheduled_time_ns
+                debug_stats.record_event_applied(schedule_to_apply_ns)
+        if (
+            debug_stats is not None
+            and debug_stats.should_log_summary(debug_stats.elastic_backup_events_received)
+        ):
+            logger.info(debug_stats.summary_line("scheduler_apply"))
 
     def remove_skipped_blocks(
         self, request_id: str, total_computed_tokens: int

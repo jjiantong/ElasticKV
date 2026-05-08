@@ -21,6 +21,7 @@ class ElasticKVBackupTarget:
     native_block_id: int
     cpu_block_id: int
     cpu_block_sub_index: int = 0
+    scheduled_time_ns: int | None = None
 
 
 @dataclass(frozen=True)
@@ -30,6 +31,8 @@ class ElasticKVBackupCompletedEvent:
     native_block_id: int
     base_object_id: int
     refine_object_id: int
+    scheduled_time_ns: int | None = None
+    completed_time_ns: int | None = None
 
 
 @dataclass
