@@ -8,10 +8,11 @@ from typing import Literal, overload
 
 from vllm.distributed.kv_events import KVCacheEvent
 from vllm.logger import init_logger
+from vllm.v1.core.elastic_block_state import LogicalBlockStateTable
 from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import CrossAttentionSpec, KVCacheConfig
 from vllm.v1.metrics.stats import PrefixCacheStats
 from vllm.v1.request import Request
 
@@ -130,6 +131,15 @@ class KVCacheManager:
         self.num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
         self.block_pool = self.coordinator.block_pool
         self.kv_cache_config = kv_cache_config
+        self.logical_block_state_table = LogicalBlockStateTable()
+        self._logical_block_canonical_group_index = next(
+            (
+                i
+                for i, kv_cache_group in enumerate(kv_cache_config.kv_cache_groups)
+                if not isinstance(kv_cache_group.kv_cache_spec, CrossAttentionSpec)
+            ),
+            None,
+        )
 
         # Pre-constructed KVCacheBlocks with no blocks, callers should use this
         # via create_kv_cache_blocks instead of creating new ones to avoid GC
@@ -160,6 +170,77 @@ class KVCacheManager:
         stats = self.prefix_cache_stats
         self.prefix_cache_stats = PrefixCacheStats()
         return stats
+
+    def _get_canonical_request_blocks(self, request_id: str) -> list[KVCacheBlock]:
+        if self._logical_block_canonical_group_index is None:
+            return []
+        return self.coordinator.get_blocks(request_id)[
+            self._logical_block_canonical_group_index
+        ]
+
+    def _register_canonical_block_range(
+        self,
+        request_id: str,
+        blocks: Sequence[KVCacheBlock],
+        start_logical_block_id_in_req: int,
+    ) -> None:
+        if self._logical_block_canonical_group_index is None:
+            return
+        for offset, block in enumerate(blocks):
+            if block.is_null:
+                continue
+            logical_block_id_in_req = start_logical_block_id_in_req + offset
+            try:
+                self.logical_block_state_table.register_native_block(
+                    request_id=request_id,
+                    logical_block_id_in_req=logical_block_id_in_req,
+                    native_block_id=block.block_id,
+                )
+            except ValueError as exc:
+                if not self.enable_caching:
+                    raise ValueError(
+                        "Failed to register native logical block with prefix "
+                        "caching disabled: "
+                        f"request_id={request_id}, "
+                        f"logical_block_id_in_req={logical_block_id_in_req}, "
+                        f"native_block_id={block.block_id}"
+                    ) from exc
+                # Prefix-cache hits can legitimately share a native block across
+                # requests. Keep the state table scoped to uniquely-owned native
+                # blocks for now and skip those shared aliases.
+                logger.debug(
+                    "Skipping shared native block registration for request_id=%s "
+                    "logical_block_id_in_req=%d native_block_id=%d",
+                    request_id,
+                    logical_block_id_in_req,
+                    block.block_id,
+                )
+
+    def _sync_existing_logical_blocks(self, request_id: str) -> None:
+        if self._logical_block_canonical_group_index is None:
+            return
+
+        current_blocks = self._get_canonical_request_blocks(request_id)
+        current_native_block_ids = {
+            block_idx: block.block_id
+            for block_idx, block in enumerate(current_blocks)
+            if not block.is_null
+        }
+
+        request_records = self.logical_block_state_table.get_request_records(request_id)
+        for record in request_records:
+            native_block_id = current_native_block_ids.get(record.logical_block_id_in_req)
+            if native_block_id is None:
+                self.logical_block_state_table.remove_by_id(record.logical_block_id)
+                continue
+            if record.native_block_id != native_block_id:
+                self.logical_block_state_table.register_native_block(
+                    request_id=request_id,
+                    logical_block_id_in_req=record.logical_block_id_in_req,
+                    native_block_id=native_block_id,
+                )
+
+        self.logical_block_state_table.check_invariants()
 
     def get_computed_blocks(self, request: Request) -> tuple[KVCacheBlocks, int]:
         """Get the computed (cached) blocks for the request.
@@ -319,9 +400,7 @@ class KVCacheManager:
         # insufficient free blocks.
         # Should call this function before allocating new blocks to reduce
         # the number of evicted blocks.
-        self.coordinator.remove_skipped_blocks(
-            request.request_id, total_computed_tokens
-        )
+        self.remove_skipped_blocks(request.request_id, total_computed_tokens)
 
         num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
             request_id=request.request_id,
@@ -341,6 +420,9 @@ class KVCacheManager:
             new_computed_block_list is not self.empty_kv_cache_blocks.blocks
             or num_external_computed_tokens > 0
         ):
+            canonical_blocks_before_computed = len(
+                self._get_canonical_request_blocks(request.request_id)
+            )
             # Append the new computed blocks to the request blocks until now to
             # avoid the case where the new blocks cannot be allocated.
             self.coordinator.allocate_new_computed_blocks(
@@ -349,6 +431,14 @@ class KVCacheManager:
                 num_local_computed_tokens=num_local_computed_tokens,
                 num_external_computed_tokens=num_external_computed_tokens,
             )
+            canonical_blocks_after_computed = self._get_canonical_request_blocks(
+                request.request_id
+            )
+            self._register_canonical_block_range(
+                request_id=request.request_id,
+                blocks=canonical_blocks_after_computed[canonical_blocks_before_computed:],
+                start_logical_block_id_in_req=canonical_blocks_before_computed,
+            )
 
         new_blocks = self.coordinator.allocate_new_blocks(
             request.request_id,
@@ -356,6 +446,23 @@ class KVCacheManager:
             num_tokens_main_model,
             num_encoder_tokens,
         )
+        canonical_new_blocks = (
+            new_blocks[self._logical_block_canonical_group_index]
+            if self._logical_block_canonical_group_index is not None
+            else []
+        )
+        if canonical_new_blocks:
+            canonical_blocks_after_allocation = self._get_canonical_request_blocks(
+                request.request_id
+            )
+            canonical_start_index = (
+                len(canonical_blocks_after_allocation) - len(canonical_new_blocks)
+            )
+            self._register_canonical_block_range(
+                request_id=request.request_id,
+                blocks=canonical_new_blocks,
+                start_logical_block_id_in_req=canonical_start_index,
+            )
 
         # P/D: delay caching blocks if we have to recv from
         # remote. Update state for locally cached blocks.
@@ -384,6 +491,7 @@ class KVCacheManager:
             request: The request to free the blocks.
         """
         self.coordinator.free(request.request_id)
+        self.logical_block_state_table.remove_request(request.request_id)
 
     def remove_skipped_blocks(
         self, request_id: str, total_computed_tokens: int
@@ -397,6 +505,7 @@ class KVCacheManager:
                 local computed tokens and external computed tokens.
         """
         self.coordinator.remove_skipped_blocks(request_id, total_computed_tokens)
+        self._sync_existing_logical_blocks(request_id)
 
     def evict_blocks(self, block_ids: set[int]) -> None:
         """evict blocks from the prefix cache by their block IDs.
