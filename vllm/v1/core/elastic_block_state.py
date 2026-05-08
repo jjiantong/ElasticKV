@@ -53,6 +53,9 @@ class LogicalBlockStateTable:
         self.native_block_to_id: dict[int, int] = {}
         self.object_to_id: dict[int, int] = {}
         self.next_logical_block_id = 1
+        self.register_native_block_calls = 0
+        self.registered_records = 0
+        self.remove_request_calls = 0
 
     def _validate_representation(self, record: LogicalBlockRecord) -> None:
         if record.representation == ElasticBlockRepresentation.NATIVE_FULL:
@@ -105,6 +108,7 @@ class LogicalBlockStateTable:
         logical_block_id_in_req: int,
         native_block_id: int,
     ) -> LogicalBlockRecord:
+        self.register_native_block_calls += 1
         if logical_block_id_in_req < 0:
             raise ValueError("logical_block_id_in_req must be non-negative")
 
@@ -134,12 +138,11 @@ class LogicalBlockStateTable:
             self.request_block_to_id[key] = logical_block_id
             self.request_to_ids[request_id].add(logical_block_id)
             self.native_block_to_id[native_block_id] = logical_block_id
-            self.check_invariants()
+            self.registered_records += 1
             return record
 
         record = self.records[existing_logical_block_id]
         if record.native_block_id == native_block_id:
-            self.check_invariants()
             return record
 
         if (
@@ -168,7 +171,6 @@ class LogicalBlockStateTable:
         record.in_flight = False
         self.native_block_to_id[native_block_id] = existing_logical_block_id
 
-        self.check_invariants()
         return record
 
     def get_by_id(self, logical_block_id: int) -> LogicalBlockRecord | None:
@@ -220,14 +222,13 @@ class LogicalBlockStateTable:
 
         self._remove_object_mapping(record.base_object_id, logical_block_id)
         self._remove_object_mapping(record.refine_object_id, logical_block_id)
-        self.check_invariants()
 
     def remove_request(self, request_id: str) -> None:
+        self.remove_request_calls += 1
         logical_block_ids = list(self.request_to_ids.get(request_id, ()))
         for logical_block_id in logical_block_ids:
             self.remove_by_id(logical_block_id)
         self.request_to_ids.pop(request_id, None)
-        self.check_invariants()
 
     def stats(self) -> LogicalBlockStateTableStats:
         num_native_full_blocks = 0
@@ -256,6 +257,10 @@ class LogicalBlockStateTable:
         )
 
     def check_invariants(self) -> None:
+        """Validate internal table/index consistency.
+
+        This is an O(n) debug/test-only check. Do not call it in serving hot path.
+        """
         for logical_block_id, record in self.records.items():
             assert record.logical_block_id == logical_block_id
             self._validate_representation(record)

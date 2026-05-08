@@ -140,6 +140,8 @@ class KVCacheManager:
             ),
             None,
         )
+        self.sync_existing_logical_blocks_calls = 0
+        self.sync_scanned_blocks = 0
 
         # Pre-constructed KVCacheBlocks with no blocks, callers should use this
         # via create_kv_cache_blocks instead of creating new ones to avoid GC
@@ -190,14 +192,14 @@ class KVCacheManager:
             if block.is_null:
                 continue
             logical_block_id_in_req = start_logical_block_id_in_req + offset
-            try:
-                self.logical_block_state_table.register_native_block(
-                    request_id=request_id,
-                    logical_block_id_in_req=logical_block_id_in_req,
-                    native_block_id=block.block_id,
-                )
-            except ValueError as exc:
-                if not self.enable_caching:
+            if not self.enable_caching:
+                try:
+                    self.logical_block_state_table.register_native_block(
+                        request_id=request_id,
+                        logical_block_id_in_req=logical_block_id_in_req,
+                        native_block_id=block.block_id,
+                    )
+                except ValueError as exc:
                     raise ValueError(
                         "Failed to register native logical block with prefix "
                         "caching disabled: "
@@ -205,6 +207,14 @@ class KVCacheManager:
                         f"logical_block_id_in_req={logical_block_id_in_req}, "
                         f"native_block_id={block.block_id}"
                     ) from exc
+                continue
+            try:
+                self.logical_block_state_table.register_native_block(
+                    request_id=request_id,
+                    logical_block_id_in_req=logical_block_id_in_req,
+                    native_block_id=block.block_id,
+                )
+            except ValueError:
                 # Prefix-cache hits can legitimately share a native block across
                 # requests. Keep the state table scoped to uniquely-owned native
                 # blocks for now and skip those shared aliases.
@@ -217,10 +227,19 @@ class KVCacheManager:
                 )
 
     def _sync_existing_logical_blocks(self, request_id: str) -> None:
+        """Best-effort resync helper for LogicalBlockStateTable.
+
+        This is an O(number of request blocks / records) helper. Do not call it
+        in the serving hot path. It should only be used for debug,
+        prefix-caching-on paths, or special recovery flows. The default
+        prefix-caching-off ElasticKV serving path should not call it.
+        """
+        self.sync_existing_logical_blocks_calls += 1
         if self._logical_block_canonical_group_index is None:
             return
 
         current_blocks = self._get_canonical_request_blocks(request_id)
+        self.sync_scanned_blocks += len(current_blocks)
         current_native_block_ids = {
             block_idx: block.block_id
             for block_idx, block in enumerate(current_blocks)
@@ -239,8 +258,6 @@ class KVCacheManager:
                     logical_block_id_in_req=record.logical_block_id_in_req,
                     native_block_id=native_block_id,
                 )
-
-        self.logical_block_state_table.check_invariants()
 
     def get_computed_blocks(self, request: Request) -> tuple[KVCacheBlocks, int]:
         """Get the computed (cached) blocks for the request.
@@ -505,7 +522,8 @@ class KVCacheManager:
                 local computed tokens and external computed tokens.
         """
         self.coordinator.remove_skipped_blocks(request_id, total_computed_tokens)
-        self._sync_existing_logical_blocks(request_id)
+        if self.enable_caching:
+            self._sync_existing_logical_blocks(request_id)
 
     def evict_blocks(self, block_ids: set[int]) -> None:
         """evict blocks from the prefix cache by their block IDs.
