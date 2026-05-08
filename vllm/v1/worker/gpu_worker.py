@@ -43,6 +43,11 @@ from vllm.sequence import IntermediateTensors
 from vllm.tasks import SupportedTask
 from vllm.utils.mem_utils import MemorySnapshot, format_gib, memory_profiling
 from vllm.utils.torch_utils import set_random_seed
+from vllm.v1.core.elastic_memory_pool import (
+    ElasticMemoryPool,
+    get_native_block_size_bytes,
+    split_elastic_kv_budget,
+)
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.engine import ReconfigureDistributedRequest, ReconfigureRankType
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
@@ -106,6 +111,7 @@ class Worker(WorkerBase):
             self.profiler = None
 
         self.use_v2_model_runner = envs.VLLM_USE_V2_MODEL_RUNNER
+        self.elastic_memory_pool: ElasticMemoryPool | None = None
 
     def sleep(self, level: int = 1) -> None:
         from vllm.device_allocator.cumem import CuMemAllocator
@@ -297,6 +303,7 @@ class Worker(WorkerBase):
             # still need a profile run which compiles the model for
             # max_num_batched_tokens
             self.model_runner.profile_run()
+            self.available_kv_cache_memory_bytes = int(kv_cache_memory_bytes)
 
             msg = (
                 f"Initial free memory {format_gib(self.init_snapshot.free_memory)} "
@@ -311,7 +318,7 @@ class Worker(WorkerBase):
                 "correspondingly."
             )
             logger.info(msg)
-            return kv_cache_memory_bytes
+            return int(kv_cache_memory_bytes)
 
         # Execute a forward pass with dummy inputs to profile the memory usage
         # of the model.
@@ -392,8 +399,49 @@ class Worker(WorkerBase):
             self.model_runner.update_max_model_len(max_model_len)
         logger.debug("Updated max_model_len to %d", max_model_len)
 
+    def _initialize_elastic_memory_pool(
+        self, kv_cache_config: KVCacheConfig
+    ) -> ElasticMemoryPool | None:
+        if not kv_cache_config.kv_cache_groups:
+            return None
+
+        total_kv_budget_bytes = int(
+            getattr(self, "available_kv_cache_memory_bytes", 0)
+            or self.cache_config.kv_cache_memory_bytes
+            or 0
+        )
+        if total_kv_budget_bytes <= 0:
+            raise ValueError(
+                "ElasticKV memory pool requires a positive total KV budget in bytes"
+            )
+
+        native_block_size_bytes = get_native_block_size_bytes(kv_cache_config)
+        original_num_gpu_blocks = (
+            kv_cache_config.elastic_original_num_gpu_blocks
+            if kv_cache_config.elastic_original_num_gpu_blocks is not None
+            else total_kv_budget_bytes // native_block_size_bytes
+        )
+
+        pool = ElasticMemoryPool(
+            total_capacity_bytes=total_kv_budget_bytes,
+            original_num_gpu_blocks=original_num_gpu_blocks,
+            native_num_gpu_blocks_after_split=kv_cache_config.num_blocks,
+            native_block_size_bytes=native_block_size_bytes,
+        )
+        native_capacity_bytes, elastic_capacity_bytes = split_elastic_kv_budget(
+            total_kv_budget_bytes
+        )
+        assert pool.native_full_region_capacity_bytes == native_capacity_bytes
+        assert pool.elastic_object_region_capacity_bytes == elastic_capacity_bytes
+        return pool
+
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
         """Allocate GPU KV cache with the specified kv_cache_config."""
+
+        self.elastic_memory_pool = self._initialize_elastic_memory_pool(kv_cache_config)
+        if self.elastic_memory_pool is not None:
+            setattr(self.model_runner, "elastic_memory_pool", self.elastic_memory_pool)
+            self.elastic_memory_pool.log_summary(rank=self.rank)
 
         # Init kv cache connector here, because it requires
         # `kv_cache_config`.

@@ -23,7 +23,8 @@ fi
 
 exec vllm serve "$MODEL" \
   --attention-backend "$BACKEND" \
-  --kv-offloading-size 128 \
+  --kv-offloading-size 64 \
   --disable-hybrid-kv-cache-manager \
   --no-enable-prefix-caching \
+  --max-model-len 8192 \
   --kv-cache-memory-bytes 2147483648
