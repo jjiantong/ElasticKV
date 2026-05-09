@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections import deque
+from collections.abc import Sequence
+from dataclasses import dataclass
 
 import numpy as np
 import torch
@@ -13,6 +15,7 @@ from vllm.v1.kv_offload.elastic_cpu_backing import (
     ElasticCPUBackingManager,
     ElasticCPUBackingStats,
     ElasticKVBackupCompletedEvent,
+    ElasticKVBackupTarget,
     reconstruct_full_block_bytes_from_base_refine,
 )
 from vllm.v1.kv_offload.mediums import BlockIDsLoadStoreSpec
@@ -23,6 +26,16 @@ from vllm.v1.kv_offload.worker.worker import (
 )
 
 logger = init_logger(__name__)
+
+
+@dataclass(frozen=True)
+class ElasticBackupBatchResult:
+    completed_targets: list[ElasticKVBackupTarget]
+    events: list[ElasticKVBackupCompletedEvent]
+    batch_groups: int
+    batch_blocks: int
+    single_split_fallback_blocks: int
+    capacity_skipped_blocks: int
 
 
 def tensor_to_raw_byte_tensor(tensor: torch.Tensor) -> torch.Tensor:
@@ -316,6 +329,151 @@ class CpuGpuOffloadingHandlers:
             total_capacity_bytes=self.elastic_cpu_sidecar_capacity_bytes,
         )
 
+    def _get_single_cpu_tensor(self) -> torch.Tensor:
+        if len(self._cpu_tensors) != 1:
+            raise RuntimeError(
+                "ElasticKV batch direct CPU split currently supports exactly one CPU "
+                "staging tensor."
+            )
+        return self._cpu_tensors[0]
+
+    def _validate_cpu_block_sub_index(self, cpu_block_sub_index: int) -> None:
+        if cpu_block_sub_index < 0:
+            raise ValueError("cpu_block_sub_index must be non-negative")
+        max_sub_index = self.cpu_block_size // self.gpu_block_size
+        if cpu_block_sub_index >= max_sub_index:
+            raise ValueError(
+                "cpu_block_sub_index out of range: "
+                f"{cpu_block_sub_index} >= {max_sub_index}"
+            )
+
+    def _get_cpu_kernel_start(
+        self,
+        cpu_block_id: int,
+        cpu_block_sub_index: int = 0,
+    ) -> int:
+        self._validate_cpu_block_sub_index(cpu_block_sub_index)
+        return (
+            cpu_block_id * self.cpu_block_size_factor
+            + cpu_block_sub_index * self.gpu_block_size_factor
+        )
+
+    def _get_cpu_block_slice(
+        self,
+        cpu_block_id: int,
+        cpu_block_sub_index: int = 0,
+    ) -> torch.Tensor:
+        cpu_kernel_start = self._get_cpu_kernel_start(
+            cpu_block_id=cpu_block_id,
+            cpu_block_sub_index=cpu_block_sub_index,
+        )
+        cpu_tensor = self._get_single_cpu_tensor()
+        block_slice = cpu_tensor.narrow(0, cpu_kernel_start, self.gpu_block_size_factor)
+        if not block_slice.is_contiguous():
+            raise RuntimeError(
+                "ElasticKV direct CPU split currently requires a contiguous "
+                "block slice."
+            )
+        return block_slice
+
+    def _get_direct_block_raw_byte_view(
+        self,
+        cpu_block_id: int,
+        cpu_block_sub_index: int = 0,
+    ) -> torch.Tensor:
+        block_slice = self._get_cpu_block_slice(
+            cpu_block_id=cpu_block_id,
+            cpu_block_sub_index=cpu_block_sub_index,
+        )
+        return block_slice.view(torch.uint8).reshape(-1)
+
+    def _iter_batchable_target_groups(
+        self,
+        targets: Sequence[ElasticKVBackupTarget],
+    ) -> list[list[ElasticKVBackupTarget]]:
+        groups: list[list[ElasticKVBackupTarget]] = []
+        current_group: list[ElasticKVBackupTarget] = []
+        prev_kernel_start: int | None = None
+        kernel_step = self.gpu_block_size_factor
+
+        for target in targets:
+            kernel_start = self._get_cpu_kernel_start(
+                target.cpu_block_id,
+                target.cpu_block_sub_index,
+            )
+            if (
+                not current_group
+                or prev_kernel_start is None
+                or kernel_start != prev_kernel_start + kernel_step
+            ):
+                if current_group:
+                    groups.append(current_group)
+                current_group = [target]
+            else:
+                current_group.append(target)
+            prev_kernel_start = kernel_start
+
+        if current_group:
+            groups.append(current_group)
+        return groups
+
+    def _backup_target_group_batch_to_elastic_cpu(
+        self,
+        targets: Sequence[ElasticKVBackupTarget],
+    ) -> list[ElasticKVBackupCompletedEvent]:
+        if not targets:
+            return []
+        if len(targets) == 1:
+            return [
+                self.backup_block_to_elastic_cpu(
+                    request_id=targets[0].request_id,
+                    logical_block_id_in_req=targets[0].logical_block_id_in_req,
+                    native_block_id=targets[0].native_block_id,
+                    cpu_block_id=targets[0].cpu_block_id,
+                    cpu_block_sub_index=targets[0].cpu_block_sub_index,
+                )
+            ]
+
+        start_kernel = self._get_cpu_kernel_start(
+            targets[0].cpu_block_id,
+            targets[0].cpu_block_sub_index,
+        )
+        cpu_tensor = self._get_single_cpu_tensor()
+        block_batch = cpu_tensor.narrow(
+            0,
+            start_kernel,
+            len(targets) * self.gpu_block_size_factor,
+        )
+        if not block_batch.is_contiguous():
+            raise RuntimeError(
+                "ElasticKV batch direct CPU split currently requires a contiguous "
+                "batch block slice."
+            )
+
+        raw_view = block_batch.view(torch.uint8).reshape(
+            len(targets),
+            self.elastic_cpu_backing_manager.native_block_size_bytes,
+        )
+        object_ids = self.elastic_cpu_backing_manager.store_split_block_batch_from_raw_byte_view(
+            raw_bytes=raw_view,
+            request_ids=[target.request_id for target in targets],
+            logical_block_ids_in_req=[
+                target.logical_block_id_in_req for target in targets
+            ],
+            source_cpu_block_ids=[target.cpu_block_id for target in targets],
+            source_native_block_ids=[target.native_block_id for target in targets],
+        )
+        return [
+            ElasticKVBackupCompletedEvent(
+                request_id=target.request_id,
+                logical_block_id_in_req=target.logical_block_id_in_req,
+                native_block_id=target.native_block_id,
+                base_object_id=base_object_id,
+                refine_object_id=refine_object_id,
+            )
+            for target, (base_object_id, refine_object_id) in zip(targets, object_ids)
+        ]
+
     def read_full_block_bytes(
         self,
         cpu_block_id: int,
@@ -352,12 +510,12 @@ class CpuGpuOffloadingHandlers:
         cpu_block_id: int,
         cpu_block_sub_index: int = 0,
     ) -> ElasticKVBackupCompletedEvent:
-        raw_bytes = self.read_full_block_bytes(
+        raw_bytes = self._get_direct_block_raw_byte_view(
             cpu_block_id=cpu_block_id,
             cpu_block_sub_index=cpu_block_sub_index,
         )
         base_object_id, refine_object_id = (
-            self.elastic_cpu_backing_manager.store_split_block(
+            self.elastic_cpu_backing_manager.store_split_block_from_raw_byte_view(
                 raw_bytes=raw_bytes,
                 request_id=request_id,
                 logical_block_id_in_req=logical_block_id_in_req,
@@ -371,6 +529,85 @@ class CpuGpuOffloadingHandlers:
             native_block_id=native_block_id,
             base_object_id=base_object_id,
             refine_object_id=refine_object_id,
+        )
+
+    def backup_blocks_to_elastic_cpu(
+        self,
+        targets: Sequence[ElasticKVBackupTarget],
+    ) -> ElasticBackupBatchResult:
+        self._get_single_cpu_tensor()
+        completed_targets: list[ElasticKVBackupTarget] = []
+        events: list[ElasticKVBackupCompletedEvent] = []
+        batch_groups = 0
+        batch_blocks = 0
+        single_split_fallback_blocks = 0
+        capacity_skipped_blocks = 0
+
+        for target_group in self._iter_batchable_target_groups(targets):
+            if len(target_group) == 1:
+                single_split_fallback_blocks += 1
+                try:
+                    group_events = self._backup_target_group_batch_to_elastic_cpu(
+                        target_group
+                    )
+                except MemoryError:
+                    capacity_skipped_blocks += 1
+                    continue
+                completed_targets.extend(target_group)
+                events.extend(group_events)
+                continue
+
+            try:
+                batch_events = self._backup_target_group_batch_to_elastic_cpu(target_group)
+            except MemoryError:
+                for target in target_group:
+                    single_split_fallback_blocks += 1
+                    try:
+                        event = self.backup_block_to_elastic_cpu(
+                            request_id=target.request_id,
+                            logical_block_id_in_req=target.logical_block_id_in_req,
+                            native_block_id=target.native_block_id,
+                            cpu_block_id=target.cpu_block_id,
+                            cpu_block_sub_index=target.cpu_block_sub_index,
+                        )
+                    except MemoryError:
+                        capacity_skipped_blocks += 1
+                        continue
+                    completed_targets.append(target)
+                    events.append(event)
+                continue
+            except RuntimeError as exc:
+                if "contiguous batch block slice" not in str(exc):
+                    raise
+                for target in target_group:
+                    single_split_fallback_blocks += 1
+                    try:
+                        event = self.backup_block_to_elastic_cpu(
+                            request_id=target.request_id,
+                            logical_block_id_in_req=target.logical_block_id_in_req,
+                            native_block_id=target.native_block_id,
+                            cpu_block_id=target.cpu_block_id,
+                            cpu_block_sub_index=target.cpu_block_sub_index,
+                        )
+                    except MemoryError:
+                        capacity_skipped_blocks += 1
+                        continue
+                    completed_targets.append(target)
+                    events.append(event)
+                continue
+
+            batch_groups += 1
+            batch_blocks += len(target_group)
+            completed_targets.extend(target_group)
+            events.extend(batch_events)
+
+        return ElasticBackupBatchResult(
+            completed_targets=completed_targets,
+            events=events,
+            batch_groups=batch_groups,
+            batch_blocks=batch_blocks,
+            single_split_fallback_blocks=single_split_fallback_blocks,
+            capacity_skipped_blocks=capacity_skipped_blocks,
         )
 
     def verify_round_trip_for_block(

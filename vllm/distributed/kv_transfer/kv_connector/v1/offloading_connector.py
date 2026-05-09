@@ -655,48 +655,56 @@ class OffloadingConnectorWorker:
         split_bytes = (
             self._elastic_cpu_handlers.elastic_cpu_backing_manager.native_block_size_bytes
         )
-        for target in job.elastic_backup_targets:
-            split_start_ns = time.perf_counter_ns() if debug_stats is not None else None
-            try:
-                event = self._elastic_cpu_handlers.backup_block_to_elastic_cpu(
-                    request_id=target.request_id,
-                    logical_block_id_in_req=target.logical_block_id_in_req,
-                    native_block_id=target.native_block_id,
-                    cpu_block_id=target.cpu_block_id,
-                    cpu_block_sub_index=target.cpu_block_sub_index,
-                )
-            except MemoryError:
-                if debug_stats is not None:
-                    debug_stats.record_worker_capacity_skip()
-                continue
-            except Exception:
-                if debug_stats is not None:
-                    debug_stats.record_worker_split_failed()
-                logger.warning(
-                    "ElasticKV CPU backup failed for request_id=%s "
-                    "logical_block_id_in_req=%d native_block_id=%d",
-                    target.request_id,
-                    target.logical_block_id_in_req,
-                    target.native_block_id,
-                    exc_info=True,
-                )
-                continue
-            split_end_ns = time.perf_counter_ns() if debug_stats is not None else None
-            if debug_stats is not None and split_start_ns is not None and split_end_ns is not None:
+        split_start_ns = time.perf_counter_ns() if debug_stats is not None else None
+        try:
+            batch_result = self._elastic_cpu_handlers.backup_blocks_to_elastic_cpu(
+                job.elastic_backup_targets
+            )
+        except Exception:
+            if debug_stats is not None:
+                debug_stats.record_worker_split_failed()
+            logger.warning(
+                "ElasticKV CPU backup batch split failed for %d targets",
+                len(job.elastic_backup_targets),
+                exc_info=True,
+            )
+            return
+
+        split_end_ns = time.perf_counter_ns() if debug_stats is not None else None
+        if debug_stats is not None:
+            for _ in range(batch_result.capacity_skipped_blocks):
+                debug_stats.record_worker_capacity_skip()
+        events = batch_result.events
+        if debug_stats is not None and split_start_ns is not None and split_end_ns is not None:
+            completed_time_ns = split_end_ns
+            updated_events: list[ElasticKVBackupCompletedEvent] = []
+            schedule_to_complete_ns_values: list[int | None] = []
+            for target, event in zip(batch_result.completed_targets, events):
                 schedule_to_complete_ns = None
                 if target.scheduled_time_ns is not None:
-                    schedule_to_complete_ns = split_end_ns - target.scheduled_time_ns
+                    schedule_to_complete_ns = completed_time_ns - target.scheduled_time_ns
+                schedule_to_complete_ns_values.append(schedule_to_complete_ns)
+                updated_events.append(
+                    replace(
+                        event,
+                        scheduled_time_ns=target.scheduled_time_ns,
+                        completed_time_ns=completed_time_ns,
+                    )
+                )
+            if updated_events:
                 debug_stats.record_worker_split_success(
-                    split_bytes=split_bytes,
+                    block_count=len(updated_events),
+                    split_bytes=split_bytes * len(updated_events),
                     split_time_ns=split_end_ns - split_start_ns,
-                    schedule_to_worker_complete_ns=schedule_to_complete_ns,
+                    schedule_to_worker_complete_ns_values=schedule_to_complete_ns_values,
+                    batch_group_count=batch_result.batch_groups,
+                    batch_block_count=batch_result.batch_blocks,
+                    single_fallback_block_count=batch_result.single_split_fallback_blocks,
                 )
-                event = replace(
-                    event,
-                    scheduled_time_ns=target.scheduled_time_ns,
-                    completed_time_ns=split_end_ns,
-                )
-            self._completed_elastic_backup_events.append(event)
+            self._completed_elastic_backup_events.extend(updated_events)
+            return
+
+        self._completed_elastic_backup_events.extend(events)
 
     def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str], set[str]]:
         """

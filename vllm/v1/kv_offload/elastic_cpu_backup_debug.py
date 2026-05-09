@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 
@@ -26,6 +27,9 @@ class ElasticCPUBackupDebugStats:
     elastic_backup_targets_considered: int = 0
     elastic_backup_targets_scheduled: int = 0
     elastic_backup_reqs_with_targets: int = 0
+    elastic_backup_batch_split_groups: int = 0
+    elastic_backup_batch_split_blocks: int = 0
+    elastic_backup_single_split_fallback_blocks: int = 0
     elastic_backup_events_completed: int = 0
     elastic_backup_split_success_count: int = 0
     elastic_backup_split_failed_count: int = 0
@@ -66,18 +70,31 @@ class ElasticCPUBackupDebugStats:
     def record_worker_split_success(
         self,
         *,
+        block_count: int,
         split_bytes: int,
         split_time_ns: int,
-        schedule_to_worker_complete_ns: int | None,
+        schedule_to_worker_complete_ns_values: Sequence[int | None] | None,
+        batch_group_count: int = 0,
+        batch_block_count: int = 0,
+        single_fallback_block_count: int = 0,
     ) -> None:
-        self.elastic_backup_events_completed += 1
-        self.elastic_backup_split_success_count += 1
+        self.elastic_backup_events_completed += block_count
+        self.elastic_backup_split_success_count += block_count
         self.elastic_backup_split_bytes += split_bytes
         self.elastic_backup_split_time_ns_total += split_time_ns
         self.elastic_backup_split_time_ns_max = max(
             self.elastic_backup_split_time_ns_max, split_time_ns
         )
-        if schedule_to_worker_complete_ns is not None:
+        self.elastic_backup_batch_split_groups += batch_group_count
+        self.elastic_backup_batch_split_blocks += batch_block_count
+        self.elastic_backup_single_split_fallback_blocks += (
+            single_fallback_block_count
+        )
+        if schedule_to_worker_complete_ns_values is None:
+            return
+        for schedule_to_worker_complete_ns in schedule_to_worker_complete_ns_values:
+            if schedule_to_worker_complete_ns is None:
+                continue
             self.elastic_backup_schedule_to_worker_complete_count += 1
             self.elastic_backup_schedule_to_worker_complete_ns_total += (
                 schedule_to_worker_complete_ns
@@ -162,11 +179,21 @@ class ElasticCPUBackupDebugStats:
         )
 
     def summary_line(self, component: str) -> str:
+        batch_split_avg_group_size = 0.0
+        if self.elastic_backup_batch_split_groups > 0:
+            batch_split_avg_group_size = (
+                self.elastic_backup_batch_split_blocks
+                / self.elastic_backup_batch_split_groups
+            )
         return (
             f"ElasticKV CPU backup debug [{component}]: "
             f"targets_considered={self.elastic_backup_targets_considered} "
             f"targets_scheduled={self.elastic_backup_targets_scheduled} "
             f"reqs_with_targets={self.elastic_backup_reqs_with_targets} "
+            f"batch_split_groups={self.elastic_backup_batch_split_groups} "
+            f"batch_split_blocks={self.elastic_backup_batch_split_blocks} "
+            f"single_split_fallback_blocks={self.elastic_backup_single_split_fallback_blocks} "
+            f"batch_split_avg_group_size={batch_split_avg_group_size:.3f} "
             f"events_completed={self.elastic_backup_events_completed} "
             f"events_received={self.elastic_backup_events_received} "
             f"events_applied_to_live_record={self.elastic_backup_events_applied_to_live_record} "
