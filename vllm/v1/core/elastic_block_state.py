@@ -30,6 +30,10 @@ class LogicalBlockRecord:
     refine_object_id: int | None = None
     base_on_cpu: bool = False
     refine_on_cpu: bool = False
+    cpu_full_on_cpu: bool = False
+    cpu_full_block_id: int | None = None
+    cpu_full_block_sub_index: int | None = None
+    cpu_full_native_block_id: int | None = None
     in_flight: bool = False
 
 
@@ -65,19 +69,39 @@ class LogicalBlockStateTable:
                 assert record.refine_object_id is None
             else:
                 assert record.base_object_id != record.refine_object_id
+            if record.cpu_full_on_cpu:
+                assert record.cpu_full_block_id is not None
+                assert record.cpu_full_block_sub_index is not None
+                assert record.cpu_full_native_block_id == record.native_block_id
+            else:
+                assert record.cpu_full_block_id is None
+                assert record.cpu_full_block_sub_index is None
+                assert record.cpu_full_native_block_id is None
         elif record.representation == ElasticBlockRepresentation.BASE:
             assert record.native_block_id is None
             assert record.base_object_id is not None
             assert record.refine_object_id is None
+            assert record.cpu_full_on_cpu is False
+            assert record.cpu_full_block_id is None
+            assert record.cpu_full_block_sub_index is None
+            assert record.cpu_full_native_block_id is None
         elif record.representation == ElasticBlockRepresentation.ELASTIC_FULL:
             assert record.native_block_id is None
             assert record.base_object_id is not None
             assert record.refine_object_id is not None
             assert record.base_object_id != record.refine_object_id
+            assert record.cpu_full_on_cpu is False
+            assert record.cpu_full_block_id is None
+            assert record.cpu_full_block_sub_index is None
+            assert record.cpu_full_native_block_id is None
         elif record.representation == ElasticBlockRepresentation.ABSENT:
             assert record.native_block_id is None
             assert record.base_object_id is None
             assert record.refine_object_id is None
+            assert record.cpu_full_on_cpu is False
+            assert record.cpu_full_block_id is None
+            assert record.cpu_full_block_sub_index is None
+            assert record.cpu_full_native_block_id is None
         else:
             raise AssertionError(
                 f"Unknown elastic block representation: {record.representation}"
@@ -171,6 +195,10 @@ class LogicalBlockStateTable:
         record.refine_object_id = None
         record.base_on_cpu = False
         record.refine_on_cpu = False
+        record.cpu_full_on_cpu = False
+        record.cpu_full_block_id = None
+        record.cpu_full_block_sub_index = None
+        record.cpu_full_native_block_id = None
         record.in_flight = False
         self.native_block_to_id[native_block_id] = existing_logical_block_id
 
@@ -236,13 +264,13 @@ class LogicalBlockStateTable:
             self.remove_by_id(logical_block_id)
         self.request_to_ids.pop(request_id, None)
 
-    def mark_cpu_backup_completed(
+    def mark_cpu_full_backup_completed(
         self,
         request_id: str,
         logical_block_id_in_req: int,
         native_block_id: int,
-        base_object_id: int,
-        refine_object_id: int,
+        cpu_block_id: int | None,
+        cpu_block_sub_index: int | None,
     ) -> str:
         record = self.get_by_request_block(request_id, logical_block_id_in_req)
         if record is None:
@@ -255,33 +283,30 @@ class LogicalBlockStateTable:
                 f"expected_native_block_id={record.native_block_id}, "
                 f"actual_native_block_id={native_block_id}"
             )
-        if record.base_object_id is not None or record.refine_object_id is not None:
+        if record.cpu_full_on_cpu:
             if (
-                record.base_object_id == base_object_id
-                and record.refine_object_id == refine_object_id
+                record.cpu_full_block_id == cpu_block_id
+                and record.cpu_full_block_sub_index == cpu_block_sub_index
+                and record.cpu_full_native_block_id == native_block_id
             ):
-                record.base_on_cpu = True
-                record.refine_on_cpu = True
                 return "duplicate_idempotent"
             raise ValueError(
-                "Conflicting CPU backup completion event for logical block: "
+                "Conflicting CPU FULL backup completion event for logical block: "
                 f"request_id={request_id}, "
                 f"logical_block_id_in_req={logical_block_id_in_req}, "
-                f"existing_base_object_id={record.base_object_id}, "
-                f"existing_refine_object_id={record.refine_object_id}, "
-                f"new_base_object_id={base_object_id}, "
-                f"new_refine_object_id={refine_object_id}"
+                f"existing_cpu_block_id={record.cpu_full_block_id}, "
+                f"existing_cpu_block_sub_index={record.cpu_full_block_sub_index}, "
+                f"new_cpu_block_id={cpu_block_id}, "
+                f"new_cpu_block_sub_index={cpu_block_sub_index}"
             )
-
-        self._remove_object_mapping(record.base_object_id, record.logical_block_id)
-        self._remove_object_mapping(record.refine_object_id, record.logical_block_id)
-        self._add_object_mapping(base_object_id, record.logical_block_id)
-        self._add_object_mapping(refine_object_id, record.logical_block_id)
-
-        record.base_object_id = base_object_id
-        record.refine_object_id = refine_object_id
-        record.base_on_cpu = True
-        record.refine_on_cpu = True
+        record.cpu_full_on_cpu = True
+        record.cpu_full_block_id = cpu_block_id
+        record.cpu_full_block_sub_index = cpu_block_sub_index
+        record.cpu_full_native_block_id = native_block_id
+        record.base_on_cpu = False
+        record.refine_on_cpu = False
+        record.base_object_id = None
+        record.refine_object_id = None
         return "applied"
 
     def stats(self) -> LogicalBlockStateTableStats:

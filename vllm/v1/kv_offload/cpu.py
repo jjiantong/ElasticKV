@@ -5,6 +5,7 @@ from collections.abc import Iterator
 import torch
 
 from vllm.config import VllmConfig
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -17,6 +18,8 @@ from vllm.v1.kv_offload.spec import OffloadingSpec
 from vllm.v1.kv_offload.worker.cpu_gpu import CpuGpuOffloadingHandlers
 from vllm.v1.kv_offload.worker.worker import OffloadingHandler
 
+logger = init_logger(__name__)
+
 
 class CPUOffloadingSpec(OffloadingSpec):
     def __init__(self, vllm_config: VllmConfig, kv_cache_config: KVCacheConfig):
@@ -28,9 +31,17 @@ class CPUOffloadingSpec(OffloadingSpec):
                 "cpu_bytes_to_use must be specified in kv_connector_extra_config"
             )
         self.total_cpu_bytes_to_use = int(cpu_bytes_to_use)
-        self.native_cpu_bytes_to_use = self.total_cpu_bytes_to_use // 2
-        self.elastic_sidecar_cpu_bytes_to_use = (
+        self.native_cpu_bytes_to_use = (self.total_cpu_bytes_to_use * 3) // 4
+        self.elastic_reserved_cpu_bytes_to_use = (
             self.total_cpu_bytes_to_use - self.native_cpu_bytes_to_use
+        )
+        logger.info(
+            "ElasticKV CPU offloading budget split: total_cpu_bytes_to_use=%d "
+            "native_cpu_bytes_to_use=%d elastic_reserved_cpu_bytes_to_use=%d "
+            "ratio=3:1",
+            self.total_cpu_bytes_to_use,
+            self.native_cpu_bytes_to_use,
+            self.elastic_reserved_cpu_bytes_to_use,
         )
 
         # calculate kv_bytes_per_offloaded_block
@@ -107,12 +118,8 @@ class CPUOffloadingSpec(OffloadingSpec):
                 cpu_block_size=self.offloaded_block_size,
                 num_cpu_blocks=self.num_blocks,
                 gpu_caches=kv_caches,
-                elastic_cpu_sidecar_capacity_bytes=self.elastic_sidecar_cpu_bytes_to_use,
             )
 
         assert self._handlers is not None
         yield GPULoadStoreSpec, CPULoadStoreSpec, self._handlers.gpu_to_cpu_handler
         yield CPULoadStoreSpec, GPULoadStoreSpec, self._handlers.cpu_to_gpu_handler
-
-    def get_elastic_cpu_handlers(self) -> CpuGpuOffloadingHandlers | None:
-        return self._handlers
