@@ -489,5 +489,3 @@ class KVCacheConfig:
     For models with multiple types of attention, there will be multiple groups,
     see `_get_kv_cache_config_uniform_page_size` for more details.
     """
-    elastic_original_num_gpu_blocks: int | None = None
-    """The original GPU KV block count before the ElasticKV 3:1 split."""

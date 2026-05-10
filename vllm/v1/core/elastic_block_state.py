@@ -8,8 +8,6 @@ from enum import Enum
 
 class ElasticBlockRepresentation(str, Enum):
     NATIVE_FULL = "NATIVE_FULL"
-    ELASTIC_FULL = "ELASTIC_FULL"
-    BASE = "BASE"
     ABSENT = "ABSENT"
 
 
@@ -26,8 +24,6 @@ class LogicalBlockRecord:
     logical_block_id_in_req: int
     representation: ElasticBlockRepresentation
     native_block_id: int | None = None
-    base_object_id: int | None = None
-    refine_object_id: int | None = None
     base_on_cpu: bool = False
     refine_on_cpu: bool = False
     cpu_full_on_cpu: bool = False
@@ -42,11 +38,8 @@ class LogicalBlockStateTableStats:
     num_records: int
     num_requests: int
     num_native_full_blocks: int
-    num_elastic_full_blocks: int
-    num_base_blocks: int
     num_absent_blocks: int
     num_native_mappings: int
-    num_object_mappings: int
 
 
 class LogicalBlockStateTable:
@@ -55,7 +48,6 @@ class LogicalBlockStateTable:
         self.request_block_to_id: dict[LogicalBlockKey, int] = {}
         self.request_to_ids: dict[str, set[int]] = defaultdict(set)
         self.native_block_to_id: dict[int, int] = {}
-        self.object_to_id: dict[int, int] = {}
         self.next_logical_block_id = 1
         self.register_native_block_calls = 0
         self.registered_records = 0
@@ -64,11 +56,6 @@ class LogicalBlockStateTable:
     def _validate_representation(self, record: LogicalBlockRecord) -> None:
         if record.representation == ElasticBlockRepresentation.NATIVE_FULL:
             assert record.native_block_id is not None
-            if record.base_object_id is None or record.refine_object_id is None:
-                assert record.base_object_id is None
-                assert record.refine_object_id is None
-            else:
-                assert record.base_object_id != record.refine_object_id
             if record.cpu_full_on_cpu:
                 assert record.cpu_full_block_id is not None
                 assert record.cpu_full_block_sub_index is not None
@@ -77,27 +64,8 @@ class LogicalBlockStateTable:
                 assert record.cpu_full_block_id is None
                 assert record.cpu_full_block_sub_index is None
                 assert record.cpu_full_native_block_id is None
-        elif record.representation == ElasticBlockRepresentation.BASE:
-            assert record.native_block_id is None
-            assert record.base_object_id is not None
-            assert record.refine_object_id is None
-            assert record.cpu_full_on_cpu is False
-            assert record.cpu_full_block_id is None
-            assert record.cpu_full_block_sub_index is None
-            assert record.cpu_full_native_block_id is None
-        elif record.representation == ElasticBlockRepresentation.ELASTIC_FULL:
-            assert record.native_block_id is None
-            assert record.base_object_id is not None
-            assert record.refine_object_id is not None
-            assert record.base_object_id != record.refine_object_id
-            assert record.cpu_full_on_cpu is False
-            assert record.cpu_full_block_id is None
-            assert record.cpu_full_block_sub_index is None
-            assert record.cpu_full_native_block_id is None
         elif record.representation == ElasticBlockRepresentation.ABSENT:
             assert record.native_block_id is None
-            assert record.base_object_id is None
-            assert record.refine_object_id is None
             assert record.cpu_full_on_cpu is False
             assert record.cpu_full_block_id is None
             assert record.cpu_full_block_sub_index is None
@@ -106,28 +74,6 @@ class LogicalBlockStateTable:
             raise AssertionError(
                 f"Unknown elastic block representation: {record.representation}"
             )
-
-    def _add_object_mapping(self, object_id: int, logical_block_id: int) -> None:
-        mapped_logical_block_id = self.object_to_id.get(object_id)
-        if (
-            mapped_logical_block_id is not None
-            and mapped_logical_block_id != logical_block_id
-        ):
-            raise ValueError(
-                "Elastic object is already registered to a different logical block: "
-                f"object_id={object_id}, logical_block_id={mapped_logical_block_id}, "
-                f"new_logical_block_id={logical_block_id}"
-            )
-        self.object_to_id[object_id] = logical_block_id
-
-    def _remove_object_mapping(
-        self, object_id: int | None, logical_block_id: int
-    ) -> None:
-        if object_id is None:
-            return
-        mapped_logical_block_id = self.object_to_id.get(object_id)
-        if mapped_logical_block_id == logical_block_id:
-            del self.object_to_id[object_id]
 
     def register_native_block(
         self,
@@ -186,13 +132,9 @@ class LogicalBlockStateTable:
 
         if record.native_block_id is not None:
             self.native_block_to_id.pop(record.native_block_id, None)
-        self._remove_object_mapping(record.base_object_id, record.logical_block_id)
-        self._remove_object_mapping(record.refine_object_id, record.logical_block_id)
 
         record.representation = ElasticBlockRepresentation.NATIVE_FULL
         record.native_block_id = native_block_id
-        record.base_object_id = None
-        record.refine_object_id = None
         record.base_on_cpu = False
         record.refine_on_cpu = False
         record.cpu_full_on_cpu = False
@@ -254,9 +196,6 @@ class LogicalBlockStateTable:
             if mapped_logical_block_id == logical_block_id:
                 del self.native_block_to_id[record.native_block_id]
 
-        self._remove_object_mapping(record.base_object_id, logical_block_id)
-        self._remove_object_mapping(record.refine_object_id, logical_block_id)
-
     def remove_request(self, request_id: str) -> None:
         self.remove_request_calls += 1
         logical_block_ids = list(self.request_to_ids.get(request_id, ()))
@@ -305,22 +244,14 @@ class LogicalBlockStateTable:
         record.cpu_full_native_block_id = native_block_id
         record.base_on_cpu = False
         record.refine_on_cpu = False
-        record.base_object_id = None
-        record.refine_object_id = None
         return "applied"
 
     def stats(self) -> LogicalBlockStateTableStats:
         num_native_full_blocks = 0
-        num_elastic_full_blocks = 0
-        num_base_blocks = 0
         num_absent_blocks = 0
         for record in self.records.values():
             if record.representation == ElasticBlockRepresentation.NATIVE_FULL:
                 num_native_full_blocks += 1
-            elif record.representation == ElasticBlockRepresentation.ELASTIC_FULL:
-                num_elastic_full_blocks += 1
-            elif record.representation == ElasticBlockRepresentation.BASE:
-                num_base_blocks += 1
             elif record.representation == ElasticBlockRepresentation.ABSENT:
                 num_absent_blocks += 1
 
@@ -328,11 +259,8 @@ class LogicalBlockStateTable:
             num_records=len(self.records),
             num_requests=len(self.request_to_ids),
             num_native_full_blocks=num_native_full_blocks,
-            num_elastic_full_blocks=num_elastic_full_blocks,
-            num_base_blocks=num_base_blocks,
             num_absent_blocks=num_absent_blocks,
             num_native_mappings=len(self.native_block_to_id),
-            num_object_mappings=len(self.object_to_id),
         )
 
     def check_invariants(self) -> None:
@@ -354,11 +282,6 @@ class LogicalBlockStateTable:
             if record.native_block_id is not None:
                 assert self.native_block_to_id.get(record.native_block_id) == logical_block_id
 
-            if record.base_object_id is not None:
-                assert self.object_to_id.get(record.base_object_id) == logical_block_id
-            if record.refine_object_id is not None:
-                assert self.object_to_id.get(record.refine_object_id) == logical_block_id
-
         for key, logical_block_id in self.request_block_to_id.items():
             record = self.records[logical_block_id]
             assert record.request_id == key.request_id
@@ -373,7 +296,3 @@ class LogicalBlockStateTable:
         for native_block_id, logical_block_id in self.native_block_to_id.items():
             record = self.records[logical_block_id]
             assert record.native_block_id == native_block_id
-
-        for object_id, logical_block_id in self.object_to_id.items():
-            record = self.records[logical_block_id]
-            assert object_id in (record.base_object_id, record.refine_object_id)

@@ -60,8 +60,6 @@ def main() -> None:
     assert record.representation == block_mod.ElasticBlockRepresentation.NATIVE_FULL
     assert record.base_on_cpu is False
     assert record.refine_on_cpu is False
-    assert record.base_object_id is None
-    assert record.refine_object_id is None
 
     duplicate_status = table.mark_cpu_full_backup_completed(
         request_id="req-1",
@@ -109,9 +107,10 @@ def main() -> None:
     )
 
     cpu_source = (repo_root / "vllm/v1/kv_offload/cpu.py").read_text()
-    assert "self.native_cpu_bytes_to_use = (self.total_cpu_bytes_to_use * 3) // 4" in cpu_source
-    assert "self.elastic_reserved_cpu_bytes_to_use = (" in cpu_source
-    assert "self.native_cpu_bytes_to_use = self.total_cpu_bytes_to_use // 2" not in cpu_source
+    assert "self.total_cpu_bytes_to_use // kv_bytes_per_offloaded_block" in cpu_source
+    assert "native_cpu_bytes_to_use" not in cpu_source
+    assert "elastic_reserved_cpu_bytes_to_use" not in cpu_source
+    assert "budget split" not in cpu_source
 
     worker_source = (repo_root / "vllm/v1/kv_offload/worker/cpu_gpu.py").read_text()
     assert "split_full_block_bytes_to_base_refine" not in worker_source

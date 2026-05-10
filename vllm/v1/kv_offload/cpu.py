@@ -31,17 +31,9 @@ class CPUOffloadingSpec(OffloadingSpec):
                 "cpu_bytes_to_use must be specified in kv_connector_extra_config"
             )
         self.total_cpu_bytes_to_use = int(cpu_bytes_to_use)
-        self.native_cpu_bytes_to_use = (self.total_cpu_bytes_to_use * 3) // 4
-        self.elastic_reserved_cpu_bytes_to_use = (
-            self.total_cpu_bytes_to_use - self.native_cpu_bytes_to_use
-        )
         logger.info(
-            "ElasticKV CPU offloading budget split: total_cpu_bytes_to_use=%d "
-            "native_cpu_bytes_to_use=%d elastic_reserved_cpu_bytes_to_use=%d "
-            "ratio=3:1",
+            "ElasticKV CPU offloading budget: total_cpu_bytes_to_use=%d",
             self.total_cpu_bytes_to_use,
-            self.native_cpu_bytes_to_use,
-            self.elastic_reserved_cpu_bytes_to_use,
         )
 
         # calculate kv_bytes_per_offloaded_block
@@ -62,7 +54,7 @@ class CPUOffloadingSpec(OffloadingSpec):
         )
 
         self.num_blocks = (
-            self.native_cpu_bytes_to_use // kv_bytes_per_offloaded_block
+            self.total_cpu_bytes_to_use // kv_bytes_per_offloaded_block
             if kv_bytes_per_offloaded_block > 0
             else 0
         )

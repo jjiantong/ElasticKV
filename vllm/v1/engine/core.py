@@ -39,11 +39,6 @@ from vllm.v1.core.kv_cache_utils import (
     get_request_block_hasher,
     init_none_hash,
 )
-from vllm.v1.core.elastic_memory_pool import (
-    get_native_block_size_bytes,
-    split_elastic_kv_budget,
-    split_native_num_gpu_blocks,
-)
 from vllm.v1.core.sched.interface import SchedulerInterface
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.engine import (
@@ -251,32 +246,12 @@ class EngineCore:
             available_gpu_memory = [0] * len(kv_cache_specs)
 
         assert len(kv_cache_specs) == len(available_gpu_memory)
-        total_available_gpu_memory = available_gpu_memory.copy()
-
         # Track max_model_len before KV cache config to detect auto-fit changes
         max_model_len_before = vllm_config.model_config.max_model_len
 
-        native_available_gpu_memory = [
-            split_elastic_kv_budget(total_budget)[0]
-            for total_budget in total_available_gpu_memory
-        ]
-
-        original_num_gpu_blocks_override = (
-            vllm_config.cache_config.num_gpu_blocks_override
+        kv_cache_configs = get_kv_cache_configs(
+            vllm_config, kv_cache_specs, available_gpu_memory
         )
-        if original_num_gpu_blocks_override is not None:
-            vllm_config.cache_config.num_gpu_blocks_override = split_native_num_gpu_blocks(
-                original_num_gpu_blocks_override
-            )
-
-        try:
-            kv_cache_configs = get_kv_cache_configs(
-                vllm_config, kv_cache_specs, native_available_gpu_memory
-            )
-        finally:
-            vllm_config.cache_config.num_gpu_blocks_override = (
-                original_num_gpu_blocks_override
-            )
 
         # If auto-fit reduced max_model_len, sync the new value to workers.
         # This is needed because workers were spawned before memory profiling
@@ -288,24 +263,6 @@ class EngineCore:
         scheduler_kv_cache_config = generate_scheduler_kv_cache_config(kv_cache_configs)
         num_gpu_blocks = scheduler_kv_cache_config.num_blocks
         num_cpu_blocks = 0
-        if has_kv_cache and kv_cache_configs:
-            if original_num_gpu_blocks_override is not None:
-                original_num_gpu_blocks = original_num_gpu_blocks_override
-            else:
-                original_num_gpu_blocks = min(
-                    total_budget // get_native_block_size_bytes(kv_cache_config)
-                    for total_budget, kv_cache_config in zip(
-                        total_available_gpu_memory, kv_cache_configs
-                    )
-                    if kv_cache_config.num_blocks > 0
-                )
-            scheduler_kv_cache_config.elastic_original_num_gpu_blocks = (
-                original_num_gpu_blocks
-            )
-            for kv_cache_config in kv_cache_configs:
-                kv_cache_config.elastic_original_num_gpu_blocks = (
-                    original_num_gpu_blocks
-                )
 
         # Initialize kv cache and warmup the execution
         self.model_executor.initialize_from_config(kv_cache_configs)
