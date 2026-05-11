@@ -83,6 +83,7 @@ class KVOutputAggregator:
         aggregated_kv_connector_stats = None
         combined_kv_cache_events = None
         elastic_backup_events = []
+        elastic_transition_completed_events = []
         invalid_block_ids = set[int]()
         for model_runner_output in outputs:
             assert model_runner_output is not None
@@ -138,6 +139,9 @@ class KVOutputAggregator:
                 combined_kv_cache_events.increment_workers(1)
 
             elastic_backup_events.extend(kv_output.elastic_backup_events)
+            elastic_transition_completed_events.extend(
+                kv_output.elastic_transition_completed_events
+            )
             invalid_block_ids |= kv_output.invalid_block_ids
 
         # select output of the worker specified by output_rank
@@ -150,6 +154,7 @@ class KVOutputAggregator:
             kv_connector_stats=aggregated_kv_connector_stats or None,
             kv_cache_events=combined_kv_cache_events or None,
             elastic_backup_events=elastic_backup_events,
+            elastic_transition_completed_events=elastic_transition_completed_events,
             invalid_block_ids=invalid_block_ids,
             expected_finished_count=self._expected_finished_count,
         )

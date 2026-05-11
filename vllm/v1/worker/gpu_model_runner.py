@@ -168,6 +168,7 @@ from vllm.v1.worker.cp_utils import (
 )
 from vllm.v1.worker.dp_utils import coordinate_batch_across_dp
 from vllm.v1.worker.ec_connector_model_runner_mixin import ECConnectorModelRunnerMixin
+from vllm.v1.worker.elastic_transition_engine import ElasticTransitionEngine
 from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 from vllm.v1.worker.gpu_ubatch_wrapper import UBatchWrapper
 from vllm.v1.worker.kv_connector_model_runner_mixin import KVConnectorModelRunnerMixin
@@ -706,6 +707,7 @@ class GPUModelRunner(
         # Ephemeral state transferred between execute_model() and sample_tokens().
         self.execute_model_state: ExecuteModelState | None = None
         self.kv_connector_output: KVConnectorOutput | None = None
+        self.elastic_transition_engine = ElasticTransitionEngine(device=self.device)
         self.mamba_state_idx: dict[str, int] = {}
         self.layerwise_nvtx_hooks_registered = False
 
@@ -715,6 +717,19 @@ class GPUModelRunner(
             draft_config = self.speculative_config.draft_model_config
             if draft_config is None or draft_config.max_model_len is None:
                 self.effective_drafter_max_model_len = self.max_model_len
+
+    def _attach_transition_feedback(
+        self, kv_connector_output: KVConnectorOutput | None
+    ) -> KVConnectorOutput | None:
+        transition_events = self.elastic_transition_engine.poll_completions()
+        if not transition_events:
+            return kv_connector_output
+        if kv_connector_output is None:
+            kv_connector_output = KVConnectorOutput()
+        kv_connector_output.elastic_transition_completed_events.extend(
+            transition_events
+        )
+        return kv_connector_output
 
     def reset_mm_cache(self) -> None:
         if self.mm_budget:
@@ -3323,9 +3338,26 @@ class GPUModelRunner(
                     # is called into to avoid out of sync issues.
                     self._dummy_run(1)
                 if not has_kv_transfer_group():
-                    # Return empty ModelRunnerOutput if no work to do.
-                    return EMPTY_MODEL_RUNNER_OUTPUT
-                return self.kv_connector_no_forward(scheduler_output, self.vllm_config)
+                    kv_connector_output = self._attach_transition_feedback(None)
+                    if kv_connector_output is None:
+                        return EMPTY_MODEL_RUNNER_OUTPUT
+                    output = copy(EMPTY_MODEL_RUNNER_OUTPUT)
+                    output.kv_connector_output = kv_connector_output
+                    return output
+                output = self.kv_connector_no_forward(
+                    scheduler_output, self.vllm_config
+                )
+                if output is EMPTY_MODEL_RUNNER_OUTPUT:
+                    kv_connector_output = self._attach_transition_feedback(None)
+                    if kv_connector_output is None:
+                        return output
+                    output = copy(EMPTY_MODEL_RUNNER_OUTPUT)
+                    output.kv_connector_output = kv_connector_output
+                    return output
+                output.kv_connector_output = self._attach_transition_feedback(
+                    output.kv_connector_output
+                )
+                return output
 
             if self.cache_config.kv_sharing_fast_prefill:
                 assert not self.num_prompt_logprobs, (
@@ -3528,6 +3560,9 @@ class GPUModelRunner(
                 if not get_pp_group().is_last_rank:
                     # Return the intermediate tensors.
                     assert isinstance(hidden_states, IntermediateTensors)
+                    kv_connector_output = self._attach_transition_feedback(
+                        kv_connector_output
+                    )
                     hidden_states.kv_connector_output = kv_connector_output
                     self.kv_connector_output = kv_connector_output
                     return hidden_states
@@ -3538,7 +3573,7 @@ class GPUModelRunner(
                         hidden_states,
                         num_scheduled_tokens,
                         num_scheduled_tokens_np,
-                        kv_connector_output,
+                        self._attach_transition_feedback(kv_connector_output),
                     )
 
                 sample_hidden_states = hidden_states[logits_indices]
@@ -3585,14 +3620,14 @@ class GPUModelRunner(
             cudagraph_stats,
             slot_mappings,
         )
-        self.kv_connector_output = kv_connector_output
+        self.kv_connector_output = self._attach_transition_feedback(kv_connector_output)
         return None
 
     @torch.inference_mode
     def sample_tokens(
         self, grammar_output: "GrammarOutput | None"
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | IntermediateTensors:
-        kv_connector_output = self.kv_connector_output
+        kv_connector_output = self._attach_transition_feedback(self.kv_connector_output)
         self.kv_connector_output = None
 
         if self.execute_model_state is None:
@@ -3738,7 +3773,7 @@ class GPUModelRunner(
                 sampled_token_ids=valid_sampled_token_ids,
                 logprobs=logprobs_lists,
                 prompt_logprobs_dict=prompt_logprobs_dict,
-                kv_connector_output=kv_connector_output,
+                kv_connector_output=self._attach_transition_feedback(kv_connector_output),
                 ec_connector_output=ec_connector_output
                 if self.supports_mm_inputs
                 else None,

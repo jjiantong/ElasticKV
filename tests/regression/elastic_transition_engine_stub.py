@@ -1,0 +1,380 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+from __future__ import annotations
+
+import importlib.util
+import pathlib
+import sys
+import time
+
+import torch
+
+
+def _load_module(name: str, path: pathlib.Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+def _make_full_tensor(
+    num_elements: int, dtype: torch.dtype, device: torch.device | str
+) -> torch.Tensor:
+    raw = torch.randint(
+        low=-(1 << 15),
+        high=(1 << 15),
+        size=(num_elements,),
+        dtype=torch.int16,
+        device=device,
+    ).contiguous()
+    return raw.view(dtype)
+
+
+def _assert_bitwise_equal(lhs: torch.Tensor, rhs: torch.Tensor) -> None:
+    assert lhs.dtype == rhs.dtype
+    assert torch.equal(lhs.view(torch.uint8), rhs.view(torch.uint8))
+
+
+def _roundtrip_pair(
+    transition_mod,
+    *,
+    dtype: torch.dtype,
+    device: torch.device | str,
+) -> None:
+    full_a = _make_full_tensor(256, dtype, device)
+    full_b = _make_full_tensor(256, dtype, device)
+    container_bytes = full_a.numel() * full_a.element_size()
+    base = torch.empty(container_bytes, dtype=torch.uint8, device=device)
+    refine = torch.empty(container_bytes, dtype=torch.uint8, device=device)
+    out_a = torch.empty_like(full_a)
+    out_b = torch.empty_like(full_b)
+
+    transition_mod.pack_native_pair_to_elastic(full_a, full_b, base, refine)
+    transition_mod.materialize_elastic_pair_to_native(
+        base,
+        refine,
+        out_a,
+        out_b,
+        dtype,
+    )
+    _assert_bitwise_equal(full_a, out_a)
+    _assert_bitwise_equal(full_b, out_b)
+
+
+def _inplace_alias_roundtrip_pair(
+    transition_mod,
+    *,
+    dtype: torch.dtype,
+    device: torch.device | str,
+) -> None:
+    original_a = _make_full_tensor(256, dtype, device)
+    original_b = _make_full_tensor(256, dtype, device)
+    original_a_bytes = original_a.view(torch.uint8).clone()
+    original_b_bytes = original_b.view(torch.uint8).clone()
+
+    full_a = original_a.clone()
+    full_b = original_b.clone()
+    base_container = full_a.view(torch.uint8)
+    refine_container = full_b.view(torch.uint8)
+
+    transition_mod.pack_native_pair_to_elastic(
+        full_a,
+        full_b,
+        base_container,
+        refine_container,
+    )
+
+    out_full_a = base_container.view(dtype)
+    out_full_b = refine_container.view(dtype)
+    transition_mod.materialize_elastic_pair_to_native(
+        base_container,
+        refine_container,
+        out_full_a,
+        out_full_b,
+        dtype,
+    )
+
+    assert torch.equal(out_full_a.view(torch.uint8), original_a_bytes)
+    assert torch.equal(out_full_b.view(torch.uint8), original_b_bytes)
+
+
+def _poll_until_completion(engine, timeout_s: float = 5.0):
+    deadline = time.perf_counter() + timeout_s
+    while time.perf_counter() < deadline:
+        completions = engine.poll_completions()
+        if completions:
+            return completions
+        time.sleep(0.01)
+    raise AssertionError("Timed out waiting for ElasticTransition completion")
+
+
+def _expect_raises(fn, expected_substring: str) -> None:
+    try:
+        fn()
+    except Exception as exc:  # noqa: BLE001
+        assert expected_substring in str(exc), str(exc)
+        return
+    raise AssertionError(f"Expected error containing: {expected_substring}")
+
+
+def main() -> None:
+    repo_root = pathlib.Path(__file__).resolve().parents[2]
+
+    block_mod = _load_module(
+        "elastic_block_state_transition_stub",
+        repo_root / "vllm/v1/core/elastic_block_state.py",
+    )
+    transition_mod = _load_module(
+        "elastic_transition_engine_stub_mod",
+        repo_root / "vllm/v1/worker/elastic_transition_engine.py",
+    )
+
+    source = (
+        repo_root / "vllm/v1/worker/elastic_transition_engine.py"
+    ).read_text()
+    assert "torch.cuda.synchronize" not in source
+
+    _roundtrip_pair(transition_mod, dtype=torch.float16, device="cpu")
+    _roundtrip_pair(transition_mod, dtype=torch.bfloat16, device="cpu")
+    _inplace_alias_roundtrip_pair(transition_mod, dtype=torch.float16, device="cpu")
+    _inplace_alias_roundtrip_pair(transition_mod, dtype=torch.bfloat16, device="cpu")
+
+    float32_a = torch.randn(32, dtype=torch.float32)
+    float32_b = torch.randn(32, dtype=torch.float32)
+    base = torch.empty(128, dtype=torch.uint8)
+    refine = torch.empty(128, dtype=torch.uint8)
+    _expect_raises(
+        lambda: transition_mod.pack_native_pair_to_elastic(
+            float32_a, float32_b, base, refine
+        ),
+        "raw 16-bit dtype",
+    )
+
+    non_contiguous_a = torch.randn(8, 8, dtype=torch.float16).transpose(0, 1)
+    non_contiguous_b = torch.randn(8, 8, dtype=torch.float16).transpose(0, 1)
+    nc_bytes = non_contiguous_a.numel() * non_contiguous_a.element_size()
+    _expect_raises(
+        lambda: transition_mod.pack_native_pair_to_elastic(
+            non_contiguous_a,
+            non_contiguous_b,
+            torch.empty(nc_bytes, dtype=torch.uint8),
+            torch.empty(nc_bytes, dtype=torch.uint8),
+        ),
+        "contiguous",
+    )
+
+    if torch.cuda.is_available():
+        _roundtrip_pair(transition_mod, dtype=torch.float16, device="cuda")
+        _roundtrip_pair(transition_mod, dtype=torch.bfloat16, device="cuda")
+        _inplace_alias_roundtrip_pair(
+            transition_mod, dtype=torch.float16, device="cuda"
+        )
+        _inplace_alias_roundtrip_pair(
+            transition_mod, dtype=torch.bfloat16, device="cuda"
+        )
+    else:
+        print("elastic_transition_gpu_roundtrip_skipped")
+
+    cpu_engine = transition_mod.ElasticTransitionEngine(device="cpu")
+    cpu_full_a = _make_full_tensor(4096, torch.float16, "cpu")
+    cpu_full_b = _make_full_tensor(4096, torch.float16, "cpu")
+    cpu_container_bytes = cpu_full_a.numel() * cpu_full_a.element_size()
+    cpu_base = torch.empty(cpu_container_bytes, dtype=torch.uint8)
+    cpu_refine = torch.empty(cpu_container_bytes, dtype=torch.uint8)
+
+    submit_started = time.perf_counter()
+    cpu_task_id = cpu_engine.submit_task(
+        request_id="req-cpu",
+        pair_id=11,
+        task_type=transition_mod.ElasticTransitionTaskType.CPU_NATIVE_TO_ELASTIC,
+        tensor_groups=[(cpu_full_a, cpu_full_b, cpu_base, cpu_refine)],
+        pair_cpu_block_id1=31,
+        pair_cpu_block_id2=32,
+    )
+    assert cpu_task_id > 0
+    assert (time.perf_counter() - submit_started) < 0.25
+    poll_started = time.perf_counter()
+    first_poll = cpu_engine.poll_completions()
+    assert (time.perf_counter() - poll_started) < 0.25
+    if first_poll:
+        cpu_completions = first_poll
+    else:
+        cpu_completions = _poll_until_completion(cpu_engine)
+    assert len(cpu_completions) == 1
+    cpu_completion = cpu_completions[0]
+    assert cpu_completion.success is True
+    assert (
+        cpu_completion.task_type
+        == transition_mod.ElasticTransitionTaskType.CPU_NATIVE_TO_ELASTIC
+    )
+    assert cpu_engine.metrics.elastic_transition_tasks_submitted >= 1
+    assert cpu_engine.metrics.elastic_transition_tasks_completed >= 1
+    assert cpu_engine.pending_prepare_count() == 0
+    cpu_engine.shutdown()
+
+    if torch.cuda.is_available():
+        gpu_engine = transition_mod.ElasticTransitionEngine(device="cuda")
+        gpu_full_a = _make_full_tensor(4096, torch.float16, "cuda")
+        gpu_full_b = _make_full_tensor(4096, torch.float16, "cuda")
+        gpu_container_bytes = gpu_full_a.numel() * gpu_full_a.element_size()
+        gpu_base = torch.empty(gpu_container_bytes, dtype=torch.uint8, device="cuda")
+        gpu_refine = torch.empty(gpu_container_bytes, dtype=torch.uint8, device="cuda")
+        task_id = gpu_engine.submit_task(
+            request_id="req-gpu",
+            pair_id=12,
+            task_type=transition_mod.ElasticTransitionTaskType.GPU_NATIVE_TO_ELASTIC,
+            tensor_groups=[(gpu_full_a, gpu_full_b, gpu_base, gpu_refine)],
+            pair_gpu_block_id1=41,
+            pair_gpu_block_id2=42,
+        )
+        assert task_id > 0
+        first_gpu_poll = gpu_engine.poll_completions()
+        if first_gpu_poll:
+            gpu_completions = first_gpu_poll
+        else:
+            gpu_completions = _poll_until_completion(gpu_engine)
+        assert len(gpu_completions) == 1
+        assert gpu_completions[0].success is True
+        assert gpu_engine.pending_prepare_count() == 0
+        gpu_engine.shutdown()
+    else:
+        print("elastic_transition_gpu_async_skipped")
+
+    table = block_mod.LogicalBlockStateTable()
+    table.register_native_block("req-1", 0, 101)
+    table.register_native_block("req-1", 1, 102)
+    table.register_native_block("req-2", 0, 201)
+    pair = table.get_pair_by_request_pair_id_in_req("req-1", 0)
+    assert pair is not None
+    incomplete_pair = table.get_pair_by_request_pair_id_in_req("req-2", 0)
+    assert incomplete_pair is not None
+
+    _expect_raises(
+        lambda: table.mark_transition_submitted(
+            incomplete_pair.pair_id,
+            transition_mod.ElasticTransitionTaskType.GPU_NATIVE_TO_ELASTIC,
+        ),
+        "incomplete pair",
+    )
+    _expect_raises(
+        lambda: table.mark_transition_submitted(
+            pair.pair_id,
+            transition_mod.ElasticTransitionTaskType.CPU_NATIVE_TO_ELASTIC,
+        ),
+        "pair.cpu_representation == NATIVE_FULL",
+    )
+
+    table.mark_transition_submitted(
+        pair.pair_id,
+        transition_mod.ElasticTransitionTaskType.GPU_NATIVE_TO_ELASTIC,
+    )
+    assert pair.in_flight is True
+    assert pair.representation == block_mod.ElasticBlockRepresentation.NATIVE_FULL
+    assert table.get_request_entry("req-1").num_inflight_pairs == 1
+    _expect_raises(
+        lambda: table.mark_transition_submitted(
+            pair.pair_id,
+            transition_mod.ElasticTransitionTaskType.GPU_NATIVE_TO_ELASTIC,
+        ),
+        "in-flight pair",
+    )
+
+    gpu_prepare_success = transition_mod.ElasticTransitionCompletedEvent(
+        request_id="req-1",
+        pair_id=pair.pair_id,
+        task_type=transition_mod.ElasticTransitionTaskType.GPU_NATIVE_TO_ELASTIC,
+        success=True,
+        elapsed_ms=1.0,
+    )
+    assert table.apply_transition_completion(gpu_prepare_success) == "applied"
+    assert pair.representation == block_mod.ElasticBlockRepresentation.ELASTIC_FULL
+    assert pair.in_flight is False
+    assert table.get_request_entry("req-1").num_elastic_full_pairs == 1
+    assert table.get_request_entry("req-1").demotable_pair_ids == set()
+
+    assert (
+        table.mark_cpu_full_backup_completed(
+            request_id="req-1",
+            block_id_in_req=0,
+            native_block_id=101,
+            cpu_block_id=701,
+            cpu_block_sub_index=0,
+        )
+        == "applied"
+    )
+    assert (
+        table.mark_cpu_full_backup_completed(
+            request_id="req-1",
+            block_id_in_req=1,
+            native_block_id=102,
+            cpu_block_id=702,
+            cpu_block_sub_index=0,
+        )
+        == "applied"
+    )
+    assert pair.cpu_representation == block_mod.ElasticBlockRepresentation.NATIVE_FULL
+    assert table.get_request_entry("req-1").demotable_pair_ids == {pair.pair_id}
+
+    table.mark_transition_submitted(
+        pair.pair_id,
+        transition_mod.ElasticTransitionTaskType.CPU_NATIVE_TO_ELASTIC,
+    )
+    assert pair.in_flight is True
+    assert pair.cpu_representation == block_mod.ElasticBlockRepresentation.NATIVE_FULL
+    cpu_prepare_success = transition_mod.ElasticTransitionCompletedEvent(
+        request_id="req-1",
+        pair_id=pair.pair_id,
+        task_type=transition_mod.ElasticTransitionTaskType.CPU_NATIVE_TO_ELASTIC,
+        success=True,
+        elapsed_ms=1.0,
+    )
+    assert table.apply_transition_completion(cpu_prepare_success) == "applied"
+    assert pair.cpu_representation == block_mod.ElasticBlockRepresentation.ELASTIC_FULL
+    assert pair.in_flight is False
+    assert table.get_request_entry("req-1").demotable_pair_ids == {pair.pair_id}
+
+    table.mark_transition_submitted(
+        pair.pair_id,
+        transition_mod.ElasticTransitionTaskType.GPU_ELASTIC_TO_NATIVE,
+    )
+    failure_event = transition_mod.ElasticTransitionCompletedEvent(
+        request_id="req-1",
+        pair_id=pair.pair_id,
+        task_type=transition_mod.ElasticTransitionTaskType.GPU_ELASTIC_TO_NATIVE,
+        success=False,
+        elapsed_ms=1.0,
+        error_message="injected failure",
+    )
+    assert table.apply_transition_completion(failure_event) == "failed"
+    assert pair.representation == block_mod.ElasticBlockRepresentation.ELASTIC_FULL
+    assert pair.in_flight is False
+    assert table.get_request_entry("req-1").demotable_pair_ids == {pair.pair_id}
+    table.check_invariants()
+
+    outputs_source = (repo_root / "vllm/v1/outputs.py").read_text()
+    assert "elastic_transition_completed_events" in outputs_source
+    scheduler_source = (repo_root / "vllm/v1/core/sched/scheduler.py").read_text()
+    assert "apply_elastic_transition_events" in scheduler_source
+    assert "if kv_connector_output.elastic_transition_completed_events" in scheduler_source
+    manager_source = (repo_root / "vllm/v1/core/kv_cache_manager.py").read_text()
+    assert "def apply_elastic_transition_events" in manager_source
+    assert "_elastic_transition_failed_event_count" in manager_source
+    aggregator_source = (
+        repo_root / "vllm/distributed/kv_transfer/kv_connector/utils.py"
+    ).read_text()
+    assert "elastic_transition_completed_events" in aggregator_source
+    worker_v1_source = (repo_root / "vllm/v1/worker/gpu_model_runner.py").read_text()
+    worker_v2_source = (repo_root / "vllm/v1/worker/gpu/model_runner.py").read_text()
+    assert "_attach_transition_feedback" in worker_v1_source
+    assert "_attach_transition_feedback" in worker_v2_source
+    assert "kv_connector_output = self._attach_transition_feedback(None)" in worker_v1_source
+    assert "kv_connector_output = self._attach_transition_feedback(None)" in worker_v2_source
+
+    print("elastic_transition_engine_stub_ok")
+
+
+if __name__ == "__main__":
+    main()

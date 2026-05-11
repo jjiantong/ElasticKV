@@ -134,6 +134,7 @@ class KVCacheManager:
         self.kv_cache_config = kv_cache_config
         self.logical_block_state_table = LogicalBlockStateTable()
         self._elastic_cpu_backup_warning_counts: dict[str, int] = {}
+        self._elastic_transition_failed_event_count = 0
         self._logical_block_canonical_group_index = next(
             (
                 i
@@ -566,6 +567,33 @@ class KVCacheManager:
                 continue
             if status == "duplicate_idempotent":
                 continue
+
+    def apply_elastic_transition_events(self, events: Sequence[object]) -> None:
+        for event in events:
+            try:
+                status = self.logical_block_state_table.apply_transition_completion(event)
+            except ValueError as exc:
+                if self._should_log_elastic_cpu_backup_warning(
+                    "invalid_transition_completion"
+                ):
+                    logger.warning(
+                        "Ignoring invalid ElasticTransition completion event: %s", exc
+                    )
+                continue
+            if status == "missing":
+                if self._should_log_elastic_cpu_backup_warning(
+                    "missing_transition_pair"
+                ):
+                    logger.warning(
+                        "ElasticTransition completion event references unknown pair: "
+                        "request_id=%s pair_id=%s task_type=%s",
+                        getattr(event, "request_id", "<unknown>"),
+                        getattr(event, "pair_id", "<unknown>"),
+                        getattr(getattr(event, "task_type", None), "value", getattr(event, "task_type", None)),
+                    )
+                continue
+            if status == "failed":
+                self._elastic_transition_failed_event_count += 1
 
     def remove_skipped_blocks(
         self, request_id: str, total_computed_tokens: int

@@ -1975,13 +1975,18 @@ class Scheduler(SchedulerInterface):
             schedule the request during the next step.
         """
 
-        if self.connector is not None:
-            self.connector.update_connector_output(kv_connector_output)
+        if kv_connector_output.elastic_transition_completed_events:
+            self.kv_cache_manager.apply_elastic_transition_events(
+                kv_connector_output.elastic_transition_completed_events
+            )
 
         if kv_connector_output.elastic_backup_events:
             self.kv_cache_manager.apply_elastic_cpu_backup_events(
                 kv_connector_output.elastic_backup_events
             )
+
+        if self.connector is not None:
+            self.connector.update_connector_output(kv_connector_output)
 
         # KV Connector:: update recv and send status from last step.
         for req_id in kv_connector_output.finished_recving or ():

@@ -18,5 +18,5 @@ class BenchmarkServingSubcommand(BenchmarkSubcommandBase):
 
     @staticmethod
     def cmd(args: argparse.Namespace) -> None:
-        print(f"[ElasticKV][Bench] backend={args.backend} model={args.model}")
+        print(f"[ElasticKV][Bench-ori] backend={args.backend} model={args.model}")
         main(args)

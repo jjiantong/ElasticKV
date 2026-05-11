@@ -26,7 +26,12 @@ from vllm.v1.metrics.benchmark_stats import (
     harvest_attention_timings,
     time_model_execution_call,
 )
-from vllm.v1.outputs import BenchmarkOutputStats, ModelRunnerOutput
+from vllm.v1.outputs import (
+    BenchmarkOutputStats,
+    EMPTY_MODEL_RUNNER_OUTPUT,
+    KVConnectorOutput,
+    ModelRunnerOutput,
+)
 from vllm.v1.worker.gpu.async_utils import AsyncOutput
 from vllm.v1.worker.gpu.attn_utils import (
     build_attn_metadata,
@@ -67,6 +72,7 @@ from vllm.v1.worker.gpu.spec_decode import init_speculator
 from vllm.v1.worker.gpu.spec_decode.rejection_sample import rejection_sample
 from vllm.v1.worker.gpu.states import RequestState
 from vllm.v1.worker.gpu.structured_outputs import StructuredOutputsWorker
+from vllm.v1.worker.elastic_transition_engine import ElasticTransitionEngine
 from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
 
 logger = init_logger(__name__)
@@ -184,6 +190,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.tmp_query_start_loc = UvaBufferPool(self.max_num_reqs + 1, torch.int32)
 
         self.kv_connector: KVConnector = NO_OP_KV_CONNECTOR
+        self.elastic_transition_engine = ElasticTransitionEngine(device=self.device)
+
+    def _attach_transition_feedback(
+        self, kv_connector_output: KVConnectorOutput | None
+    ) -> KVConnectorOutput | None:
+        transition_events = self.elastic_transition_engine.poll_completions()
+        if not transition_events:
+            return kv_connector_output
+        if kv_connector_output is None:
+            kv_connector_output = KVConnectorOutput()
+        kv_connector_output.elastic_transition_completed_events.extend(
+            transition_events
+        )
+        return kv_connector_output
 
     def update_max_model_len(self, max_model_len: int) -> None:
         self.max_model_len = max_model_len
@@ -822,6 +842,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if scheduler_output.total_num_scheduled_tokens == 0:
                 # No need to run the model.
                 empty_output = self.kv_connector.no_forward(scheduler_output)
+                if empty_output is EMPTY_MODEL_RUNNER_OUTPUT:
+                    kv_connector_output = self._attach_transition_feedback(None)
+                    if kv_connector_output is None:
+                        return empty_output
+                    empty_output = deepcopy(EMPTY_MODEL_RUNNER_OUTPUT)
+                    empty_output.kv_connector_output = kv_connector_output
+                    return empty_output
+                empty_output.kv_connector_output = self._attach_transition_feedback(
+                    empty_output.kv_connector_output
+                )
                 return empty_output
 
         # Get the CUDA graph size. None means no CUDA graph is used.
@@ -840,6 +870,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if num_tokens_after_padding == 0:
             # All DP ranks have zero tokens to run.
             empty_output = self.kv_connector.no_forward(scheduler_output)
+            if empty_output is EMPTY_MODEL_RUNNER_OUTPUT:
+                kv_connector_output = self._attach_transition_feedback(None)
+                if kv_connector_output is None:
+                    return empty_output
+                empty_output = deepcopy(EMPTY_MODEL_RUNNER_OUTPUT)
+                empty_output.kv_connector_output = kv_connector_output
+                return empty_output
+            empty_output.kv_connector_output = self._attach_transition_feedback(
+                empty_output.kv_connector_output
+            )
             return empty_output
 
         if not dummy_run:
@@ -927,7 +967,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     ),
                 )
 
-        kv_connector_output = self.kv_connector.post_forward(scheduler_output)
+        kv_connector_output = self._attach_transition_feedback(
+            self.kv_connector.post_forward(scheduler_output)
+        )
         harvest_attention_timings()
         self.execute_model_state = hidden_states, input_batch, kv_connector_output
         return None
@@ -963,7 +1005,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             req_id_to_index={req_id: i for i, req_id in enumerate(input_batch.req_ids)},
             sampled_token_ids=None,  # type: ignore
             prompt_logprobs_dict=prompt_logprobs_dict,  # type: ignore[arg-type]
-            kv_connector_output=kv_connector_output,
+            kv_connector_output=self._attach_transition_feedback(kv_connector_output),
             benchmark_stats=BenchmarkOutputStats(
                 attention_stats=drain_attention_stats(),
                 model_execution_stats=drain_model_execution_stats(),

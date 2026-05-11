@@ -107,6 +107,13 @@ class LogicalBlockStateTable:
         self.registered_blocks = 0
         self.remove_request_calls = 0
 
+    def _normalize_transition_task_type(self, task_type: object) -> str:
+        if hasattr(task_type, "value"):
+            task_type = getattr(task_type, "value")
+        if not isinstance(task_type, str):
+            raise ValueError(f"Unsupported transition task type: {task_type!r}")
+        return task_type
+
     def _get_or_create_request_entry(self, request_id: str) -> ElasticRequestEntry:
         request_entry = self.requests.get(request_id)
         if request_entry is None:
@@ -435,6 +442,84 @@ class LogicalBlockStateTable:
                         ),
                         None,
                     )
+
+    def mark_transition_submitted(self, pair_id: int, task_type: object) -> None:
+        task_type_name = self._normalize_transition_task_type(task_type)
+        pair = self.pairs_by_id.get(pair_id)
+        if pair is None:
+            raise ValueError(f"Unknown ElasticPair pair_id={pair_id}")
+        if not self._pair_is_complete(pair_id):
+            raise ValueError(
+                "Cannot submit ElasticTransition task for incomplete pair: "
+                f"pair_id={pair_id}"
+            )
+        if pair.in_flight:
+            raise ValueError(
+                "Cannot submit ElasticTransition task for in-flight pair: "
+                f"pair_id={pair_id}"
+            )
+
+        if task_type_name == "GPU_NATIVE_TO_ELASTIC":
+            if pair.representation != ElasticBlockRepresentation.NATIVE_FULL:
+                raise ValueError(
+                    "GPU_NATIVE_TO_ELASTIC requires pair.representation == "
+                    f"NATIVE_FULL, got {pair.representation.value}"
+                )
+            if pair.pair_gpu_block_id1 is None or pair.pair_gpu_block_id2 is None:
+                raise ValueError(
+                    "GPU_NATIVE_TO_ELASTIC requires two GPU native blocks"
+                )
+        elif task_type_name == "GPU_ELASTIC_TO_NATIVE":
+            if pair.representation != ElasticBlockRepresentation.ELASTIC_FULL:
+                raise ValueError(
+                    "GPU_ELASTIC_TO_NATIVE requires pair.representation == "
+                    f"ELASTIC_FULL, got {pair.representation.value}"
+                )
+            if pair.pair_gpu_block_id1 is None or pair.pair_gpu_block_id2 is None:
+                raise ValueError(
+                    "GPU_ELASTIC_TO_NATIVE requires BASE/REFINE GPU containers"
+                )
+        elif task_type_name == "CPU_NATIVE_TO_ELASTIC":
+            if pair.cpu_representation != ElasticBlockRepresentation.NATIVE_FULL:
+                raise ValueError(
+                    "CPU_NATIVE_TO_ELASTIC requires pair.cpu_representation == "
+                    f"NATIVE_FULL, got {pair.cpu_representation}"
+                )
+            if pair.pair_cpu_block_id1 is None or pair.pair_cpu_block_id2 is None:
+                raise ValueError(
+                    "CPU_NATIVE_TO_ELASTIC requires two CPU FULL backing blocks"
+                )
+        else:
+            raise ValueError(f"Unsupported transition task type: {task_type_name}")
+
+        pair.in_flight = True
+        self._refresh_request_entry(pair.request_id)
+
+    def apply_transition_completion(self, event: object) -> str:
+        pair_id = getattr(event, "pair_id")
+        pair = self.pairs_by_id.get(pair_id)
+        if pair is None:
+            return "missing"
+
+        pair.in_flight = False
+        task_type_name = self._normalize_transition_task_type(getattr(event, "task_type"))
+        if getattr(event, "success"):
+            if task_type_name == "GPU_NATIVE_TO_ELASTIC":
+                pair.representation = ElasticBlockRepresentation.ELASTIC_FULL
+            elif task_type_name == "GPU_ELASTIC_TO_NATIVE":
+                pair.representation = ElasticBlockRepresentation.NATIVE_FULL
+            elif task_type_name == "CPU_NATIVE_TO_ELASTIC":
+                pair.cpu_representation = ElasticBlockRepresentation.ELASTIC_FULL
+            else:
+                raise ValueError(
+                    f"Unsupported transition completion task type: {task_type_name}"
+                )
+            status = "applied"
+        else:
+            status = "failed"
+
+        self._refresh_request_entry(pair.request_id)
+        return status
 
     def mark_cpu_full_backup_completed(
         self,
