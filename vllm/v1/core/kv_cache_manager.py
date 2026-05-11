@@ -191,35 +191,37 @@ class KVCacheManager:
         self,
         request_id: str,
         blocks: Sequence[KVCacheBlock],
-        start_logical_block_id_in_req: int,
+        start_block_id_in_req: int,
     ) -> None:
         if self._logical_block_canonical_group_index is None:
             return
         for offset, block in enumerate(blocks):
             if block.is_null:
                 continue
-            logical_block_id_in_req = start_logical_block_id_in_req + offset
+            block_id_in_req = start_block_id_in_req + offset
             if not self.enable_caching:
                 try:
                     self.logical_block_state_table.register_native_block(
                         request_id=request_id,
-                        logical_block_id_in_req=logical_block_id_in_req,
+                        block_id_in_req=block_id_in_req,
                         native_block_id=block.block_id,
+                        refresh_request_entry=False,
                     )
                 except ValueError as exc:
                     raise ValueError(
                         "Failed to register native logical block with prefix "
                         "caching disabled: "
                         f"request_id={request_id}, "
-                        f"logical_block_id_in_req={logical_block_id_in_req}, "
+                        f"block_id_in_req={block_id_in_req}, "
                         f"native_block_id={block.block_id}"
                     ) from exc
                 continue
             try:
                 self.logical_block_state_table.register_native_block(
                     request_id=request_id,
-                    logical_block_id_in_req=logical_block_id_in_req,
+                    block_id_in_req=block_id_in_req,
                     native_block_id=block.block_id,
+                    refresh_request_entry=False,
                 )
             except ValueError:
                 # Prefix-cache hits can legitimately share a native block across
@@ -227,9 +229,9 @@ class KVCacheManager:
                 # blocks for now and skip those shared aliases.
                 logger.debug(
                     "Skipping shared native block registration for request_id=%s "
-                    "logical_block_id_in_req=%d native_block_id=%d",
+                    "block_id_in_req=%d native_block_id=%d",
                     request_id,
-                    logical_block_id_in_req,
+                    block_id_in_req,
                     block.block_id,
                 )
 
@@ -255,15 +257,25 @@ class KVCacheManager:
 
         request_records = self.logical_block_state_table.get_request_records(request_id)
         for record in request_records:
-            native_block_id = current_native_block_ids.get(record.logical_block_id_in_req)
+            native_block_id = current_native_block_ids.get(record.block_id_in_req)
             if native_block_id is None:
-                self.logical_block_state_table.remove_by_id(record.logical_block_id)
+                self.logical_block_state_table.remove_by_request_block(
+                    request_id=request_id,
+                    block_id_in_req=record.block_id_in_req,
+                )
                 continue
-            if record.native_block_id != native_block_id:
+            if (
+                self.logical_block_state_table.get_gpu_block_id_for_block(
+                    request_id=request_id,
+                    block_id_in_req=record.block_id_in_req,
+                )
+                != native_block_id
+            ):
                 self.logical_block_state_table.register_native_block(
                     request_id=request_id,
-                    logical_block_id_in_req=record.logical_block_id_in_req,
+                    block_id_in_req=record.block_id_in_req,
                     native_block_id=native_block_id,
+                    refresh_request_entry=False,
                 )
 
     def get_computed_blocks(self, request: Request) -> tuple[KVCacheBlocks, int]:
@@ -461,7 +473,7 @@ class KVCacheManager:
             self._register_canonical_block_range(
                 request_id=request.request_id,
                 blocks=canonical_blocks_after_computed[canonical_blocks_before_computed:],
-                start_logical_block_id_in_req=canonical_blocks_before_computed,
+                start_block_id_in_req=canonical_blocks_before_computed,
             )
 
         new_blocks = self.coordinator.allocate_new_blocks(
@@ -485,7 +497,7 @@ class KVCacheManager:
             self._register_canonical_block_range(
                 request_id=request.request_id,
                 blocks=canonical_new_blocks,
-                start_logical_block_id_in_req=canonical_start_index,
+                start_block_id_in_req=canonical_start_index,
             )
 
         # P/D: delay caching blocks if we have to recv from
@@ -524,7 +536,7 @@ class KVCacheManager:
             try:
                 status = self.logical_block_state_table.mark_cpu_full_backup_completed(
                     request_id=event.request_id,
-                    logical_block_id_in_req=event.logical_block_id_in_req,
+                    block_id_in_req=event.logical_block_id_in_req,
                     native_block_id=event.native_block_id,
                     cpu_block_id=event.cpu_block_id,
                     cpu_block_sub_index=event.cpu_block_sub_index,
