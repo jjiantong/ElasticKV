@@ -160,6 +160,9 @@ class KVCacheManager:
         self._backup_debug_enabled = _elastic_backup_debug_enabled_from_env()
         self._backup_debug_interval_sec = _elastic_backup_debug_interval_sec_from_env()
         self._last_backup_debug_log_at = 0.0
+        self._cpu_native_to_elastic_emit_calls_total = 0
+        self._cpu_native_to_elastic_emit_calls_with_intent = 0
+        self._cpu_native_to_elastic_emit_calls_only_stale = 0
         self._cpu_full_backup_block_events_total = 0
         self._cpu_full_backup_duplicate_events_total = 0
         self._cpu_full_backup_mismatch_events_total = 0
@@ -179,7 +182,7 @@ class KVCacheManager:
         )
         self.sync_existing_logical_blocks_calls = 0
         self.sync_scanned_blocks = 0
-        self.max_cpu_split_candidates_per_step = 1
+        self.max_cpu_split_candidates_checked_per_step = 32
         self.max_cpu_split_intents_per_step = 1
 
         # Pre-constructed KVCacheBlocks with no blocks, callers should use this
@@ -213,10 +216,21 @@ class KVCacheManager:
             f"cpu_full_backup_mismatch_events={self._cpu_full_backup_mismatch_events_total} "
             f"cpu_native_full_pairs={cpu_native_full_pairs_total} "
             f"cpu_split_candidates_added={snapshot['cpu_native_to_elastic_candidates_added']} "
+            f"cpu_split_candidates_checked_total={snapshot['cpu_native_to_elastic_candidates_popped']} "
             f"cpu_split_candidates_popped={snapshot['cpu_native_to_elastic_candidates_popped']} "
             f"cpu_split_candidates_requeued={snapshot['cpu_native_to_elastic_candidates_requeued']} "
+            f"cpu_split_emit_calls={self._cpu_native_to_elastic_emit_calls_total} "
+            f"cpu_split_emit_calls_with_intent={self._cpu_native_to_elastic_emit_calls_with_intent} "
+            f"cpu_split_emit_calls_only_stale={self._cpu_native_to_elastic_emit_calls_only_stale} "
             f"cpu_split_intents_emitted={snapshot['cpu_native_to_elastic_intents_emitted']} "
             f"cpu_split_intents_skipped_invalid_state={snapshot['cpu_native_to_elastic_intents_skipped_invalid_state']} "
+            f"cpu_split_candidates_skipped_missing_pair={snapshot['cpu_split_candidates_skipped_missing_pair']} "
+            f"cpu_split_candidates_skipped_request_finished={snapshot['cpu_split_candidates_skipped_request_finished']} "
+            f"cpu_split_candidates_skipped_incomplete_pair={snapshot['cpu_split_candidates_skipped_incomplete_pair']} "
+            f"cpu_split_candidates_skipped_inflight={snapshot['cpu_split_candidates_skipped_inflight']} "
+            f"cpu_split_candidates_skipped_not_native_full={snapshot['cpu_split_candidates_skipped_not_native_full']} "
+            f"cpu_split_candidates_skipped_missing_cpu_blocks={snapshot['cpu_split_candidates_skipped_missing_cpu_blocks']} "
+            f"cpu_split_candidates_skipped_unknown_reason={snapshot['cpu_split_candidates_skipped_unknown_reason']} "
             f"transition_events_applied={self._elastic_transition_events_applied_total} "
             f"cpu_split_success_events={self._cpu_native_to_elastic_success_events_total} "
             f"cpu_split_failure_events={self._cpu_native_to_elastic_failure_events_total} "
@@ -226,6 +240,7 @@ class KVCacheManager:
             f"cpu_elastic_full_pairs={cpu_elastic_full_pairs_total} "
             f"cpu_elastic_full_blocks={snapshot['cpu_elastic_full_blocks_total']} "
             f"cpu_split_candidate_queue_len={snapshot['cpu_native_to_elastic_candidate_queue_len']} "
+            f"cpu_split_candidates_checked_per_emit_call_avg={self._safe_ratio(snapshot['cpu_native_to_elastic_candidates_popped'], self._cpu_native_to_elastic_emit_calls_total):.3f} "
             f"cpu_backup_block_ratio={self._safe_ratio(snapshot['cpu_full_backup_blocks_recorded_total'], logical_blocks_registered_total):.3f} "
             f"cpu_native_pair_ratio={self._safe_ratio(cpu_native_full_pairs_total, complete_pairs_total):.3f} "
             f"cpu_split_pair_ratio={self._safe_ratio(cpu_elastic_full_pairs_total, cpu_native_full_pairs_total):.3f}"
@@ -719,11 +734,18 @@ class KVCacheManager:
         self._maybe_log_backup_debug_summary()
 
     def emit_cpu_native_to_elastic_intents(self) -> list[ElasticTransitionTaskIntent]:
+        self._cpu_native_to_elastic_emit_calls_total += 1
+        snapshot_before = self.logical_block_state_table.get_backup_debug_snapshot()
         candidate_infos = (
             self.logical_block_state_table.pop_cpu_native_to_elastic_candidate_infos(
-                max_candidates_per_step=self.max_cpu_split_candidates_per_step,
+                max_candidates_per_step=self.max_cpu_split_candidates_checked_per_step,
                 max_intents_per_step=self.max_cpu_split_intents_per_step,
             )
+        )
+        snapshot_after = self.logical_block_state_table.get_backup_debug_snapshot()
+        checked_delta = (
+            snapshot_after["cpu_native_to_elastic_candidates_popped"]
+            - snapshot_before["cpu_native_to_elastic_candidates_popped"]
         )
         intents = [
             ElasticTransitionTaskIntent(
@@ -744,6 +766,10 @@ class KVCacheManager:
                 pair_cpu_block_sub_index2,
             ) in candidate_infos
         ]
+        if intents:
+            self._cpu_native_to_elastic_emit_calls_with_intent += 1
+        elif checked_delta > 0:
+            self._cpu_native_to_elastic_emit_calls_only_stale += 1
         self._maybe_log_backup_debug_summary()
         return intents
 

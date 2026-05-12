@@ -70,6 +70,7 @@ class ElasticTransitionMetrics:
     cpu_native_to_elastic_skipped_invalid_state: int = 0
     cpu_native_to_elastic_skipped_tensor_view_error: int = 0
     cpu_split_failure_non_contiguous: int = 0
+    cpu_split_failure_inference_tensor_update: int = 0
     cpu_split_failure_dtype: int = 0
     cpu_split_failure_shape_mismatch: int = 0
     cpu_split_failure_output_shape: int = 0
@@ -427,6 +428,7 @@ class ElasticTransitionEngine:
             f"skipped_invalid_state={metrics.cpu_native_to_elastic_skipped_invalid_state} "
             f"skipped_tensor_view_error={metrics.cpu_native_to_elastic_skipped_tensor_view_error} "
             f"failure_non_contiguous={metrics.cpu_split_failure_non_contiguous} "
+            f"failure_inference_tensor_update={metrics.cpu_split_failure_inference_tensor_update} "
             f"failure_dtype={metrics.cpu_split_failure_dtype} "
             f"failure_shape_mismatch={metrics.cpu_split_failure_shape_mismatch} "
             f"failure_output_shape={metrics.cpu_split_failure_output_shape} "
@@ -477,7 +479,11 @@ class ElasticTransitionEngine:
 
     def _record_cpu_split_failure_reason(self, error_message: str) -> None:
         metrics = self.metrics
-        if "contiguous" in error_message:
+        if "InferenceMode" in error_message or (
+            "inference tensor outside InferenceMode" in error_message
+        ):
+            metrics.cpu_split_failure_inference_tensor_update += 1
+        elif "contiguous" in error_message:
             metrics.cpu_split_failure_non_contiguous += 1
         elif (
             "raw 16-bit dtype" in error_message
@@ -794,18 +800,21 @@ class ElasticTransitionEngine:
     def _run_cpu_prepare(
         self, tensor_groups: tuple[ElasticTransitionTensorGroup, ...]
     ) -> None:
-        for group_idx, (full_a, full_b, out_base, out_refine) in enumerate(
-            tensor_groups
-        ):
-            try:
-                cpu_pack_native_pair_to_elastic(full_a, full_b, out_base, out_refine)
-            except Exception as exc:  # noqa: BLE001
-                raise RuntimeError(
-                    "CPU_NATIVE_TO_ELASTIC runtime failure: "
-                    f"group_idx={group_idx} "
-                    f"{self._describe_tensor_group(full_a, full_b, out_base, out_refine)} "
-                    f"error={type(exc).__name__}: {exc}"
-                ) from exc
+        with torch.inference_mode():
+            for group_idx, (full_a, full_b, out_base, out_refine) in enumerate(
+                tensor_groups
+            ):
+                try:
+                    cpu_pack_native_pair_to_elastic(
+                        full_a, full_b, out_base, out_refine
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    raise RuntimeError(
+                        "CPU_NATIVE_TO_ELASTIC runtime failure: "
+                        f"group_idx={group_idx} "
+                        f"{self._describe_tensor_group(full_a, full_b, out_base, out_refine)} "
+                        f"error={type(exc).__name__}: {exc}"
+                    ) from exc
 
     def _make_completion(
         self,

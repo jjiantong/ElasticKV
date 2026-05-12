@@ -114,6 +114,13 @@ class LogicalBlockStateTable:
         self.cpu_native_to_elastic_intents_emitted = 0
         self.cpu_native_to_elastic_candidates_requeued = 0
         self.cpu_native_to_elastic_intents_skipped_invalid_state = 0
+        self.cpu_split_candidates_skipped_missing_pair = 0
+        self.cpu_split_candidates_skipped_request_finished = 0
+        self.cpu_split_candidates_skipped_incomplete_pair = 0
+        self.cpu_split_candidates_skipped_inflight = 0
+        self.cpu_split_candidates_skipped_not_native_full = 0
+        self.cpu_split_candidates_skipped_missing_cpu_blocks = 0
+        self.cpu_split_candidates_skipped_unknown_reason = 0
         self.pairs_created_total = 0
         self.complete_pairs_total = 0
         self.cpu_full_backup_blocks_recorded_total = 0
@@ -121,6 +128,7 @@ class LogicalBlockStateTable:
         self.cpu_elastic_full_pairs_total = 0
         self._complete_pair_ids_current: set[int] = set()
         self._complete_pair_ids_ever: set[int] = set()
+        self._retired_candidate_pair_ids: set[int] = set()
 
     def _normalize_transition_task_type(self, task_type: object) -> str:
         if hasattr(task_type, "value"):
@@ -268,6 +276,46 @@ class LogicalBlockStateTable:
             and self._get_pair_cpu_block_sub_index(pair.pair_id, 0) is not None
             and self._get_pair_cpu_block_sub_index(pair.pair_id, 1) is not None
         )
+
+    def _classify_cpu_native_to_elastic_candidate_skip(
+        self, pair_id: int
+    ) -> str | None:
+        pair = self.pairs_by_id.get(pair_id)
+        if pair is None:
+            if pair_id in self._retired_candidate_pair_ids:
+                self._retired_candidate_pair_ids.discard(pair_id)
+                return "request_finished"
+            return "missing_pair"
+        if not self._pair_is_complete(pair_id):
+            return "incomplete_pair"
+        if pair.in_flight:
+            return "inflight"
+        if pair.cpu_representation != ElasticBlockRepresentation.NATIVE_FULL:
+            return "not_native_full"
+        if (
+            pair.pair_cpu_block_id1 is None
+            or pair.pair_cpu_block_id2 is None
+            or self._get_pair_cpu_block_sub_index(pair_id, 0) is None
+            or self._get_pair_cpu_block_sub_index(pair_id, 1) is None
+        ):
+            return "missing_cpu_blocks"
+        return None
+
+    def _record_cpu_native_to_elastic_candidate_skip(self, reason: str) -> None:
+        if reason == "missing_pair":
+            self.cpu_split_candidates_skipped_missing_pair += 1
+        elif reason == "request_finished":
+            self.cpu_split_candidates_skipped_request_finished += 1
+        elif reason == "incomplete_pair":
+            self.cpu_split_candidates_skipped_incomplete_pair += 1
+        elif reason == "inflight":
+            self.cpu_split_candidates_skipped_inflight += 1
+        elif reason == "not_native_full":
+            self.cpu_split_candidates_skipped_not_native_full += 1
+        elif reason == "missing_cpu_blocks":
+            self.cpu_split_candidates_skipped_missing_cpu_blocks += 1
+        else:
+            self.cpu_split_candidates_skipped_unknown_reason += 1
 
     def _enqueue_cpu_native_to_elastic_candidate(self, pair_id: int) -> None:
         if pair_id in self._cpu_native_to_elastic_candidate_pair_id_set:
@@ -475,6 +523,7 @@ class LogicalBlockStateTable:
             self._refresh_request_entry(request_id)
 
     def _remove_pair(self, pair: ElasticPairEntry) -> None:
+        self._retired_candidate_pair_ids.add(pair.pair_id)
         request_entry = self.requests.get(pair.request_id)
         if request_entry is not None:
             request_entry.pair_ids = [
@@ -517,6 +566,7 @@ class LogicalBlockStateTable:
         self.request_block_keys.pop(request_id, None)
         if request_entry is not None:
             for pair_id in request_entry.pair_ids:
+                self._retired_candidate_pair_ids.add(pair_id)
                 self._cpu_native_to_elastic_candidate_pair_id_set.discard(pair_id)
                 pair = self.pairs_by_id.pop(pair_id, None)
                 if pair is not None:
@@ -631,14 +681,17 @@ class LogicalBlockStateTable:
             self.cpu_native_to_elastic_candidates_popped += 1
             candidates_examined += 1
 
-            pair = self.pairs_by_id.get(pair_id)
-            if pair is None or not self._is_pair_cpu_native_to_elastic_candidate(pair):
+            skip_reason = self._classify_cpu_native_to_elastic_candidate_skip(pair_id)
+            if skip_reason is not None:
+                self._record_cpu_native_to_elastic_candidate_skip(skip_reason)
                 continue
+            pair = self.pairs_by_id[pair_id]
 
             try:
                 self.mark_transition_submitted(pair_id, "CPU_NATIVE_TO_ELASTIC")
             except ValueError:
                 self.cpu_native_to_elastic_intents_skipped_invalid_state += 1
+                self.cpu_split_candidates_skipped_unknown_reason += 1
                 continue
 
             assert pair.pair_cpu_block_id1 is not None
@@ -647,6 +700,7 @@ class LogicalBlockStateTable:
             sub_index2 = self._get_pair_cpu_block_sub_index(pair_id, 1)
             if sub_index1 is None or sub_index2 is None:
                 self.cpu_native_to_elastic_intents_skipped_invalid_state += 1
+                self.cpu_split_candidates_skipped_missing_cpu_blocks += 1
                 pair.in_flight = False
                 self._refresh_request_entry(pair.request_id)
                 continue
@@ -739,6 +793,27 @@ class LogicalBlockStateTable:
             ),
             "cpu_native_to_elastic_intents_skipped_invalid_state": (
                 self.cpu_native_to_elastic_intents_skipped_invalid_state
+            ),
+            "cpu_split_candidates_skipped_missing_pair": (
+                self.cpu_split_candidates_skipped_missing_pair
+            ),
+            "cpu_split_candidates_skipped_request_finished": (
+                self.cpu_split_candidates_skipped_request_finished
+            ),
+            "cpu_split_candidates_skipped_incomplete_pair": (
+                self.cpu_split_candidates_skipped_incomplete_pair
+            ),
+            "cpu_split_candidates_skipped_inflight": (
+                self.cpu_split_candidates_skipped_inflight
+            ),
+            "cpu_split_candidates_skipped_not_native_full": (
+                self.cpu_split_candidates_skipped_not_native_full
+            ),
+            "cpu_split_candidates_skipped_missing_cpu_blocks": (
+                self.cpu_split_candidates_skipped_missing_cpu_blocks
+            ),
+            "cpu_split_candidates_skipped_unknown_reason": (
+                self.cpu_split_candidates_skipped_unknown_reason
             ),
             "cpu_native_to_elastic_candidate_queue_len": len(
                 self.cpu_native_to_elastic_candidate_pair_ids

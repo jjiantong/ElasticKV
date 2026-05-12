@@ -139,6 +139,48 @@ def _real_cpu_backing_group_roundtrip(transition_mod, *, dtype: torch.dtype) -> 
     _assert_bitwise_equal(restored_b, original_b)
 
 
+def _inference_tensor_async_roundtrip(transition_mod, *, dtype: torch.dtype) -> None:
+    with torch.inference_mode():
+        cpu_backing = _make_full_tensor(4 * 2 * 16 * 8 * 128, dtype, "cpu").reshape(
+            4, 2, 16, 8, 128
+        )
+        original_a = cpu_backing[0].clone()
+        original_b = cpu_backing[1].clone()
+        tensor_group = transition_mod.build_inplace_cpu_native_to_elastic_group(
+            cpu_backing[0], cpu_backing[1]
+        )
+
+    source_a, source_b, out_base, out_refine = tensor_group
+    engine = transition_mod.ElasticTransitionEngine(device="cpu")
+    task_id = engine.submit_task(
+        request_id="req-inference",
+        pair_id=77,
+        task_type=transition_mod.ElasticTransitionTaskType.CPU_NATIVE_TO_ELASTIC,
+        tensor_groups=[tensor_group],
+        pair_cpu_block_id1=1001,
+        pair_cpu_block_id2=1002,
+    )
+    assert task_id > 0
+    completions = _poll_until_completion(engine)
+    assert len(completions) == 1
+    assert completions[0].success is True
+    assert completions[0].error_message is None
+    assert engine.metrics.cpu_split_failure_inference_tensor_update == 0
+    engine.shutdown()
+
+    restored_a = torch.empty_like(original_a)
+    restored_b = torch.empty_like(original_b)
+    transition_mod.materialize_elastic_pair_to_native(
+        out_base,
+        out_refine,
+        restored_a,
+        restored_b,
+        dtype,
+    )
+    _assert_bitwise_equal(restored_a, original_a)
+    _assert_bitwise_equal(restored_b, original_b)
+
+
 def _poll_until_completion(engine, timeout_s: float = 5.0):
     deadline = time.perf_counter() + timeout_s
     while time.perf_counter() < deadline:
@@ -214,9 +256,18 @@ def main() -> None:
         assert "cpu_split_submit_ratio=0.000" in empty_summary
         assert "cpu_split_complete_ratio=0.000" in empty_summary
         debug_engine._record_cpu_split_failure_reason("must be contiguous")
+        debug_engine._record_cpu_split_failure_reason(
+            "Inplace update to inference tensor outside InferenceMode is not allowed."
+        )
         debug_summary = debug_engine.format_backup_debug_summary()
         assert "failure_non_contiguous=1" in debug_summary
-        assert "recent_failure_reasons=must be contiguous=1" in debug_summary
+        assert "failure_inference_tensor_update=1" in debug_summary
+        assert "recent_failure_reasons=" in debug_summary
+        assert "must be contiguous=1" in debug_summary
+        assert (
+            "Inplace update to inference tensor outside InferenceMode is not allowed.=1"
+            in debug_summary
+        )
         debug_engine.shutdown()
     finally:
         if old_debug is None:
@@ -234,6 +285,8 @@ def main() -> None:
     _inplace_alias_roundtrip_pair(transition_mod, dtype=torch.bfloat16, device="cpu")
     _real_cpu_backing_group_roundtrip(transition_mod, dtype=torch.float16)
     _real_cpu_backing_group_roundtrip(transition_mod, dtype=torch.bfloat16)
+    _inference_tensor_async_roundtrip(transition_mod, dtype=torch.float16)
+    _inference_tensor_async_roundtrip(transition_mod, dtype=torch.bfloat16)
 
     float32_a = torch.randn(32, dtype=torch.float32)
     float32_b = torch.randn(32, dtype=torch.float32)
@@ -580,6 +633,90 @@ def main() -> None:
     assert pair.in_flight is False
     assert table.get_request_entry("req-1").demotable_pair_ids == {pair.pair_id}
 
+    stale_table = block_mod.LogicalBlockStateTable()
+    stale_table.register_native_block("req-a", 0, 1001)
+    stale_table.register_native_block("req-a", 1, 1002)
+    stale_pair = stale_table.get_pair_by_request_pair_id_in_req("req-a", 0)
+    assert stale_pair is not None
+    stale_pair.cpu_representation = block_mod.ElasticBlockRepresentation.NATIVE_FULL
+    stale_pair.pair_cpu_block_id1 = 2001
+    stale_pair.pair_cpu_block_id2 = 2002
+    stale_table._set_pair_cpu_block_sub_index(stale_pair.pair_id, 0, 0)
+    stale_table._set_pair_cpu_block_sub_index(stale_pair.pair_id, 1, 0)
+    stale_table.cpu_native_to_elastic_candidate_pair_ids.append(stale_pair.pair_id)
+    stale_table._cpu_native_to_elastic_candidate_pair_id_set.add(stale_pair.pair_id)
+    stale_pair.cpu_representation = block_mod.ElasticBlockRepresentation.ELASTIC_FULL
+    skipped_infos = stale_table.pop_cpu_native_to_elastic_candidate_infos(
+        max_candidates_per_step=1,
+        max_intents_per_step=1,
+    )
+    assert skipped_infos == []
+    stale_snapshot = stale_table.get_backup_debug_snapshot()
+    assert stale_snapshot["cpu_native_to_elastic_candidates_popped"] == 1
+    assert stale_snapshot["cpu_native_to_elastic_intents_emitted"] == 0
+    assert stale_snapshot["cpu_split_candidates_skipped_not_native_full"] == 1
+
+    finished_table = block_mod.LogicalBlockStateTable()
+    finished_table.register_native_block("req-b", 0, 3001)
+    finished_table.register_native_block("req-b", 1, 3002)
+    finished_pair = finished_table.get_pair_by_request_pair_id_in_req("req-b", 0)
+    assert finished_pair is not None
+    finished_pair.cpu_representation = block_mod.ElasticBlockRepresentation.NATIVE_FULL
+    finished_pair.pair_cpu_block_id1 = 4001
+    finished_pair.pair_cpu_block_id2 = 4002
+    finished_table._set_pair_cpu_block_sub_index(finished_pair.pair_id, 0, 0)
+    finished_table._set_pair_cpu_block_sub_index(finished_pair.pair_id, 1, 0)
+    finished_table.cpu_native_to_elastic_candidate_pair_ids.append(finished_pair.pair_id)
+    finished_table._cpu_native_to_elastic_candidate_pair_id_set.add(finished_pair.pair_id)
+    finished_table.remove_request("req-b")
+    finished_infos = finished_table.pop_cpu_native_to_elastic_candidate_infos(
+        max_candidates_per_step=1,
+        max_intents_per_step=1,
+    )
+    assert finished_infos == []
+    finished_snapshot = finished_table.get_backup_debug_snapshot()
+    assert finished_snapshot["cpu_native_to_elastic_candidates_popped"] == 1
+    assert finished_snapshot["cpu_split_candidates_skipped_request_finished"] == 1
+
+    scan_table = block_mod.LogicalBlockStateTable()
+    scan_table.register_native_block("req-c", 0, 5001)
+    scan_table.register_native_block("req-c", 1, 5002)
+    scan_table.register_native_block("req-d", 0, 6001)
+    scan_table.register_native_block("req-d", 1, 6002)
+    scan_table.register_native_block("req-e", 0, 7001)
+    scan_table.register_native_block("req-e", 1, 7002)
+    stale_pair_1 = scan_table.get_pair_by_request_pair_id_in_req("req-c", 0)
+    stale_pair_2 = scan_table.get_pair_by_request_pair_id_in_req("req-d", 0)
+    valid_pair = scan_table.get_pair_by_request_pair_id_in_req("req-e", 0)
+    assert stale_pair_1 is not None and stale_pair_2 is not None and valid_pair is not None
+    for idx, stale_pair in enumerate((stale_pair_1, stale_pair_2), start=1):
+        stale_pair.cpu_representation = block_mod.ElasticBlockRepresentation.NATIVE_FULL
+        stale_pair.pair_cpu_block_id1 = 8000 + idx * 10 + 1
+        stale_pair.pair_cpu_block_id2 = 8000 + idx * 10 + 2
+        scan_table._set_pair_cpu_block_sub_index(stale_pair.pair_id, 0, 0)
+        scan_table._set_pair_cpu_block_sub_index(stale_pair.pair_id, 1, 0)
+        scan_table.cpu_native_to_elastic_candidate_pair_ids.append(stale_pair.pair_id)
+        scan_table._cpu_native_to_elastic_candidate_pair_id_set.add(stale_pair.pair_id)
+    valid_pair.cpu_representation = block_mod.ElasticBlockRepresentation.NATIVE_FULL
+    valid_pair.pair_cpu_block_id1 = 9001
+    valid_pair.pair_cpu_block_id2 = 9002
+    scan_table._set_pair_cpu_block_sub_index(valid_pair.pair_id, 0, 0)
+    scan_table._set_pair_cpu_block_sub_index(valid_pair.pair_id, 1, 0)
+    scan_table.cpu_native_to_elastic_candidate_pair_ids.append(valid_pair.pair_id)
+    scan_table._cpu_native_to_elastic_candidate_pair_id_set.add(valid_pair.pair_id)
+    scan_table.remove_request("req-c")
+    scan_table.remove_request("req-d")
+    scanned_infos = scan_table.pop_cpu_native_to_elastic_candidate_infos(
+        max_candidates_per_step=32,
+        max_intents_per_step=1,
+    )
+    assert len(scanned_infos) == 1
+    assert scanned_infos[0][0] == "req-e"
+    scan_snapshot = scan_table.get_backup_debug_snapshot()
+    assert scan_snapshot["cpu_native_to_elastic_candidates_popped"] == 3
+    assert scan_snapshot["cpu_native_to_elastic_intents_emitted"] == 1
+    assert scan_snapshot["cpu_split_candidates_skipped_request_finished"] == 2
+
     table.check_invariants()
 
     outputs_source = (repo_root / "vllm/v1/outputs.py").read_text()
@@ -597,6 +734,11 @@ def main() -> None:
     assert "_elastic_transition_failed_event_count" in manager_source
     assert "ELASTICKV_BACKUP_DEBUG" in manager_source
     assert "[ElasticKV][BackupDebug][control]" in manager_source
+    assert "cpu_split_emit_calls" in manager_source
+    assert "cpu_split_emit_calls_with_intent" in manager_source
+    assert "cpu_split_emit_calls_only_stale" in manager_source
+    assert "max_cpu_split_candidates_checked_per_step = 32" in manager_source
+    assert "cpu_split_candidates_skipped_request_finished" in manager_source
     aggregator_source = (
         repo_root / "vllm/distributed/kv_transfer/kv_connector/utils.py"
     ).read_text()
