@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from typing import TYPE_CHECKING
 
@@ -181,6 +181,18 @@ class CachedRequestData:
 
 @bc_linter_include
 @dataclass
+class ElasticTransitionTaskIntent:
+    request_id: str
+    pair_id: int
+    task_type: str
+    pair_cpu_block_id1: int | None = None
+    pair_cpu_block_sub_index1: int | None = None
+    pair_cpu_block_id2: int | None = None
+    pair_cpu_block_sub_index2: int | None = None
+
+
+@bc_linter_include
+@dataclass
 class SchedulerOutput:
     # list of the requests that are scheduled for the first time.
     # We cache the request's data in each worker process, so that we don't
@@ -238,6 +250,10 @@ class SchedulerOutput:
     # EC Cache Connector metadata
     ec_connector_metadata: ECConnectorMetadata | None = None
 
+    elastic_transition_tasks: list[ElasticTransitionTaskIntent] = field(
+        default_factory=list
+    )
+
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":
         return cls(
@@ -250,6 +266,7 @@ class SchedulerOutput:
             num_common_prefix_blocks=[],
             finished_req_ids=set(),
             free_encoder_mm_hashes=[],
+            elastic_transition_tasks=[],
         )
 
 

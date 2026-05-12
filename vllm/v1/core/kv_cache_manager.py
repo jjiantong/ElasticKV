@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import itertools
+import os
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal, overload
@@ -12,12 +14,32 @@ from vllm.v1.core.elastic_block_state import LogicalBlockStateTable
 from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
+from vllm.v1.core.sched.output import ElasticTransitionTaskIntent
 from vllm.v1.kv_cache_interface import CrossAttentionSpec, KVCacheConfig
 from vllm.v1.kv_offload.elastic_cpu_backing import ElasticKVBackupCompletedEvent
 from vllm.v1.metrics.stats import PrefixCacheStats
 from vllm.v1.request import Request
 
 logger = init_logger(__name__)
+
+
+def _elastic_backup_debug_enabled_from_env() -> bool:
+    return os.environ.get("ELASTICKV_BACKUP_DEBUG", "") in {
+        "1",
+        "true",
+        "True",
+        "TRUE",
+        "yes",
+        "on",
+    }
+
+
+def _elastic_backup_debug_interval_sec_from_env() -> float:
+    raw_value = os.environ.get("ELASTICKV_BACKUP_DEBUG_INTERVAL_SEC", "60")
+    try:
+        return max(1.0, float(raw_value))
+    except ValueError:
+        return 60.0
 
 
 @dataclass
@@ -135,6 +157,18 @@ class KVCacheManager:
         self.logical_block_state_table = LogicalBlockStateTable()
         self._elastic_cpu_backup_warning_counts: dict[str, int] = {}
         self._elastic_transition_failed_event_count = 0
+        self._backup_debug_enabled = _elastic_backup_debug_enabled_from_env()
+        self._backup_debug_interval_sec = _elastic_backup_debug_interval_sec_from_env()
+        self._last_backup_debug_log_at = 0.0
+        self._cpu_full_backup_block_events_total = 0
+        self._cpu_full_backup_duplicate_events_total = 0
+        self._cpu_full_backup_mismatch_events_total = 0
+        self._elastic_transition_events_applied_total = 0
+        self._cpu_split_completion_unknown_pair_total = 0
+        self._cpu_native_to_elastic_success_events_total = 0
+        self._cpu_native_to_elastic_failure_events_total = 0
+        self._cpu_native_to_elastic_transient_requeue_total = 0
+        self._cpu_native_to_elastic_permanent_failure_total = 0
         self._logical_block_canonical_group_index = next(
             (
                 i
@@ -145,6 +179,8 @@ class KVCacheManager:
         )
         self.sync_existing_logical_blocks_calls = 0
         self.sync_scanned_blocks = 0
+        self.max_cpu_split_candidates_per_step = 1
+        self.max_cpu_split_intents_per_step = 1
 
         # Pre-constructed KVCacheBlocks with no blocks, callers should use this
         # via create_kv_cache_blocks instead of creating new ones to avoid GC
@@ -154,6 +190,55 @@ class KVCacheManager:
         self.empty_kv_cache_blocks = KVCacheBlocks(
             tuple(() for _ in range(self.num_kv_cache_groups))
         )
+
+    def _safe_ratio(self, numerator: int, denominator: int) -> float:
+        if denominator <= 0:
+            return 0.0
+        return numerator / denominator
+
+    def _format_backup_debug_summary(self) -> str:
+        snapshot = self.logical_block_state_table.get_backup_debug_snapshot()
+        logical_blocks_registered_total = snapshot["logical_blocks_registered_total"]
+        complete_pairs_total = snapshot["complete_pairs_total"]
+        cpu_native_full_pairs_total = snapshot["cpu_native_full_pairs_total"]
+        cpu_elastic_full_pairs_total = snapshot["cpu_elastic_full_pairs_total"]
+        return (
+            "[ElasticKV][BackupDebug][control] "
+            f"logical_blocks_registered={logical_blocks_registered_total} "
+            f"pairs_created={snapshot['pairs_created_total']} "
+            f"complete_pairs={complete_pairs_total} "
+            f"cpu_full_backup_block_events={self._cpu_full_backup_block_events_total} "
+            f"cpu_full_backup_blocks_recorded={snapshot['cpu_full_backup_blocks_recorded_total']} "
+            f"cpu_full_backup_duplicate_events={self._cpu_full_backup_duplicate_events_total} "
+            f"cpu_full_backup_mismatch_events={self._cpu_full_backup_mismatch_events_total} "
+            f"cpu_native_full_pairs={cpu_native_full_pairs_total} "
+            f"cpu_split_candidates_added={snapshot['cpu_native_to_elastic_candidates_added']} "
+            f"cpu_split_candidates_popped={snapshot['cpu_native_to_elastic_candidates_popped']} "
+            f"cpu_split_candidates_requeued={snapshot['cpu_native_to_elastic_candidates_requeued']} "
+            f"cpu_split_intents_emitted={snapshot['cpu_native_to_elastic_intents_emitted']} "
+            f"cpu_split_intents_skipped_invalid_state={snapshot['cpu_native_to_elastic_intents_skipped_invalid_state']} "
+            f"transition_events_applied={self._elastic_transition_events_applied_total} "
+            f"cpu_split_success_events={self._cpu_native_to_elastic_success_events_total} "
+            f"cpu_split_failure_events={self._cpu_native_to_elastic_failure_events_total} "
+            f"cpu_split_completion_unknown_pair={self._cpu_split_completion_unknown_pair_total} "
+            f"cpu_split_transient_requeue={self._cpu_native_to_elastic_transient_requeue_total} "
+            f"cpu_split_permanent_failure={self._cpu_native_to_elastic_permanent_failure_total} "
+            f"cpu_elastic_full_pairs={cpu_elastic_full_pairs_total} "
+            f"cpu_elastic_full_blocks={snapshot['cpu_elastic_full_blocks_total']} "
+            f"cpu_split_candidate_queue_len={snapshot['cpu_native_to_elastic_candidate_queue_len']} "
+            f"cpu_backup_block_ratio={self._safe_ratio(snapshot['cpu_full_backup_blocks_recorded_total'], logical_blocks_registered_total):.3f} "
+            f"cpu_native_pair_ratio={self._safe_ratio(cpu_native_full_pairs_total, complete_pairs_total):.3f} "
+            f"cpu_split_pair_ratio={self._safe_ratio(cpu_elastic_full_pairs_total, cpu_native_full_pairs_total):.3f}"
+        )
+
+    def _maybe_log_backup_debug_summary(self, *, force: bool = False) -> None:
+        if not self._backup_debug_enabled:
+            return
+        now = time.monotonic()
+        if not force and (now - self._last_backup_debug_log_at) < self._backup_debug_interval_sec:
+            return
+        self._last_backup_debug_log_at = now
+        logger.info("%s", self._format_backup_debug_summary())
 
     def _should_log_elastic_cpu_backup_warning(self, key: str) -> bool:
         count = self._elastic_cpu_backup_warning_counts.get(key, 0) + 1
@@ -534,6 +619,7 @@ class KVCacheManager:
         self, events: Sequence[ElasticKVBackupCompletedEvent]
     ) -> None:
         for event in events:
+            self._cpu_full_backup_block_events_total += 1
             try:
                 status = self.logical_block_state_table.mark_cpu_full_backup_completed(
                     request_id=event.request_id,
@@ -548,6 +634,7 @@ class KVCacheManager:
                     if "Native block mismatch" in str(exc)
                     else "conflicting_cpu_full_backup"
                 )
+                self._cpu_full_backup_mismatch_events_total += 1
                 if self._should_log_elastic_cpu_backup_warning(warning_key):
                     logger.warning("Ignoring invalid ElasticKV CPU FULL backup event: %s", exc)
                 continue
@@ -566,10 +653,13 @@ class KVCacheManager:
                         )
                 continue
             if status == "duplicate_idempotent":
+                self._cpu_full_backup_duplicate_events_total += 1
                 continue
+        self._maybe_log_backup_debug_summary()
 
     def apply_elastic_transition_events(self, events: Sequence[object]) -> None:
         for event in events:
+            self._elastic_transition_events_applied_total += 1
             try:
                 status = self.logical_block_state_table.apply_transition_completion(event)
             except ValueError as exc:
@@ -581,6 +671,13 @@ class KVCacheManager:
                     )
                 continue
             if status == "missing":
+                task_type = getattr(
+                    getattr(event, "task_type", None),
+                    "value",
+                    getattr(event, "task_type", None),
+                )
+                if task_type == "CPU_NATIVE_TO_ELASTIC":
+                    self._cpu_split_completion_unknown_pair_total += 1
                 if self._should_log_elastic_cpu_backup_warning(
                     "missing_transition_pair"
                 ):
@@ -594,6 +691,61 @@ class KVCacheManager:
                 continue
             if status == "failed":
                 self._elastic_transition_failed_event_count += 1
+                task_type = getattr(
+                    getattr(event, "task_type", None),
+                    "value",
+                    getattr(event, "task_type", None),
+                )
+                error_message = getattr(event, "error_message", None)
+                if task_type == "CPU_NATIVE_TO_ELASTIC":
+                    self._cpu_native_to_elastic_failure_events_total += 1
+                    if error_message in {
+                        "skipped_restore_backlog",
+                        "skipped_pending_limit",
+                        "skipped_inflight",
+                    }:
+                        self._cpu_native_to_elastic_transient_requeue_total += 1
+                    else:
+                        self._cpu_native_to_elastic_permanent_failure_total += 1
+            elif (
+                getattr(
+                    getattr(event, "task_type", None),
+                    "value",
+                    getattr(event, "task_type", None),
+                )
+                == "CPU_NATIVE_TO_ELASTIC"
+            ):
+                self._cpu_native_to_elastic_success_events_total += 1
+        self._maybe_log_backup_debug_summary()
+
+    def emit_cpu_native_to_elastic_intents(self) -> list[ElasticTransitionTaskIntent]:
+        candidate_infos = (
+            self.logical_block_state_table.pop_cpu_native_to_elastic_candidate_infos(
+                max_candidates_per_step=self.max_cpu_split_candidates_per_step,
+                max_intents_per_step=self.max_cpu_split_intents_per_step,
+            )
+        )
+        intents = [
+            ElasticTransitionTaskIntent(
+                request_id=request_id,
+                pair_id=pair_id,
+                task_type="CPU_NATIVE_TO_ELASTIC",
+                pair_cpu_block_id1=pair_cpu_block_id1,
+                pair_cpu_block_sub_index1=pair_cpu_block_sub_index1,
+                pair_cpu_block_id2=pair_cpu_block_id2,
+                pair_cpu_block_sub_index2=pair_cpu_block_sub_index2,
+            )
+            for (
+                request_id,
+                pair_id,
+                pair_cpu_block_id1,
+                pair_cpu_block_sub_index1,
+                pair_cpu_block_id2,
+                pair_cpu_block_sub_index2,
+            ) in candidate_infos
+        ]
+        self._maybe_log_backup_debug_summary()
+        return intents
 
     def remove_skipped_blocks(
         self, request_id: str, total_computed_tokens: int

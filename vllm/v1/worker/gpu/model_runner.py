@@ -11,6 +11,7 @@ import torch.nn as nn
 
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 from vllm.distributed.parallel_state import prepare_communication_buffer_for_model
 from vllm.forward_context import set_forward_context
 from vllm.logger import init_logger
@@ -204,6 +205,31 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             transition_events
         )
         return kv_connector_output
+
+    def _resolve_cpu_native_to_elastic_tensor_groups(self, intent: object):
+        if not has_kv_transfer_group():
+            raise ValueError("CPU split intent requires an active KV transfer group")
+        kv_transfer_group = get_kv_transfer_group()
+        if not hasattr(kv_transfer_group, "build_cpu_native_to_elastic_tensor_groups"):
+            raise ValueError(
+                "Current KV connector does not expose CPU transition buffers"
+            )
+        return kv_transfer_group.build_cpu_native_to_elastic_tensor_groups(
+            cpu_block_id1=getattr(intent, "pair_cpu_block_id1"),
+            cpu_block_sub_index1=getattr(intent, "pair_cpu_block_sub_index1"),
+            cpu_block_id2=getattr(intent, "pair_cpu_block_id2"),
+            cpu_block_sub_index2=getattr(intent, "pair_cpu_block_sub_index2"),
+        )
+
+    def _submit_elastic_transition_tasks(
+        self, scheduler_output: SchedulerOutput
+    ) -> None:
+        if not scheduler_output.elastic_transition_tasks:
+            return
+        self.elastic_transition_engine.submit_cpu_native_to_elastic_intents(
+            scheduler_output.elastic_transition_tasks,
+            self._resolve_cpu_native_to_elastic_tensor_groups,
+        )
 
     def update_max_model_len(self, max_model_len: int) -> None:
         self.max_model_len = max_model_len
@@ -832,6 +858,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         skip_attn_for_dummy_run: bool = False,
     ) -> ModelRunnerOutput | None:
         assert intermediate_tensors is None
+        self._submit_elastic_transition_tasks(scheduler_output)
         if not dummy_run:
             # Update the request states.
             self.finish_requests(scheduler_output)

@@ -121,6 +121,21 @@ class OffloadingConnector(KVConnectorBase_V1):
         assert self.connector_worker is not None
         return self.connector_worker.get_elastic_backup_events()
 
+    def build_cpu_native_to_elastic_tensor_groups(
+        self,
+        cpu_block_id1: int,
+        cpu_block_sub_index1: int,
+        cpu_block_id2: int,
+        cpu_block_sub_index2: int,
+    ) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
+        assert self.connector_worker is not None
+        return self.connector_worker.build_cpu_native_to_elastic_tensor_groups(
+            cpu_block_id1=cpu_block_id1,
+            cpu_block_sub_index1=cpu_block_sub_index1,
+            cpu_block_id2=cpu_block_id2,
+            cpu_block_sub_index2=cpu_block_sub_index2,
+        )
+
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
     ) -> tuple[int | None, bool]:
@@ -656,3 +671,22 @@ class OffloadingConnectorWorker:
         events = self._completed_elastic_backup_events
         self._completed_elastic_backup_events = []
         return events
+
+    def build_cpu_native_to_elastic_tensor_groups(
+        self,
+        cpu_block_id1: int,
+        cpu_block_sub_index1: int,
+        cpu_block_id2: int,
+        cpu_block_sub_index2: int,
+    ) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
+        if not hasattr(self.spec, "build_cpu_native_to_elastic_tensor_groups"):
+            raise ValueError(
+                "Current offloading spec does not expose CPU elastic transition "
+                "tensors"
+            )
+        return self.spec.build_cpu_native_to_elastic_tensor_groups(
+            cpu_block_id1=cpu_block_id1,
+            cpu_block_sub_index1=cpu_block_sub_index1,
+            cpu_block_id2=cpu_block_id2,
+            cpu_block_sub_index2=cpu_block_sub_index2,
+        )

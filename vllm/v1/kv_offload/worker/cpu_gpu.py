@@ -10,6 +10,9 @@ from vllm.logger import init_logger
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.kv_offload.mediums import BlockIDsLoadStoreSpec
+from vllm.v1.worker.elastic_transition_engine import (
+    build_inplace_cpu_native_to_elastic_group,
+)
 from vllm.v1.kv_offload.worker.worker import (
     OffloadingHandler,
     TransferResult,
@@ -208,6 +211,7 @@ class CpuGpuOffloadingHandlers:
         cpu_block_size_factor = cpu_block_size // kernel_block_size
         gpu_block_size_factor = gpu_block_size // kernel_block_size
         num_cpu_kernel_blocks = num_cpu_blocks * cpu_block_size_factor
+        self.cpu_block_size_factor = cpu_block_size_factor
 
         pin_memory = is_pin_memory_available()
         logger.info("Allocating %d CPU tensors...", len(parsed_gpu_tensors))
@@ -228,6 +232,8 @@ class CpuGpuOffloadingHandlers:
             gpu_tensors.extend(gpu_tensor.unbind(0) if split_k_and_v else [gpu_tensor])
             cpu_tensors.extend(cpu_tensor.unbind(0) if split_k_and_v else [cpu_tensor])
 
+        self.cpu_tensors = cpu_tensors
+
         self.gpu_to_cpu_handler = SingleDirectionOffloadingHandler(
             src_tensors=gpu_tensors,
             dst_tensors=cpu_tensors,
@@ -241,3 +247,28 @@ class CpuGpuOffloadingHandlers:
             src_block_size_factor=cpu_block_size_factor,
             dst_block_size_factor=gpu_block_size_factor,
         )
+
+    def build_cpu_native_to_elastic_tensor_groups(
+        self,
+        cpu_block_id1: int,
+        cpu_block_sub_index1: int,
+        cpu_block_id2: int,
+        cpu_block_sub_index2: int,
+    ) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
+        block_idx1 = cpu_block_id1 * self.cpu_block_size_factor + cpu_block_sub_index1
+        block_idx2 = cpu_block_id2 * self.cpu_block_size_factor + cpu_block_sub_index2
+        tensor_groups: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
+        for cpu_tensor in self.cpu_tensors:
+            if block_idx1 >= cpu_tensor.shape[0] or block_idx2 >= cpu_tensor.shape[0]:
+                raise ValueError(
+                    "CPU block index out of range for ElasticTransitionEngine: "
+                    f"block_idx1={block_idx1}, block_idx2={block_idx2}, "
+                    f"num_blocks={cpu_tensor.shape[0]}"
+                )
+            tensor_groups.append(
+                build_inplace_cpu_native_to_elastic_group(
+                    cpu_tensor[block_idx1],
+                    cpu_tensor[block_idx2],
+                )
+            )
+        return tensor_groups

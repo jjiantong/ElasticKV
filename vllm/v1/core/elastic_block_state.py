@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from enum import Enum
 
@@ -101,11 +101,26 @@ class LogicalBlockStateTable:
         self.request_block_keys: dict[str, set[LogicalBlockKey]] = defaultdict(set)
         self.request_pair_to_id: dict[ElasticPairKey, int] = {}
         self.pair_slot_to_block_key: dict[tuple[int, int], LogicalBlockKey] = {}
+        self.pair_slot_to_cpu_block_sub_index: dict[tuple[int, int], int] = {}
         self.gpu_block_to_pair_slot: dict[int, tuple[int, int]] = {}
+        self.cpu_native_to_elastic_candidate_pair_ids: deque[int] = deque()
+        self._cpu_native_to_elastic_candidate_pair_id_set: set[int] = set()
         self.next_pair_id = 1
         self.register_native_block_calls = 0
         self.registered_blocks = 0
         self.remove_request_calls = 0
+        self.cpu_native_to_elastic_candidates_added = 0
+        self.cpu_native_to_elastic_candidates_popped = 0
+        self.cpu_native_to_elastic_intents_emitted = 0
+        self.cpu_native_to_elastic_candidates_requeued = 0
+        self.cpu_native_to_elastic_intents_skipped_invalid_state = 0
+        self.pairs_created_total = 0
+        self.complete_pairs_total = 0
+        self.cpu_full_backup_blocks_recorded_total = 0
+        self.cpu_native_full_pairs_total = 0
+        self.cpu_elastic_full_pairs_total = 0
+        self._complete_pair_ids_current: set[int] = set()
+        self._complete_pair_ids_ever: set[int] = set()
 
     def _normalize_transition_task_type(self, task_type: object) -> str:
         if hasattr(task_type, "value"):
@@ -135,6 +150,7 @@ class LogicalBlockStateTable:
             pair_id_in_req=pair_id_in_req,
         )
         self.next_pair_id += 1
+        self.pairs_created_total += 1
         self.pairs_by_id[pair_entry.pair_id] = pair_entry
         self.request_pair_to_id[pair_key] = pair_entry.pair_id
         request_entry = self._get_or_create_request_entry(request_id)
@@ -166,10 +182,26 @@ class LogicalBlockStateTable:
     def _get_pair_cpu_block_id(self, pair: ElasticPairEntry, pair_slot: int) -> int | None:
         return pair.pair_cpu_block_id1 if pair_slot == 0 else pair.pair_cpu_block_id2
 
+    def _set_pair_cpu_block_sub_index(
+        self, pair_id: int, pair_slot: int, cpu_block_sub_index: int | None
+    ) -> None:
+        pair_slot_key = self._get_pair_slot_key(pair_id, pair_slot)
+        if cpu_block_sub_index is None:
+            self.pair_slot_to_cpu_block_sub_index.pop(pair_slot_key, None)
+        else:
+            self.pair_slot_to_cpu_block_sub_index[pair_slot_key] = cpu_block_sub_index
+
+    def _get_pair_cpu_block_sub_index(self, pair_id: int, pair_slot: int) -> int | None:
+        return self.pair_slot_to_cpu_block_sub_index.get(
+            self._get_pair_slot_key(pair_id, pair_slot)
+        )
+
     def _clear_pair_cpu_backing(self, pair: ElasticPairEntry) -> None:
         pair.cpu_representation = None
         pair.pair_cpu_block_id1 = None
         pair.pair_cpu_block_id2 = None
+        self._set_pair_cpu_block_sub_index(pair.pair_id, 0, None)
+        self._set_pair_cpu_block_sub_index(pair.pair_id, 1, None)
         pair.in_flight = False
 
     def _pair_slots_present(self, pair_id: int) -> tuple[bool, bool]:
@@ -192,11 +224,21 @@ class LogicalBlockStateTable:
         if not slot0_present:
             pair.pair_gpu_block_id1 = None
             pair.pair_cpu_block_id1 = None
+            self._set_pair_cpu_block_sub_index(pair_id, 0, None)
         if not slot1_present:
             pair.pair_gpu_block_id2 = None
             pair.pair_cpu_block_id2 = None
+            self._set_pair_cpu_block_sub_index(pair_id, 1, None)
         if pair.pair_cpu_block_id1 is None or pair.pair_cpu_block_id2 is None:
             pair.cpu_representation = None
+        if is_complete:
+            if pair_id not in self._complete_pair_ids_current:
+                self._complete_pair_ids_current.add(pair_id)
+                if pair_id not in self._complete_pair_ids_ever:
+                    self._complete_pair_ids_ever.add(pair_id)
+                    self.complete_pairs_total += 1
+        else:
+            self._complete_pair_ids_current.discard(pair_id)
 
     def _pair_is_complete(self, pair_id: int) -> bool:
         slot0_present, slot1_present = self._pair_slots_present(pair_id)
@@ -215,6 +257,45 @@ class LogicalBlockStateTable:
             and not pair.keep_full
             and pair.pair_gpu_block_id2 is not None
         )
+
+    def _is_pair_cpu_native_to_elastic_candidate(self, pair: ElasticPairEntry) -> bool:
+        return (
+            self._pair_is_complete(pair.pair_id)
+            and pair.cpu_representation == ElasticBlockRepresentation.NATIVE_FULL
+            and not pair.in_flight
+            and pair.pair_cpu_block_id1 is not None
+            and pair.pair_cpu_block_id2 is not None
+            and self._get_pair_cpu_block_sub_index(pair.pair_id, 0) is not None
+            and self._get_pair_cpu_block_sub_index(pair.pair_id, 1) is not None
+        )
+
+    def _enqueue_cpu_native_to_elastic_candidate(self, pair_id: int) -> None:
+        if pair_id in self._cpu_native_to_elastic_candidate_pair_id_set:
+            return
+        pair = self.pairs_by_id.get(pair_id)
+        if pair is None or not self._is_pair_cpu_native_to_elastic_candidate(pair):
+            return
+        self._cpu_native_to_elastic_candidate_pair_id_set.add(pair_id)
+        self.cpu_native_to_elastic_candidate_pair_ids.append(pair_id)
+        self.cpu_native_to_elastic_candidates_added += 1
+
+    def _requeue_cpu_native_to_elastic_candidate(self, pair_id: int) -> None:
+        previous_added = self.cpu_native_to_elastic_candidates_added
+        self._enqueue_cpu_native_to_elastic_candidate(pair_id)
+        if self.cpu_native_to_elastic_candidates_added != previous_added:
+            self.cpu_native_to_elastic_candidates_requeued += 1
+
+    def _is_transient_cpu_native_to_elastic_skip(self, event: object) -> bool:
+        if self._normalize_transition_task_type(getattr(event, "task_type")) != (
+            "CPU_NATIVE_TO_ELASTIC"
+        ):
+            return False
+        error_message = getattr(event, "error_message", None)
+        return error_message in {
+            "skipped_restore_backlog",
+            "skipped_pending_limit",
+            "skipped_inflight",
+        }
 
     def _refresh_request_entry(self, request_id: str) -> None:
         request_entry = self.requests.get(request_id)
@@ -371,6 +452,7 @@ class LogicalBlockStateTable:
         pair = self.pairs_by_id.get(record.pair_id)
         pair_slot_key = self._get_pair_slot_key(record.pair_id, record.pair_slot)
         self.pair_slot_to_block_key.pop(pair_slot_key, None)
+        self._set_pair_cpu_block_sub_index(record.pair_id, record.pair_slot, None)
         if pair is None:
             return
 
@@ -401,6 +483,7 @@ class LogicalBlockStateTable:
                 if existing_pair_id != pair.pair_id
             ]
             request_entry.demotable_pair_ids.discard(pair.pair_id)
+        self._cpu_native_to_elastic_candidate_pair_id_set.discard(pair.pair_id)
         self.request_pair_to_id.pop(
             ElasticPairKey(request_id=pair.request_id, pair_id_in_req=pair.pair_id_in_req),
             None,
@@ -424,6 +507,7 @@ class LogicalBlockStateTable:
             self.pair_slot_to_block_key.pop(
                 self._get_pair_slot_key(record.pair_id, record.pair_slot), None
             )
+            self._set_pair_cpu_block_sub_index(record.pair_id, record.pair_slot, None)
             self.block_records.pop(
                 LogicalBlockKey(request_id=request_id, block_id_in_req=record.block_id_in_req),
                 None,
@@ -433,6 +517,7 @@ class LogicalBlockStateTable:
         self.request_block_keys.pop(request_id, None)
         if request_entry is not None:
             for pair_id in request_entry.pair_ids:
+                self._cpu_native_to_elastic_candidate_pair_id_set.discard(pair_id)
                 pair = self.pairs_by_id.pop(pair_id, None)
                 if pair is not None:
                     self.request_pair_to_id.pop(
@@ -493,6 +578,7 @@ class LogicalBlockStateTable:
             raise ValueError(f"Unsupported transition task type: {task_type_name}")
 
         pair.in_flight = True
+        self._cpu_native_to_elastic_candidate_pair_id_set.discard(pair_id)
         self._refresh_request_entry(pair.request_id)
 
     def apply_transition_completion(self, event: object) -> str:
@@ -509,17 +595,75 @@ class LogicalBlockStateTable:
             elif task_type_name == "GPU_ELASTIC_TO_NATIVE":
                 pair.representation = ElasticBlockRepresentation.NATIVE_FULL
             elif task_type_name == "CPU_NATIVE_TO_ELASTIC":
+                if pair.cpu_representation != ElasticBlockRepresentation.ELASTIC_FULL:
+                    self.cpu_elastic_full_pairs_total += 1
                 pair.cpu_representation = ElasticBlockRepresentation.ELASTIC_FULL
+                self._set_pair_cpu_block_sub_index(pair.pair_id, 0, None)
+                self._set_pair_cpu_block_sub_index(pair.pair_id, 1, None)
             else:
                 raise ValueError(
                     f"Unsupported transition completion task type: {task_type_name}"
                 )
             status = "applied"
         else:
+            if self._is_transient_cpu_native_to_elastic_skip(event):
+                self._requeue_cpu_native_to_elastic_candidate(pair.pair_id)
             status = "failed"
 
         self._refresh_request_entry(pair.request_id)
         return status
+
+    def pop_cpu_native_to_elastic_candidate_infos(
+        self, max_candidates_per_step: int, max_intents_per_step: int
+    ) -> list[tuple[str, int, int, int, int, int]]:
+        if max_candidates_per_step <= 0 or max_intents_per_step <= 0:
+            return []
+
+        candidate_infos: list[tuple[str, int, int, int, int, int]] = []
+        candidates_examined = 0
+        while (
+            self.cpu_native_to_elastic_candidate_pair_ids
+            and candidates_examined < max_candidates_per_step
+            and len(candidate_infos) < max_intents_per_step
+        ):
+            pair_id = self.cpu_native_to_elastic_candidate_pair_ids.popleft()
+            self._cpu_native_to_elastic_candidate_pair_id_set.discard(pair_id)
+            self.cpu_native_to_elastic_candidates_popped += 1
+            candidates_examined += 1
+
+            pair = self.pairs_by_id.get(pair_id)
+            if pair is None or not self._is_pair_cpu_native_to_elastic_candidate(pair):
+                continue
+
+            try:
+                self.mark_transition_submitted(pair_id, "CPU_NATIVE_TO_ELASTIC")
+            except ValueError:
+                self.cpu_native_to_elastic_intents_skipped_invalid_state += 1
+                continue
+
+            assert pair.pair_cpu_block_id1 is not None
+            assert pair.pair_cpu_block_id2 is not None
+            sub_index1 = self._get_pair_cpu_block_sub_index(pair_id, 0)
+            sub_index2 = self._get_pair_cpu_block_sub_index(pair_id, 1)
+            if sub_index1 is None or sub_index2 is None:
+                self.cpu_native_to_elastic_intents_skipped_invalid_state += 1
+                pair.in_flight = False
+                self._refresh_request_entry(pair.request_id)
+                continue
+
+            candidate_infos.append(
+                (
+                    pair.request_id,
+                    pair.pair_id,
+                    pair.pair_cpu_block_id1,
+                    sub_index1,
+                    pair.pair_cpu_block_id2,
+                    sub_index2,
+                )
+            )
+            self.cpu_native_to_elastic_intents_emitted += 1
+
+        return candidate_infos
 
     def mark_cpu_full_backup_completed(
         self,
@@ -558,12 +702,50 @@ class LogicalBlockStateTable:
             )
 
         self._set_pair_cpu_block_id(pair, record.pair_slot, cpu_block_id)
+        self._set_pair_cpu_block_sub_index(
+            pair.pair_id, record.pair_slot, cpu_block_sub_index
+        )
+        self.cpu_full_backup_blocks_recorded_total += 1
         if pair.pair_cpu_block_id1 is not None and pair.pair_cpu_block_id2 is not None:
+            if pair.cpu_representation != ElasticBlockRepresentation.NATIVE_FULL:
+                self.cpu_native_full_pairs_total += 1
             pair.cpu_representation = ElasticBlockRepresentation.NATIVE_FULL
+            self._enqueue_cpu_native_to_elastic_candidate(pair.pair_id)
         else:
             pair.cpu_representation = None
         self._refresh_request_entry(request_id)
         return "applied"
+
+    def get_backup_debug_snapshot(self) -> dict[str, int]:
+        return {
+            "logical_blocks_registered_total": self.registered_blocks,
+            "pairs_created_total": self.pairs_created_total,
+            "complete_pairs_total": self.complete_pairs_total,
+            "cpu_full_backup_blocks_recorded_total": (
+                self.cpu_full_backup_blocks_recorded_total
+            ),
+            "cpu_native_full_pairs_total": self.cpu_native_full_pairs_total,
+            "cpu_native_to_elastic_candidates_added": (
+                self.cpu_native_to_elastic_candidates_added
+            ),
+            "cpu_native_to_elastic_candidates_popped": (
+                self.cpu_native_to_elastic_candidates_popped
+            ),
+            "cpu_native_to_elastic_candidates_requeued": (
+                self.cpu_native_to_elastic_candidates_requeued
+            ),
+            "cpu_native_to_elastic_intents_emitted": (
+                self.cpu_native_to_elastic_intents_emitted
+            ),
+            "cpu_native_to_elastic_intents_skipped_invalid_state": (
+                self.cpu_native_to_elastic_intents_skipped_invalid_state
+            ),
+            "cpu_native_to_elastic_candidate_queue_len": len(
+                self.cpu_native_to_elastic_candidate_pair_ids
+            ),
+            "cpu_elastic_full_pairs_total": self.cpu_elastic_full_pairs_total,
+            "cpu_elastic_full_blocks_total": self.cpu_elastic_full_pairs_total * 2,
+        }
 
     def stats(self) -> LogicalBlockStateTableStats:
         num_complete_pairs = 0
@@ -630,6 +812,15 @@ class LogicalBlockStateTable:
                     record.pair_id,
                     record.pair_slot,
                 )
+            cpu_block_id = self._get_pair_cpu_block_id(pair, record.pair_slot)
+            cpu_block_sub_index = self._get_pair_cpu_block_sub_index(
+                record.pair_id, record.pair_slot
+            )
+            if cpu_block_id is None:
+                assert cpu_block_sub_index is None
+            if pair.cpu_representation == ElasticBlockRepresentation.ELASTIC_FULL:
+                assert self._get_pair_cpu_block_sub_index(record.pair_id, 0) is None
+                assert self._get_pair_cpu_block_sub_index(record.pair_id, 1) is None
 
         for request_id, request_entry in self.requests.items():
             for pair_id in request_entry.pair_ids:
@@ -654,3 +845,8 @@ class LogicalBlockStateTable:
             pair_id, pair_slot = pair_slot_key
             pair = self.pairs_by_id[pair_id]
             assert self._get_pair_gpu_block_id(pair, pair_slot) == gpu_block_id
+
+        for pair_id in self.cpu_native_to_elastic_candidate_pair_ids:
+            assert pair_id in self._cpu_native_to_elastic_candidate_pair_id_set
+        for pair_id in self._cpu_native_to_elastic_candidate_pair_id_set:
+            assert pair_id in self.pairs_by_id or pair_id not in self.cpu_native_to_elastic_candidate_pair_ids

@@ -731,6 +731,31 @@ class GPUModelRunner(
         )
         return kv_connector_output
 
+    def _resolve_cpu_native_to_elastic_tensor_groups(self, intent: object):
+        if not has_kv_transfer_group():
+            raise ValueError("CPU split intent requires an active KV transfer group")
+        kv_transfer_group = get_kv_transfer_group()
+        if not hasattr(kv_transfer_group, "build_cpu_native_to_elastic_tensor_groups"):
+            raise ValueError(
+                "Current KV connector does not expose CPU transition buffers"
+            )
+        return kv_transfer_group.build_cpu_native_to_elastic_tensor_groups(
+            cpu_block_id1=getattr(intent, "pair_cpu_block_id1"),
+            cpu_block_sub_index1=getattr(intent, "pair_cpu_block_sub_index1"),
+            cpu_block_id2=getattr(intent, "pair_cpu_block_id2"),
+            cpu_block_sub_index2=getattr(intent, "pair_cpu_block_sub_index2"),
+        )
+
+    def _submit_elastic_transition_tasks(
+        self, scheduler_output: "SchedulerOutput"
+    ) -> None:
+        if not scheduler_output.elastic_transition_tasks:
+            return
+        self.elastic_transition_engine.submit_cpu_native_to_elastic_intents(
+            scheduler_output.elastic_transition_tasks,
+            self._resolve_cpu_native_to_elastic_tensor_groups,
+        )
+
     def reset_mm_cache(self) -> None:
         if self.mm_budget:
             self.mm_budget.reset_cache()
@@ -3302,6 +3327,8 @@ class GPUModelRunner(
                 capturer.clear_buffer()  # noqa
             else:
                 logger.error("RoutedExpertsCapturer not initialized.")
+
+        self._submit_elastic_transition_tasks(scheduler_output)
 
         if scheduler_output.preempted_req_ids and has_kv_transfer_group():
             get_kv_transfer_group().handle_preemptions(

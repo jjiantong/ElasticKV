@@ -50,7 +50,7 @@ class ServeSubcommand(CLISubcommand):
         if hasattr(args, "model_tag") and args.model_tag is not None:
             args.model = args.model_tag
 
-        print(f"[ElasticKV][Serve-ori] model={args.model}")
+        print(f"[ElasticKV][Serve-ori-transition] model={args.model}")
         
         if args.headless:
             if args.api_server_count is not None and args.api_server_count > 0:
