@@ -1,0 +1,579 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+from __future__ import annotations
+
+import enum
+import importlib.util
+import pathlib
+import sys
+import types
+
+import pytest
+import torch
+import triton
+import triton.language as tl
+
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+
+
+def _load_module(name: str, path: pathlib.Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+def _ensure_package(name: str):
+    module = sys.modules.get(name)
+    if module is None:
+        module = types.ModuleType(name)
+        module.__path__ = []  # type: ignore[attr-defined]
+        sys.modules[name] = module
+    return module
+
+
+def _install_logger_stub() -> None:
+    logger_mod = types.ModuleType("vllm.logger")
+
+    class _Logger:
+        def info_once(self, *args, **kwargs):
+            return None
+
+        def warning_once(self, *args, **kwargs):
+            return None
+
+        def info(self, *args, **kwargs):
+            return None
+
+        def debug(self, *args, **kwargs):
+            return None
+
+    logger_mod.init_logger = lambda name: _Logger()
+    sys.modules["vllm.logger"] = logger_mod
+
+
+def _install_registry_stubs() -> None:
+    _ensure_package("vllm")
+    _ensure_package("vllm.utils")
+    _install_logger_stub()
+
+    import_utils = types.ModuleType("vllm.utils.import_utils")
+    import_utils.resolve_obj_by_qualname = lambda qualname: qualname
+    sys.modules["vllm.utils.import_utils"] = import_utils
+
+
+def _install_backend_stubs() -> None:
+    _ensure_package("vllm")
+    _ensure_package("vllm.config")
+    _ensure_package("vllm.config.cache")
+    _ensure_package("vllm.model_executor")
+    _ensure_package("vllm.model_executor.layers")
+    _ensure_package("vllm.model_executor.layers.quantization")
+    _ensure_package("vllm.model_executor.layers.quantization.utils")
+    _ensure_package("vllm.platforms")
+    _ensure_package("vllm.platforms.interface")
+    _ensure_package("vllm.utils")
+    _ensure_package("vllm.v1")
+    _ensure_package("vllm.v1.attention")
+    _ensure_package("vllm.v1.attention.ops")
+    _ensure_package("vllm.v1.kv_cache_interface")
+    _install_logger_stub()
+
+    config_mod = sys.modules["vllm.config"]
+
+    class _CUDAGraphMode:
+        FULL_AND_PIECEWISE = "full_and_piecewise"
+        FULL_DECODE_ONLY = "full_decode_only"
+        FULL = "full"
+
+    config_mod.CUDAGraphMode = _CUDAGraphMode
+    config_mod.VllmConfig = object
+
+    cache_mod = sys.modules["vllm.config.cache"]
+    cache_mod.CacheDType = str
+
+    quant_utils_mod = types.ModuleType(
+        "vllm.model_executor.layers.quantization.utils.quant_utils"
+    )
+    quant_utils_mod.QuantKey = object
+    quant_utils_mod.kFp8StaticTensorSym = object()
+    sys.modules[
+        "vllm.model_executor.layers.quantization.utils.quant_utils"
+    ] = quant_utils_mod
+
+    current_platform = types.SimpleNamespace(
+        fp8_dtype=lambda: torch.float16,
+        is_cuda=lambda: False,
+    )
+    sys.modules["vllm.platforms"].current_platform = current_platform
+
+    interface_mod = sys.modules["vllm.platforms.interface"]
+
+    class DeviceCapability:
+        def __init__(self, major: int, minor: int):
+            self.major = major
+            self.minor = minor
+
+    interface_mod.DeviceCapability = DeviceCapability
+
+    math_utils_mod = types.ModuleType("vllm.utils.math_utils")
+    math_utils_mod.next_power_of_2 = lambda value: 1 << (value - 1).bit_length()
+    sys.modules["vllm.utils.math_utils"] = math_utils_mod
+
+    backend_mod = types.ModuleType("vllm.v1.attention.backend")
+
+    class AttentionType(str, enum.Enum):
+        DECODER = "decoder"
+        ENCODER = "encoder"
+        ENCODER_ONLY = "encoder_only"
+        ENCODER_DECODER = "encoder_decoder"
+
+    class MultipleOf:
+        def __init__(self, base: int):
+            self.base = base
+
+    class AttentionBackend:
+        pass
+
+    class AttentionImpl:
+        pass
+
+    class AttentionCGSupport(enum.Enum):
+        ALWAYS = 3
+
+    class AttentionMetadataBuilder:
+        def __class_getitem__(cls, item):
+            return cls
+
+        def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
+            self.kv_cache_spec = kv_cache_spec
+            self.layer_names = layer_names
+            self.vllm_config = vllm_config
+            self.device = device
+
+    class CommonAttentionMetadata:
+        pass
+
+    backend_mod.AttentionBackend = AttentionBackend
+    backend_mod.AttentionCGSupport = AttentionCGSupport
+    backend_mod.AttentionImpl = AttentionImpl
+    backend_mod.AttentionMetadataBuilder = AttentionMetadataBuilder
+    backend_mod.AttentionType = AttentionType
+    backend_mod.CommonAttentionMetadata = CommonAttentionMetadata
+    backend_mod.MultipleOf = MultipleOf
+    sys.modules["vllm.v1.attention.backend"] = backend_mod
+
+    prefill_mod = types.ModuleType("vllm.v1.attention.ops.triton_prefill_attention")
+    prefill_mod.context_attention_fwd = lambda **kwargs: None
+    sys.modules["vllm.v1.attention.ops.triton_prefill_attention"] = prefill_mod
+
+    reshape_mod = types.ModuleType("vllm.v1.attention.ops.triton_reshape_and_cache_flash")
+    reshape_mod.triton_reshape_and_cache_flash = lambda *args, **kwargs: None
+    sys.modules[
+        "vllm.v1.attention.ops.triton_reshape_and_cache_flash"
+    ] = reshape_mod
+
+    native_unified_mod = types.ModuleType("vllm.v1.attention.ops.triton_unified_attention")
+    native_unified_mod.unified_attention = lambda **kwargs: None
+    sys.modules["vllm.v1.attention.ops.triton_unified_attention"] = native_unified_mod
+
+    elastic_unified_mod = types.ModuleType(
+        "vllm.v1.attention.ops.elastic_triton_unified_attention"
+    )
+    elastic_unified_mod.elastic_unified_attention = lambda **kwargs: None
+    sys.modules[
+        "vllm.v1.attention.ops.elastic_triton_unified_attention"
+    ] = elastic_unified_mod
+
+    kv_cache_mod = sys.modules["vllm.v1.kv_cache_interface"]
+    kv_cache_mod.AttentionSpec = object
+
+    _ensure_package("vllm.v1.attention")
+    _load_module(
+        "vllm.v1.attention.elastic_metadata",
+        ROOT / "vllm/v1/attention/elastic_metadata.py",
+    )
+
+
+def _install_kernel_stubs() -> None:
+    _ensure_package("vllm")
+    _ensure_package("vllm.platforms")
+    _ensure_package("vllm.v1")
+    _ensure_package("vllm.v1.attention")
+    _install_logger_stub()
+    sys.modules["vllm.platforms"].current_platform = types.SimpleNamespace(
+        fp8_dtype=lambda: torch.float16
+    )
+    triton_utils_mod = types.ModuleType("vllm.triton_utils")
+    triton_utils_mod.triton = triton
+    triton_utils_mod.tl = tl
+    sys.modules["vllm.triton_utils"] = triton_utils_mod
+    _load_module(
+        "vllm.v1.attention.elastic_metadata",
+        ROOT / "vllm/v1/attention/elastic_metadata.py",
+    )
+
+
+def _make_stub_vllm_config():
+    compilation_config = types.SimpleNamespace(cudagraph_mode=None)
+    return types.SimpleNamespace(compilation_config=compilation_config)
+
+
+def _make_metadata(module, *, batch_has_base: bool, max_query_len: int):
+    block_table = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
+    block_mode_table = (
+        torch.tensor([[1, 1], [0, 0]], dtype=torch.int32) if batch_has_base else None
+    )
+    base_slot_table = (
+        torch.tensor([[0, 1], [0, 0]], dtype=torch.int32) if batch_has_base else None
+    )
+    has_base_seq = (
+        torch.tensor([True, False], dtype=torch.bool) if batch_has_base else None
+    )
+    return module.ElasticTritonAttentionMetadata(
+        num_actual_tokens=2,
+        max_query_len=max_query_len,
+        query_start_loc=torch.tensor([0, 1, 2], dtype=torch.int32),
+        max_seq_len=4,
+        seq_lens=torch.tensor([4, 4], dtype=torch.int32),
+        block_table=block_table,
+        slot_mapping=torch.tensor([0, 4], dtype=torch.int64),
+        block_mode_table=block_mode_table,
+        base_slot_table=base_slot_table,
+        has_base_seq=has_base_seq,
+        batch_has_base=batch_has_base,
+        seq_threshold_3D=8,
+        num_par_softmax_segments=2,
+        softmax_segm_output=torch.empty((2, 2, 2, 8), dtype=torch.float32),
+        softmax_segm_max=torch.empty((2, 2, 2), dtype=torch.float32),
+        softmax_segm_expsum=torch.empty((2, 2, 2), dtype=torch.float32),
+        use_cascade=False,
+        common_prefix_len=0,
+        cu_prefix_query_lens=None,
+        prefix_kv_lens=None,
+        suffix_kv_lens=None,
+        scheduler_metadata=None,
+        prefix_scheduler_metadata=None,
+        mm_prefix_range=None,
+    )
+
+
+def _high_bytes(x: torch.Tensor) -> torch.Tensor:
+    bits = x.view(torch.int16).to(torch.int32)
+    return ((bits >> 8) & 0xFF).to(torch.uint8)
+
+
+def _zero_low8_reference(x: torch.Tensor) -> torch.Tensor:
+    bits = x.view(torch.int16).to(torch.int32)
+    zero_low8 = ((bits >> 8) << 8).to(torch.int16)
+    return zero_low8.view(x.dtype)
+
+
+def _dense_reference(
+    q: torch.Tensor,
+    original_k: torch.Tensor,
+    original_v: torch.Tensor,
+    native_block_table: torch.Tensor,
+    block_table: torch.Tensor,
+    block_mode_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    block_size: int,
+) -> torch.Tensor:
+    scale = q.shape[-1] ** -0.5
+    batch = q.shape[0]
+    out = torch.empty_like(q)
+    for b in range(batch):
+        seq_len = int(seq_lens[b].item())
+        num_blocks = (seq_len + block_size - 1) // block_size
+        k_pages = []
+        v_pages = []
+        for logical_block in range(num_blocks):
+            mode = int(block_mode_table[b, logical_block].item())
+            if mode == 0:
+                physical = int(block_table[b, logical_block].item())
+                k_pages.append(original_k[physical])
+                v_pages.append(original_v[physical])
+            else:
+                physical = int(native_block_table[b, logical_block].item())
+                k_pages.append(_zero_low8_reference(original_k[physical]))
+                v_pages.append(_zero_low8_reference(original_v[physical]))
+        k_seq = torch.cat(k_pages, dim=0)[:seq_len]
+        v_seq = torch.cat(v_pages, dim=0)[:seq_len]
+        scores = torch.einsum("hd,thd->ht", q[b] * scale, k_seq).float()
+        probs = torch.softmax(scores, dim=-1).to(q.dtype)
+        out[b] = torch.einsum("ht,thd->hd", probs, v_seq)
+    return out
+
+
+def test_registry_contains_elastic_triton_backend():
+    _install_registry_stubs()
+    registry_mod = _load_module(
+        "vllm.v1.attention.backends.registry_test",
+        ROOT / "vllm/v1/attention/backends/registry.py",
+    )
+    enum_cls = registry_mod.AttentionBackendEnum
+    backend = enum_cls["ELASTIC_TRITON_ATTN"]
+    assert backend.name == "ELASTIC_TRITON_ATTN"
+    assert "elastic_triton_attn.ElasticTritonAttentionBackend" in backend.get_path()
+    assert enum_cls["TRITON_ATTN"].name == "TRITON_ATTN"
+    assert enum_cls["ELASTIC_FLASH_ATTN"].name == "ELASTIC_FLASH_ATTN"
+
+
+def test_build_block_mode_tables_for_request():
+    mod = _load_module(
+        "elastic_metadata_test_runtime",
+        ROOT / "vllm/v1/attention/elastic_metadata.py",
+    )
+    metadata = mod.ElasticAttentionRequestMetadata(
+        base_pair_ids_in_req=(1,),
+        base_pair_block_ids=(17,),
+    )
+    dense_block_table, block_mode_table, base_slot_table, has_base = (
+        mod.build_block_mode_tables_for_request(
+            native_block_table_row=[10, 11, 12, 13],
+            num_logical_blocks=4,
+            elastic_metadata=metadata,
+        )
+    )
+    assert has_base is True
+    assert dense_block_table == [10, 11, 17, 17]
+    assert block_mode_table == [0, 0, 1, 1]
+    assert base_slot_table == [0, 0, 0, 1]
+
+
+def test_base_reconstruct_bit_pattern_fp16_bf16():
+    for dtype in (torch.float16, torch.bfloat16):
+        raw = torch.randint(
+            low=-(1 << 15),
+            high=(1 << 15),
+            size=(256,),
+            dtype=torch.int16,
+        )
+        x = raw.view(dtype)
+        reconstructed = _zero_low8_reference(x)
+        expected = torch.empty_like(x)
+        expected_bytes = expected.view(torch.uint8).reshape(-1, 2)
+        expected_bytes[:, 0].zero_()
+        expected_bytes[:, 1].copy_(_high_bytes(x))
+        assert torch.equal(reconstructed.view(torch.uint8), expected.view(torch.uint8))
+
+
+def test_elastic_triton_fast_path_dispatch():
+    _install_backend_stubs()
+    module = _load_module(
+        "vllm.v1.attention.backends.elastic_triton_attn_test",
+        ROOT / "vllm/v1/attention/backends/elastic_triton_attn.py",
+    )
+    module.reset_elastic_triton_debug_counters()
+    calls: list[str] = []
+    module.native_unified_attention = lambda **kwargs: calls.append("native")
+    module.elastic_unified_attention = lambda **kwargs: calls.append("elastic")
+
+    impl = module.ElasticTritonAttentionImpl(
+        num_heads=2,
+        head_size=8,
+        scale=1.0,
+        num_kv_heads=2,
+        alibi_slopes=None,
+        sliding_window=None,
+        kv_cache_dtype="auto",
+        kv_sharing_target_layer_name=1,
+    )
+    metadata = _make_metadata(module, batch_has_base=False, max_query_len=1)
+    layer = types.SimpleNamespace(
+        _k_scale=torch.ones((1,), dtype=torch.float32),
+        _v_scale=torch.ones((1,), dtype=torch.float32),
+        _q_scale_float=1.0,
+    )
+    query = torch.zeros((2, 2, 8), dtype=torch.float16)
+    kv_cache = torch.zeros((4, 2, 4, 2, 8), dtype=torch.float16)
+    output = torch.empty_like(query)
+
+    impl.forward(layer, query, None, None, kv_cache, metadata, output=output)
+    counters = module.get_elastic_triton_debug_counters()
+    assert calls == ["native"]
+    assert counters["elastic_triton_fast_path_calls"] == 1
+    assert counters["elastic_triton_base_ready_calls"] == 0
+
+
+def test_elastic_triton_base_path_dispatch_and_counters():
+    _install_backend_stubs()
+    module = _load_module(
+        "vllm.v1.attention.backends.elastic_triton_attn_test_base",
+        ROOT / "vllm/v1/attention/backends/elastic_triton_attn.py",
+    )
+    module.reset_elastic_triton_debug_counters()
+    calls: list[str] = []
+    module.native_unified_attention = lambda **kwargs: calls.append("native")
+    module.elastic_unified_attention = lambda **kwargs: calls.append("elastic")
+
+    impl = module.ElasticTritonAttentionImpl(
+        num_heads=2,
+        head_size=8,
+        scale=1.0,
+        num_kv_heads=2,
+        alibi_slopes=None,
+        sliding_window=None,
+        kv_cache_dtype="auto",
+        kv_sharing_target_layer_name=1,
+    )
+    metadata = _make_metadata(module, batch_has_base=True, max_query_len=1)
+    layer = types.SimpleNamespace(
+        _k_scale=torch.ones((1,), dtype=torch.float32),
+        _v_scale=torch.ones((1,), dtype=torch.float32),
+        _q_scale_float=1.0,
+    )
+    query = torch.zeros((2, 2, 8), dtype=torch.float16)
+    kv_cache = torch.zeros((4, 2, 4, 2, 8), dtype=torch.float16)
+    output = torch.empty_like(query)
+
+    impl.forward(layer, query, None, None, kv_cache, metadata, output=output)
+    counters = module.get_elastic_triton_debug_counters()
+    assert calls == ["elastic"]
+    assert counters["elastic_triton_base_ready_calls"] == 1
+    assert counters["elastic_triton_base_ready_tokens"] == 2
+    assert counters["elastic_triton_base_ready_base_blocks"] == 2
+    assert counters["elastic_triton_base_ready_native_blocks"] == 2
+
+
+def test_elastic_triton_prefill_with_base_rejected():
+    _install_backend_stubs()
+    module = _load_module(
+        "vllm.v1.attention.backends.elastic_triton_attn_test_prefill",
+        ROOT / "vllm/v1/attention/backends/elastic_triton_attn.py",
+    )
+    module.reset_elastic_triton_debug_counters()
+    impl = module.ElasticTritonAttentionImpl(
+        num_heads=2,
+        head_size=8,
+        scale=1.0,
+        num_kv_heads=2,
+        alibi_slopes=None,
+        sliding_window=None,
+        kv_cache_dtype="auto",
+        kv_sharing_target_layer_name=1,
+    )
+    metadata = _make_metadata(module, batch_has_base=True, max_query_len=2)
+    layer = types.SimpleNamespace(
+        _k_scale=torch.ones((1,), dtype=torch.float32),
+        _v_scale=torch.ones((1,), dtype=torch.float32),
+        _q_scale_float=1.0,
+    )
+    query = torch.zeros((2, 2, 8), dtype=torch.float16)
+    kv_cache = torch.zeros((4, 2, 4, 2, 8), dtype=torch.float16)
+    output = torch.empty_like(query)
+
+    with pytest.raises(NotImplementedError, match="decode-only"):
+        impl.forward(layer, query, None, None, kv_cache, metadata, output=output)
+    counters = module.get_elastic_triton_debug_counters()
+    assert counters["elastic_triton_unsupported_prefill_with_base"] == 1
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_elastic_triton_kernel_mixed_native_base_matches_reference():
+    _install_kernel_stubs()
+    module = _load_module(
+        "vllm.v1.attention.ops.elastic_triton_unified_attention_test",
+        ROOT / "vllm/v1/attention/ops/elastic_triton_unified_attention.py",
+    )
+
+    device = "cuda"
+    dtype = torch.float16
+    batch = 2
+    block_size = 16
+    num_heads = 2
+    head_size = 32
+    total_blocks = 8
+
+    q = torch.randn(batch, num_heads, head_size, device=device, dtype=dtype)
+    original_k = torch.randn(
+        total_blocks, block_size, num_heads, head_size, device=device, dtype=dtype
+    )
+    original_v = torch.randn_like(original_k)
+
+    native_block_table = torch.tensor(
+        [[0, 1, 2, -1], [3, 4, -1, -1]], device=device, dtype=torch.int32
+    )
+    block_table = torch.tensor(
+        [[6, 6, 2, -1], [3, 4, -1, -1]], device=device, dtype=torch.int32
+    )
+    block_mode_table = torch.tensor(
+        [[1, 1, 0, 0], [0, 0, 0, 0]], device=device, dtype=torch.int32
+    )
+    base_slot_table = torch.tensor(
+        [[0, 1, 0, 0], [0, 0, 0, 0]], device=device, dtype=torch.int32
+    )
+    seq_lens = torch.tensor([48, 32], device=device, dtype=torch.int32)
+    packed_k = original_k.clone()
+    packed_v = original_v.clone()
+
+    page_elems = block_size * num_heads * head_size
+    packed_k_bytes = packed_k.view(torch.uint8).reshape(total_blocks, -1)
+    packed_v_bytes = packed_v.view(torch.uint8).reshape(total_blocks, -1)
+    packed_k_bytes[6, :page_elems] = _high_bytes(original_k[0]).reshape(-1)
+    packed_k_bytes[6, page_elems : 2 * page_elems] = _high_bytes(original_k[1]).reshape(-1)
+    packed_v_bytes[6, :page_elems] = _high_bytes(original_v[0]).reshape(-1)
+    packed_v_bytes[6, page_elems : 2 * page_elems] = _high_bytes(original_v[1]).reshape(-1)
+
+    cu_seqlens_q = torch.arange(0, batch + 1, device=device, dtype=torch.int32)
+    out = torch.empty_like(q)
+    module.elastic_unified_attention(
+        q=q,
+        k=packed_k,
+        v=packed_v,
+        out=out,
+        cu_seqlens_q=cu_seqlens_q,
+        max_seqlen_q=1,
+        seqused_k=seq_lens,
+        max_seqlen_k=int(seq_lens.max().item()),
+        softmax_scale=head_size**-0.5,
+        causal=True,
+        window_size=(-1, -1),
+        block_table=block_table,
+        block_mode_table=block_mode_table,
+        base_slot_table=base_slot_table,
+        softcap=0.0,
+        q_descale=None,
+        k_descale=torch.ones((batch, num_heads), device=device, dtype=torch.float32),
+        v_descale=torch.ones((batch, num_heads), device=device, dtype=torch.float32),
+        seq_threshold_3D=1,
+        num_par_softmax_segments=2,
+        softmax_segm_output=torch.empty((batch, num_heads, 2, 32), device=device, dtype=torch.float32),
+        softmax_segm_max=torch.empty((batch, num_heads, 2), device=device, dtype=torch.float32),
+        softmax_segm_expsum=torch.empty((batch, num_heads, 2), device=device, dtype=torch.float32),
+        alibi_slopes=None,
+        output_scale=None,
+        qq_bias=None,
+        sinks=None,
+        mm_prefix_range=None,
+        use_alibi_sqrt=False,
+    )
+
+    ref = _dense_reference(
+        q=q,
+        original_k=original_k,
+        original_v=original_v,
+        native_block_table=native_block_table,
+        block_table=block_table,
+        block_mode_table=block_mode_table,
+        seq_lens=seq_lens,
+        block_size=block_size,
+    )
+    torch.testing.assert_close(out, ref, atol=3e-2, rtol=3e-2)
+
+
+def test_compileall_target_files():
+    import py_compile
+
+    py_compile.compile(
+        str(ROOT / "vllm/v1/attention/backends/elastic_triton_attn.py"),
+        doraise=True,
+    )
+    py_compile.compile(
+        str(ROOT / "vllm/v1/attention/ops/elastic_triton_unified_attention.py"),
+        doraise=True,
+    )

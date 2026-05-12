@@ -10,6 +10,7 @@ from typing import Literal, overload
 
 from vllm.distributed.kv_events import KVCacheEvent
 from vllm.logger import init_logger
+from vllm.v1.attention.elastic_metadata import ElasticAttentionRequestMetadata
 from vllm.v1.core.elastic_block_state import LogicalBlockStateTable
 from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
@@ -629,6 +630,13 @@ class KVCacheManager:
         """
         self.coordinator.free(request.request_id)
         self.logical_block_state_table.remove_request(request.request_id)
+
+    def get_elastic_attention_request_metadata(
+        self, request_id: str
+    ) -> ElasticAttentionRequestMetadata | None:
+        return self.logical_block_state_table.get_elastic_attention_request_metadata(
+            request_id
+        )
 
     def apply_elastic_cpu_backup_events(
         self, events: Sequence[ElasticKVBackupCompletedEvent]

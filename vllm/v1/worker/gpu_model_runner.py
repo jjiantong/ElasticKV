@@ -97,6 +97,10 @@ from vllm.utils.torch_utils import (
     get_dtype_size,
     kv_cache_dtype_str_to_dtype,
 )
+from vllm.v1.attention.elastic_metadata import (
+    ElasticAttentionRequestMetadata,
+    build_block_mode_tables_for_request,
+)
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
@@ -954,6 +958,9 @@ class GPUModelRunner(
             if req_id in self.requests:
                 # For streaming case only.
                 req_state = self._update_streaming_request(req_id, new_req_data)
+                req_state.elastic_attention_metadata = (
+                    scheduler_output.elastic_attention_request_metadata.get(req_id)
+                )
                 reqs_to_add.append(req_state)
                 continue
 
@@ -990,6 +997,9 @@ class GPUModelRunner(
                 num_computed_tokens=new_req_data.num_computed_tokens,
                 output_token_ids=[],
                 lora_request=new_req_data.lora_request,
+                elastic_attention_metadata=(
+                    scheduler_output.elastic_attention_request_metadata.get(req_id)
+                ),
             )
             self.requests[req_id] = req_state
 
@@ -1021,6 +1031,9 @@ class GPUModelRunner(
 
         for i, req_id in enumerate(req_data.req_ids):
             req_state = self.requests[req_id]
+            req_state.elastic_attention_metadata = (
+                scheduler_output.elastic_attention_request_metadata.get(req_id)
+            )
             num_computed_tokens = req_data.num_computed_tokens[i]
             new_block_ids = req_data.new_block_ids[i]
             resumed_from_preemption = req_id in req_data.resumed_req_ids
@@ -1208,6 +1221,7 @@ class GPUModelRunner(
         req_state.pooling_params = new_req_data.pooling_params
         req_state.block_ids = new_req_data.block_ids
         req_state.num_computed_tokens = new_req_data.num_computed_tokens
+        req_state.elastic_attention_metadata = None
         req_state.num_prompt_tokens = length_from_prompt_token_ids_or_embeds(
             req_state.prompt_token_ids, req_state.prompt_embeds
         )
@@ -1745,6 +1759,84 @@ class GPUModelRunner(
         assert slot_mappings is not None
         block_table_gid_0 = _get_block_table(0)
         slot_mapping_gid_0 = slot_mappings[0]
+        elastic_block_table_gid_0: torch.Tensor | None = None
+        block_mode_table_gid_0: torch.Tensor | None = None
+        base_slot_table_gid_0: torch.Tensor | None = None
+        has_base_seq_gid_0: torch.Tensor | None = None
+        batch_has_base = False
+
+        canonical_block_table = self.input_batch.block_table[0]
+        scheduled_req_ids = self.input_batch.req_ids[:num_reqs]
+        base_reqs = [
+            req_id
+            for req_id in scheduled_req_ids
+            if (
+                req_id is not None
+                and (self.requests[req_id].elastic_attention_metadata is not None)
+                and self.requests[req_id].elastic_attention_metadata.has_base
+            )
+        ]
+        if base_reqs:
+            if canonical_block_table.use_hybrid_blocks:
+                raise NotImplementedError(
+                    "ELASTIC_TRITON_ATTN base-ready path does not support hybrid "
+                    "block splitting yet."
+                )
+
+            block_table_cpu = canonical_block_table.get_cpu_tensor()[
+                :num_reqs_padded
+            ].clone()
+            block_table_cpu[num_reqs:num_reqs_padded].fill_(-1)
+            block_mode_table_cpu = torch.zeros_like(block_table_cpu)
+            base_slot_table_cpu = torch.zeros_like(block_table_cpu)
+            has_base_seq_cpu = torch.zeros(
+                (num_reqs_padded,), dtype=torch.bool, device="cpu"
+            )
+            kernel_block_size = canonical_block_table.block_size
+
+            for req_idx, req_id in enumerate(scheduled_req_ids):
+                assert req_id is not None
+                req_state = self.requests[req_id]
+                elastic_metadata = req_state.elastic_attention_metadata
+                if elastic_metadata is None or not elastic_metadata.has_base:
+                    continue
+                num_logical_blocks = cdiv(
+                    int(self.seq_lens.cpu[req_idx].item()), kernel_block_size
+                )
+                dense_block_table, block_mode_table, base_slot_table, has_base = (
+                    build_block_mode_tables_for_request(
+                        native_block_table_row=block_table_cpu[req_idx].tolist(),
+                        num_logical_blocks=num_logical_blocks,
+                        elastic_metadata=elastic_metadata,
+                    )
+                )
+                if not has_base:
+                    continue
+                batch_has_base = True
+                has_base_seq_cpu[req_idx] = True
+                block_table_cpu[req_idx, :num_logical_blocks] = torch.tensor(
+                    dense_block_table, dtype=torch.int32, device="cpu"
+                )
+                block_mode_table_cpu[req_idx, :num_logical_blocks] = torch.tensor(
+                    block_mode_table, dtype=torch.int32, device="cpu"
+                )
+                base_slot_table_cpu[req_idx, :num_logical_blocks] = torch.tensor(
+                    base_slot_table, dtype=torch.int32, device="cpu"
+                )
+
+            if batch_has_base:
+                elastic_block_table_gid_0 = block_table_cpu.to(
+                    self.device, non_blocking=True
+                )
+                block_mode_table_gid_0 = block_mode_table_cpu.to(
+                    self.device, non_blocking=True
+                )
+                base_slot_table_gid_0 = base_slot_table_cpu.to(
+                    self.device, non_blocking=True
+                )
+                has_base_seq_gid_0 = has_base_seq_cpu.to(
+                    self.device, non_blocking=True
+                )
 
         if self.model_config.enable_return_routed_experts:
             self.slot_mapping = slot_mapping_gid_0[:num_tokens].cpu().numpy()
@@ -1762,6 +1854,11 @@ class GPUModelRunner(
             max_seq_len=max_seq_len,
             block_table_tensor=block_table_gid_0,
             slot_mapping=slot_mapping_gid_0,
+            elastic_block_table_tensor=elastic_block_table_gid_0,
+            block_mode_table=block_mode_table_gid_0,
+            base_slot_table=base_slot_table_gid_0,
+            has_base_seq=has_base_seq_gid_0,
+            batch_has_base=batch_has_base,
             causal=True,
         )
 

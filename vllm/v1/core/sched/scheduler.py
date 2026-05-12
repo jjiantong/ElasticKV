@@ -865,6 +865,17 @@ class Scheduler(SchedulerInterface):
         self.prev_step_scheduled_req_ids.clear()
         self.prev_step_scheduled_req_ids.update(num_scheduled_tokens.keys())
 
+        elastic_attention_request_metadata = {
+            req_id: metadata
+            for req_id in num_scheduled_tokens
+            if (
+                metadata := self.kv_cache_manager.get_elastic_attention_request_metadata(
+                    req_id
+                )
+            )
+            is not None
+        }
+
         scheduler_output = SchedulerOutput(
             scheduled_new_reqs=new_reqs_data,
             scheduled_cached_reqs=cached_reqs_data,
@@ -880,6 +891,7 @@ class Scheduler(SchedulerInterface):
             # the previous and the current steps.
             finished_req_ids=self.finished_req_ids,
             free_encoder_mm_hashes=self.encoder_cache_manager.get_freed_mm_hashes(),
+            elastic_attention_request_metadata=elastic_attention_request_metadata,
             elastic_transition_tasks=self.kv_cache_manager.emit_cpu_native_to_elastic_intents(),
         )
 

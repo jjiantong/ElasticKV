@@ -6,6 +6,7 @@ from functools import cached_property
 from typing import TYPE_CHECKING
 
 from vllm._bc_linter import bc_linter_include
+from vllm.v1.attention.elastic_metadata import ElasticAttentionRequestMetadata
 
 if TYPE_CHECKING:
     import numpy as np
@@ -250,6 +251,9 @@ class SchedulerOutput:
     # EC Cache Connector metadata
     ec_connector_metadata: ECConnectorMetadata | None = None
 
+    elastic_attention_request_metadata: dict[str, ElasticAttentionRequestMetadata] = (
+        field(default_factory=dict)
+    )
     elastic_transition_tasks: list[ElasticTransitionTaskIntent] = field(
         default_factory=list
     )
@@ -266,6 +270,7 @@ class SchedulerOutput:
             num_common_prefix_blocks=[],
             finished_req_ids=set(),
             free_encoder_mm_hashes=[],
+            elastic_attention_request_metadata={},
             elastic_transition_tasks=[],
         )
 

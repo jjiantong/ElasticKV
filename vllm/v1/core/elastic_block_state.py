@@ -5,6 +5,14 @@ from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from enum import Enum
 
+try:
+    from vllm.v1.attention.elastic_metadata import ElasticAttentionRequestMetadata
+except ModuleNotFoundError:
+    @dataclass(frozen=True)
+    class ElasticAttentionRequestMetadata:
+        base_pair_ids_in_req: tuple[int, ...]
+        base_pair_block_ids: tuple[int, ...]
+
 
 class ElasticBlockRepresentation(str, Enum):
     NATIVE_FULL = "NATIVE_FULL"
@@ -465,6 +473,36 @@ class LogicalBlockStateTable:
 
     def get_request_entry(self, request_id: str) -> ElasticRequestEntry | None:
         return self.requests.get(request_id)
+
+    def get_elastic_attention_request_metadata(
+        self, request_id: str
+    ) -> ElasticAttentionRequestMetadata | None:
+        request_entry = self.requests.get(request_id)
+        if request_entry is None or request_entry.num_base_pairs == 0:
+            return None
+
+        base_pair_ids_in_req: list[int] = []
+        base_pair_block_ids: list[int] = []
+        for pair_id in request_entry.pair_ids:
+            pair = self.pairs_by_id.get(pair_id)
+            if pair is None or not self._pair_is_complete(pair_id):
+                continue
+            if pair.representation != ElasticBlockRepresentation.BASE:
+                continue
+            if pair.pair_gpu_block_id1 is None:
+                raise ValueError(
+                    "BASE pair must expose pair_gpu_block_id1 for attention: "
+                    f"request_id={request_id} pair_id={pair_id}"
+                )
+            base_pair_ids_in_req.append(pair.pair_id_in_req)
+            base_pair_block_ids.append(pair.pair_gpu_block_id1)
+
+        if not base_pair_ids_in_req:
+            return None
+        return ElasticAttentionRequestMetadata(
+            base_pair_ids_in_req=tuple(base_pair_ids_in_req),
+            base_pair_block_ids=tuple(base_pair_block_ids),
+        )
 
     def get_request_records(self, request_id: str) -> list[LogicalBlockRecord]:
         block_keys = self.request_block_keys.get(request_id, ())
