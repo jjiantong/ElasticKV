@@ -381,7 +381,7 @@ class ElasticTransitionEngine:
         self._ready_completions: list[ElasticTransitionCompletedEvent] = []
         self._cpu_split_failure_reason_counts: dict[str, int] = {}
         self.max_pending_cpu_split_tasks = 4
-        self.max_cpu_split_submit_per_step = 1
+        self.max_cpu_split_submit_per_step = 2
         self._backup_debug_enabled = _elastic_backup_debug_enabled_from_env()
         self._backup_debug_interval_sec = _elastic_backup_debug_interval_sec_from_env()
         self._last_backup_debug_log_at = 0.0

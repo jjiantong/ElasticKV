@@ -183,7 +183,7 @@ class KVCacheManager:
         self.sync_existing_logical_blocks_calls = 0
         self.sync_scanned_blocks = 0
         self.max_cpu_split_candidates_checked_per_step = 32
-        self.max_cpu_split_intents_per_step = 1
+        self.max_cpu_split_intents_per_step = 2
 
         # Pre-constructed KVCacheBlocks with no blocks, callers should use this
         # via create_kv_cache_blocks instead of creating new ones to avoid GC
