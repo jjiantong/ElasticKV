@@ -196,6 +196,39 @@ class SchedulerStats:
     attention_layer_calls: int = 0
     model_execution_total_time_ms: float = 0.0
     model_execution_calls: int = 0
+    elastic_preempt_avoided_count: int = 0
+    free_demotion_before_preempt_success_count: int = 0
+    exact_ready_requests_scheduled: int = 0
+    base_ready_requests_detected: int = 0
+    base_ready_requests_scheduled: int = 0
+    base_ready_pairs_executed: int = 0
+    base_ready_blocks_executed: int = 0
+    needs_elastic_decision_requests: int = 0
+    unavailable_requests: int = 0
+    incomplete_native_tail_blocks_executed: int = 0
+    gpu_prepare_candidates_added: int = 0
+    gpu_prepare_candidates_checked: int = 0
+    gpu_prepare_intents_emitted: int = 0
+    gpu_prepare_tasks_submitted: int = 0
+    gpu_prepare_tasks_completed: int = 0
+    gpu_prepare_tasks_failed: int = 0
+    gpu_elastic_full_pairs: int = 0
+    free_demotion_attempts: int = 0
+    free_demotion_successes: int = 0
+    free_demoted_pairs: int = 0
+    free_demoted_blocks: int = 0
+    restore_candidates_added: int = 0
+    restore_candidates_checked: int = 0
+    restore_intents_emitted: int = 0
+    restore_load_tasks_submitted: int = 0
+    restore_load_tasks_completed: int = 0
+    restore_load_tasks_failed: int = 0
+    restore_success_pairs: int = 0
+    restore_failed_pairs: int = 0
+    restore_cow_swaps: int = 0
+    restore_old_base_blocks_freed: int = 0
+    restore_skipped_cpu_not_native_full: int = 0
+    restore_skipped_no_gpu_blocks: int = 0
 
 
 @dataclass

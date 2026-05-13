@@ -9,7 +9,10 @@ from vllm import _custom_ops as ops
 from vllm.logger import init_logger
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.v1.attention.backend import AttentionBackend
-from vllm.v1.kv_offload.mediums import BlockIDsLoadStoreSpec
+from vllm.v1.kv_offload.mediums import (
+    BlockIDsLoadStoreSpec,
+    CPUBlockSubIndicesLoadStoreSpec,
+)
 from vllm.v1.kv_offload.worker.worker import (
     OffloadingHandler,
     TransferResult,
@@ -94,21 +97,50 @@ class SingleDirectionOffloadingHandler(OffloadingHandler):
         assert src_blocks.ndim == 1
         assert dst_blocks.ndim == 1
 
-        src_sub_block_count = src_blocks.size * self.src_block_size_factor
-        dst_sub_block_count = dst_blocks.size * self.dst_block_size_factor
-        src_sub_blocks_to_skip = -dst_blocks.size % self.src_block_size_factor
+        if isinstance(src_spec, CPUBlockSubIndicesLoadStoreSpec):
+            if self.gpu_to_cpu:
+                raise ValueError(
+                    "CPUBlockSubIndicesLoadStoreSpec is only supported for CPU->GPU"
+                )
+            if dst_blocks.size != src_blocks.size:
+                raise ValueError(
+                    "CPUBlockSubIndicesLoadStoreSpec requires one dst block per src sub-block"
+                )
+            src_to_dst = np.empty(
+                (dst_blocks.size * self.dst_block_size_factor, 2), dtype=np.int64
+            )
+            out_idx = 0
+            for block_id, sub_index, dst_block_id in zip(
+                src_blocks.tolist(),
+                src_spec.block_sub_indices.tolist(),
+                dst_blocks.tolist(),
+            ):
+                src_start = (
+                    block_id * self.src_block_size_factor
+                    + sub_index * self.dst_block_size_factor
+                )
+                dst_start = dst_block_id * self.dst_block_size_factor
+                for kernel_offset in range(self.dst_block_size_factor):
+                    src_to_dst[out_idx, 0] = src_start + kernel_offset
+                    src_to_dst[out_idx, 1] = dst_start + kernel_offset
+                    out_idx += 1
+            src_to_dst_tensor = torch.from_numpy(src_to_dst)
+        else:
+            src_sub_block_count = src_blocks.size * self.src_block_size_factor
+            dst_sub_block_count = dst_blocks.size * self.dst_block_size_factor
+            src_sub_blocks_to_skip = -dst_blocks.size % self.src_block_size_factor
 
-        assert dst_sub_block_count == src_sub_block_count - src_sub_blocks_to_skip
+            assert dst_sub_block_count == src_sub_block_count - src_sub_blocks_to_skip
 
-        src_to_dst = np.empty((dst_sub_block_count, 2), dtype=np.int64)
-        expand_block_ids(
-            src_blocks,
-            self.src_block_size_factor,
-            src_to_dst[:, 0],
-            skip_count=src_sub_blocks_to_skip,
-        )
-        expand_block_ids(dst_blocks, self.dst_block_size_factor, src_to_dst[:, 1])
-        src_to_dst_tensor = torch.from_numpy(src_to_dst)
+            src_to_dst = np.empty((dst_sub_block_count, 2), dtype=np.int64)
+            expand_block_ids(
+                src_blocks,
+                self.src_block_size_factor,
+                src_to_dst[:, 0],
+                skip_count=src_sub_blocks_to_skip,
+            )
+            expand_block_ids(dst_blocks, self.dst_block_size_factor, src_to_dst[:, 1])
+            src_to_dst_tensor = torch.from_numpy(src_to_dst)
 
         stream = self._stream_pool.pop() if self._stream_pool else torch.cuda.Stream()
         event = self._event_pool.pop() if self._event_pool else torch.Event()

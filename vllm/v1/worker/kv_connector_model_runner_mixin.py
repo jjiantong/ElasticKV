@@ -108,6 +108,10 @@ class KVConnectorModelRunnerMixin:
             output.kv_connector_stats = kv_connector.get_kv_connector_stats()
             output.kv_cache_events = kv_connector.get_kv_connector_kv_cache_events()
             output.elastic_backup_events = kv_connector.get_elastic_backup_events()
+            if hasattr(kv_connector, "get_elastic_restore_events"):
+                output.elastic_restore_completed_events = (
+                    kv_connector.get_elastic_restore_events()
+                )
 
             kv_connector.clear_connector_metadata()
 

@@ -29,8 +29,15 @@ from vllm.v1.kv_offload.elastic_cpu_backing import (
     ElasticKVBackupCompletedEvent,
     ElasticKVBackupTarget,
 )
+from vllm.v1.kv_offload.elastic_restore import (
+    ElasticKVRestoreCompletedEvent,
+    ElasticKVRestoreTarget,
+)
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
-from vllm.v1.kv_offload.mediums import GPULoadStoreSpec
+from vllm.v1.kv_offload.mediums import (
+    CPUBlockSubIndicesLoadStoreSpec,
+    GPULoadStoreSpec,
+)
 from vllm.v1.kv_offload.spec import OffloadingSpec
 from vllm.v1.kv_offload.worker.worker import OffloadingWorker, TransferSpec
 from vllm.v1.outputs import KVConnectorOutput
@@ -46,6 +53,7 @@ class OffloadingConnectorMetadata(KVConnectorMetadata):
     reqs_to_load: dict[ReqId, TransferSpec]
     reqs_to_store: dict[ReqId, TransferSpec]
     elastic_backup_targets: dict[ReqId, list[ElasticKVBackupTarget]]
+    elastic_restore_tasks: list[ElasticKVRestoreTarget]
 
 
 @dataclass
@@ -53,6 +61,7 @@ class OffloadingJob:
     req_id: ReqId
     store: bool
     elastic_backup_targets: tuple[ElasticKVBackupTarget, ...] = ()
+    elastic_restore_target: ElasticKVRestoreTarget | None = None
 
 
 class OffloadingConnector(KVConnectorBase_V1):
@@ -120,6 +129,10 @@ class OffloadingConnector(KVConnectorBase_V1):
     def get_elastic_backup_events(self) -> list[ElasticKVBackupCompletedEvent]:
         assert self.connector_worker is not None
         return self.connector_worker.get_elastic_backup_events()
+
+    def get_elastic_restore_events(self) -> list[ElasticKVRestoreCompletedEvent]:
+        assert self.connector_worker is not None
+        return self.connector_worker.get_elastic_restore_events()
 
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
@@ -413,6 +426,20 @@ class OffloadingConnectorScheduler:
             reqs_to_load=self._reqs_to_load,
             reqs_to_store=reqs_to_store,
             elastic_backup_targets=elastic_backup_targets,
+            elastic_restore_tasks=[
+                ElasticKVRestoreTarget(
+                    request_id=task.request_id,
+                    pair_id=task.pair_id,
+                    pair_id_in_req=task.pair_id_in_req,
+                    pair_cpu_block_id1=task.pair_cpu_block_id1,
+                    pair_cpu_block_sub_index1=task.pair_cpu_block_sub_index1,
+                    pair_cpu_block_id2=task.pair_cpu_block_id2,
+                    pair_cpu_block_sub_index2=task.pair_cpu_block_sub_index2,
+                    target_gpu_block_id1=task.target_gpu_block_id1,
+                    target_gpu_block_id2=task.target_gpu_block_id2,
+                )
+                for task in scheduler_output.elastic_restore_tasks
+            ],
         )
         self._reqs_to_load = {}
 
@@ -516,6 +543,7 @@ class OffloadingConnectorWorker:
         # list of store jobs pending submission (job_id, transfer_spec)
         self._unsubmitted_store_jobs: list[tuple[int, TransferSpec]] = []
         self._completed_elastic_backup_events: list[ElasticKVBackupCompletedEvent] = []
+        self._completed_elastic_restore_events: list[ElasticKVRestoreCompletedEvent] = []
 
         self._finished_reqs_waiting_for_store: set[ReqId] = set()
 
@@ -578,6 +606,39 @@ class OffloadingConnectorWorker:
             success = self.worker.transfer_async(job_id, transfer_spec)
             assert success
 
+        for restore_target in metadata.elastic_restore_tasks:
+            job_id = self._generate_job_id()
+            self._jobs[job_id] = OffloadingJob(
+                req_id=restore_target.request_id,
+                store=False,
+                elastic_restore_target=restore_target,
+            )
+            src_spec = CPUBlockSubIndicesLoadStoreSpec(
+                [restore_target.pair_cpu_block_id1, restore_target.pair_cpu_block_id2],
+                [
+                    restore_target.pair_cpu_block_sub_index1,
+                    restore_target.pair_cpu_block_sub_index2,
+                ],
+            )
+            dst_spec = GPULoadStoreSpec(
+                [
+                    restore_target.target_gpu_block_id1,
+                    restore_target.target_gpu_block_id2,
+                ]
+            )
+            success = self.worker.transfer_async(job_id, (src_spec, dst_spec))
+            if not success:
+                self._completed_elastic_restore_events.append(
+                    ElasticKVRestoreCompletedEvent(
+                        request_id=restore_target.request_id,
+                        pair_id=restore_target.pair_id,
+                        target_gpu_block_id1=restore_target.target_gpu_block_id1,
+                        target_gpu_block_id2=restore_target.target_gpu_block_id2,
+                        success=False,
+                        error_message="restore_transfer_submit_failed",
+                    )
+                )
+
     def prepare_store_kv(self, metadata: OffloadingConnectorMetadata):
         for req_id, transfer_spec in metadata.reqs_to_store.items():
             job_id = self._generate_job_id()
@@ -608,6 +669,23 @@ class OffloadingConnectorWorker:
             for target in job.elastic_backup_targets
         )
 
+    def _complete_elastic_restore_job(
+        self, job: OffloadingJob, *, success: bool, error_message: str | None = None
+    ) -> None:
+        target = job.elastic_restore_target
+        if target is None:
+            return
+        self._completed_elastic_restore_events.append(
+            ElasticKVRestoreCompletedEvent(
+                request_id=target.request_id,
+                pair_id=target.pair_id,
+                target_gpu_block_id1=target.target_gpu_block_id1,
+                target_gpu_block_id2=target.target_gpu_block_id2,
+                success=success,
+                error_message=error_message,
+            )
+        )
+
     def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str], set[str]]:
         """
         Notifies worker-side connector ids of requests that have
@@ -621,11 +699,10 @@ class OffloadingConnectorWorker:
         finished_sending = set()
         finished_recving = set()
         for job_id, success in self.worker.get_finished():
-            # we currently do not support job failures
-            assert success
             job = self._jobs.pop(job_id)
             req_id = job.req_id
             if job.store:
+                assert success
                 self._complete_elastic_backup_job(job)
                 req_jobs = self._store_jobs[req_id]
                 req_jobs.remove(job_id)
@@ -636,7 +713,14 @@ class OffloadingConnectorWorker:
                     self._finished_reqs_waiting_for_store.remove(req_id)
                     finished_sending.add(req_id)
                     del self._store_jobs[req_id]
+            elif job.elastic_restore_target is not None:
+                self._complete_elastic_restore_job(
+                    job,
+                    success=success,
+                    error_message=None if success else "restore_transfer_failed",
+                )
             else:
+                assert success
                 req_job = self._load_job[req_id]
                 assert job_id == req_job
                 del self._load_job[req_id]
@@ -655,4 +739,9 @@ class OffloadingConnectorWorker:
     def get_elastic_backup_events(self) -> list[ElasticKVBackupCompletedEvent]:
         events = self._completed_elastic_backup_events
         self._completed_elastic_backup_events = []
+        return events
+
+    def get_elastic_restore_events(self) -> list[ElasticKVRestoreCompletedEvent]:
+        events = self._completed_elastic_restore_events
+        self._completed_elastic_restore_events = []
         return events

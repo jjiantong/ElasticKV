@@ -366,8 +366,8 @@ def main() -> None:
     assert "[ElasticKV][BackupStoreDebug][control]" in manager_source
     assert "_attach_transition_feedback" in worker_v1_source
     assert "_attach_transition_feedback" in worker_v2_source
-    assert "_submit_elastic_transition_tasks" not in worker_v1_source
-    assert "_submit_elastic_transition_tasks" not in worker_v2_source
+    assert "_submit_elastic_transition_tasks" in worker_v1_source
+    assert "_submit_elastic_transition_tasks" in worker_v2_source
     assert "submit_cpu_native_to_elastic_intents" not in worker_v1_source
     assert "submit_cpu_native_to_elastic_intents" not in worker_v2_source
     assert "build_cpu_native_to_elastic_tensor_groups" not in cpu_gpu_source

@@ -186,10 +186,26 @@ class ElasticTransitionTaskIntent:
     request_id: str
     pair_id: int
     task_type: str
+    pair_gpu_block_id1: int | None = None
+    pair_gpu_block_id2: int | None = None
     pair_cpu_block_id1: int | None = None
     pair_cpu_block_sub_index1: int | None = None
     pair_cpu_block_id2: int | None = None
     pair_cpu_block_sub_index2: int | None = None
+
+
+@bc_linter_include
+@dataclass
+class ElasticKVRestoreTaskIntent:
+    request_id: str
+    pair_id: int
+    pair_id_in_req: int
+    pair_cpu_block_id1: int
+    pair_cpu_block_sub_index1: int
+    pair_cpu_block_id2: int
+    pair_cpu_block_sub_index2: int
+    target_gpu_block_id1: int
+    target_gpu_block_id2: int
 
 
 @bc_linter_include
@@ -257,6 +273,9 @@ class SchedulerOutput:
     elastic_transition_tasks: list[ElasticTransitionTaskIntent] = field(
         default_factory=list
     )
+    elastic_restore_tasks: list[ElasticKVRestoreTaskIntent] = field(
+        default_factory=list
+    )
 
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":
@@ -272,6 +291,7 @@ class SchedulerOutput:
             free_encoder_mm_hashes=[],
             elastic_attention_request_metadata={},
             elastic_transition_tasks=[],
+            elastic_restore_tasks=[],
         )
 
 

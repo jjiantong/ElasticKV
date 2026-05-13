@@ -172,7 +172,10 @@ from vllm.v1.worker.cp_utils import (
 )
 from vllm.v1.worker.dp_utils import coordinate_batch_across_dp
 from vllm.v1.worker.ec_connector_model_runner_mixin import ECConnectorModelRunnerMixin
-from vllm.v1.worker.elastic_transition_engine import ElasticTransitionEngine
+from vllm.v1.worker.elastic_transition_engine import (
+    ElasticTransitionEngine,
+    ElasticTransitionTaskType,
+)
 from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 from vllm.v1.worker.gpu_ubatch_wrapper import UBatchWrapper
 from vllm.v1.worker.kv_connector_model_runner_mixin import KVConnectorModelRunnerMixin
@@ -434,6 +437,7 @@ class GPUModelRunner(
         # self.model: nn.Module  # Set after load_model
         # Initialize in initialize_kv_cache
         self.kv_caches: list[torch.Tensor] = []
+        self.elastic_kv_caches_dict: dict[str, torch.Tensor] = {}
         # Initialize in initialize_kv_cache_tensors
         self.cross_layers_kv_cache: torch.Tensor | None = None
         self.cross_layers_attn_backend: type[AttentionBackend] | None = None
@@ -734,6 +738,77 @@ class GPUModelRunner(
             transition_events
         )
         return kv_connector_output
+
+    def _iter_unique_elastic_kv_cache_tensors(self) -> list[torch.Tensor]:
+        unique_tensors: list[torch.Tensor] = []
+        seen_ptrs: set[int] = set()
+        for tensor in self.elastic_kv_caches_dict.values():
+            ptr = tensor.untyped_storage().data_ptr()
+            if ptr in seen_ptrs:
+                continue
+            seen_ptrs.add(ptr)
+            unique_tensors.append(tensor)
+        return unique_tensors
+
+    def _build_elastic_transition_tensor_groups(
+        self,
+        *,
+        task_type: ElasticTransitionTaskType,
+        pair_gpu_block_id1: int,
+        pair_gpu_block_id2: int,
+    ) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
+        tensor_groups: list[
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+        ] = []
+        for tensor in self._iter_unique_elastic_kv_cache_tensors():
+            full_a = tensor[pair_gpu_block_id1]
+            full_b = tensor[pair_gpu_block_id2]
+            if task_type == ElasticTransitionTaskType.GPU_NATIVE_TO_ELASTIC:
+                tensor_groups.append(
+                    (
+                        full_a,
+                        full_b,
+                        full_a.view(torch.uint8).reshape(-1),
+                        full_b.view(torch.uint8).reshape(-1),
+                    )
+                )
+            elif task_type == ElasticTransitionTaskType.GPU_ELASTIC_TO_NATIVE:
+                tensor_groups.append(
+                    (
+                        full_a.view(torch.uint8).reshape(-1),
+                        full_b.view(torch.uint8).reshape(-1),
+                        full_a,
+                        full_b,
+                    )
+                )
+            else:
+                raise ValueError(f"Unsupported ElasticTransition task type: {task_type}")
+        return tensor_groups
+
+    def _submit_elastic_transition_tasks(
+        self, scheduler_output: "SchedulerOutput"
+    ) -> None:
+        if not scheduler_output.elastic_transition_tasks:
+            return
+        for task in scheduler_output.elastic_transition_tasks:
+            if task.pair_gpu_block_id1 is None or task.pair_gpu_block_id2 is None:
+                continue
+            task_type = ElasticTransitionTaskType(task.task_type)
+            tensor_groups = self._build_elastic_transition_tensor_groups(
+                task_type=task_type,
+                pair_gpu_block_id1=task.pair_gpu_block_id1,
+                pair_gpu_block_id2=task.pair_gpu_block_id2,
+            )
+            self.elastic_transition_engine.submit_task(
+                request_id=task.request_id,
+                pair_id=task.pair_id,
+                task_type=task_type,
+                tensor_groups=tensor_groups,
+                pair_gpu_block_id1=task.pair_gpu_block_id1,
+                pair_gpu_block_id2=task.pair_gpu_block_id2,
+                pair_cpu_block_id1=task.pair_cpu_block_id1,
+                pair_cpu_block_id2=task.pair_cpu_block_id2,
+            )
 
     def reset_mm_cache(self) -> None:
         if self.mm_budget:
@@ -3412,6 +3487,7 @@ class GPUModelRunner(
         ):
             # Update persistent batch states.
             self._update_states(scheduler_output)
+            self._submit_elastic_transition_tasks(scheduler_output)
 
             if has_ec_transfer() and get_ec_transfer().is_producer:
                 with self.maybe_get_ec_connector_output(
@@ -5976,6 +6052,7 @@ class GPUModelRunner(
             self.kv_caches,
             num_attn_module,
         )
+        self.elastic_kv_caches_dict = kv_caches
         return kv_caches
 
     def maybe_add_kv_sharing_layers_to_kv_cache_groups(

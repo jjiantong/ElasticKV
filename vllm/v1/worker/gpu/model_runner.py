@@ -73,7 +73,10 @@ from vllm.v1.worker.gpu.spec_decode import init_speculator
 from vllm.v1.worker.gpu.spec_decode.rejection_sample import rejection_sample
 from vllm.v1.worker.gpu.states import RequestState
 from vllm.v1.worker.gpu.structured_outputs import StructuredOutputsWorker
-from vllm.v1.worker.elastic_transition_engine import ElasticTransitionEngine
+from vllm.v1.worker.elastic_transition_engine import (
+    ElasticTransitionEngine,
+    ElasticTransitionTaskType,
+)
 from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
 
 logger = init_logger(__name__)
@@ -192,6 +195,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         self.kv_connector: KVConnector = NO_OP_KV_CONNECTOR
         self.elastic_transition_engine = ElasticTransitionEngine(device=self.device)
+        self.elastic_kv_caches_dict: dict[str, torch.Tensor] = {}
 
     def _attach_transition_feedback(
         self, kv_connector_output: KVConnectorOutput | None
@@ -205,6 +209,77 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             transition_events
         )
         return kv_connector_output
+
+    def _iter_unique_elastic_kv_cache_tensors(self) -> list[torch.Tensor]:
+        unique_tensors: list[torch.Tensor] = []
+        seen_ptrs: set[int] = set()
+        for tensor in self.elastic_kv_caches_dict.values():
+            ptr = tensor.untyped_storage().data_ptr()
+            if ptr in seen_ptrs:
+                continue
+            seen_ptrs.add(ptr)
+            unique_tensors.append(tensor)
+        return unique_tensors
+
+    def _build_elastic_transition_tensor_groups(
+        self,
+        *,
+        task_type: ElasticTransitionTaskType,
+        pair_gpu_block_id1: int,
+        pair_gpu_block_id2: int,
+    ) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
+        tensor_groups: list[
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+        ] = []
+        for tensor in self._iter_unique_elastic_kv_cache_tensors():
+            full_a = tensor[pair_gpu_block_id1]
+            full_b = tensor[pair_gpu_block_id2]
+            if task_type == ElasticTransitionTaskType.GPU_NATIVE_TO_ELASTIC:
+                tensor_groups.append(
+                    (
+                        full_a,
+                        full_b,
+                        full_a.view(torch.uint8).reshape(-1),
+                        full_b.view(torch.uint8).reshape(-1),
+                    )
+                )
+            elif task_type == ElasticTransitionTaskType.GPU_ELASTIC_TO_NATIVE:
+                tensor_groups.append(
+                    (
+                        full_a.view(torch.uint8).reshape(-1),
+                        full_b.view(torch.uint8).reshape(-1),
+                        full_a,
+                        full_b,
+                    )
+                )
+            else:
+                raise ValueError(f"Unsupported ElasticTransition task type: {task_type}")
+        return tensor_groups
+
+    def _submit_elastic_transition_tasks(
+        self, scheduler_output: SchedulerOutput
+    ) -> None:
+        if not scheduler_output.elastic_transition_tasks:
+            return
+        for task in scheduler_output.elastic_transition_tasks:
+            if task.pair_gpu_block_id1 is None or task.pair_gpu_block_id2 is None:
+                continue
+            task_type = ElasticTransitionTaskType(task.task_type)
+            tensor_groups = self._build_elastic_transition_tensor_groups(
+                task_type=task_type,
+                pair_gpu_block_id1=task.pair_gpu_block_id1,
+                pair_gpu_block_id2=task.pair_gpu_block_id2,
+            )
+            self.elastic_transition_engine.submit_task(
+                request_id=task.request_id,
+                pair_id=task.pair_id,
+                task_type=task_type,
+                tensor_groups=tensor_groups,
+                pair_gpu_block_id1=task.pair_gpu_block_id1,
+                pair_gpu_block_id2=task.pair_gpu_block_id2,
+                pair_cpu_block_id1=task.pair_cpu_block_id1,
+                pair_cpu_block_id2=task.pair_cpu_block_id2,
+            )
 
     def update_max_model_len(self, max_model_len: int) -> None:
         self.max_model_len = max_model_len
@@ -290,6 +365,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.device,
         )
         self.kv_connector = get_kv_connector(self.vllm_config, kv_caches_dict)
+        self.elastic_kv_caches_dict = kv_caches_dict
 
         # Attention groups are not supported.
         self.attn_groups = []  # type: ignore
@@ -840,6 +916,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.add_requests(scheduler_output)
             self.update_requests(scheduler_output)
             self.block_tables.apply_staged_writes()
+            self._submit_elastic_transition_tasks(scheduler_output)
             if scheduler_output.total_num_scheduled_tokens == 0:
                 # No need to run the model.
                 empty_output = self.kv_connector.no_forward(scheduler_output)

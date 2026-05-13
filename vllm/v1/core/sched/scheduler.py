@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
+import os
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
@@ -36,11 +37,14 @@ from vllm.v1.core.encoder_cache_manager import (
     EncoderDecoderCacheManager,
     compute_encoder_budget,
 )
+from vllm.v1.core.elastic_block_state import ElasticRequestReadiness
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.sched.interface import SchedulerInterface
 from vllm.v1.core.sched.output import (
     CachedRequestData,
+    ElasticKVRestoreTaskIntent,
+    ElasticTransitionTaskIntent,
     GrammarOutput,
     NewRequestData,
     SchedulerOutput,
@@ -58,6 +62,25 @@ from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.utils import record_function_or_nullcontext
 
 logger = init_logger(__name__)
+
+
+def _elastic_closed_loop_debug_enabled_from_env() -> bool:
+    return os.getenv("ELASTICKV_CLOSED_LOOP_DEBUG", "") in {
+        "1",
+        "true",
+        "True",
+        "TRUE",
+        "yes",
+        "on",
+    }
+
+
+def _elastic_closed_loop_debug_interval_sec_from_env() -> float:
+    raw_value = os.getenv("ELASTICKV_CLOSED_LOOP_DEBUG_INTERVAL_SEC", "5")
+    try:
+        return max(1.0, float(raw_value))
+    except ValueError:
+        return 5.0
 
 
 class Scheduler(SchedulerInterface):
@@ -103,6 +126,28 @@ class Scheduler(SchedulerInterface):
         self._attention_layer_calls = 0
         self._model_execution_total_time_ms = 0.0
         self._model_execution_calls = 0
+        self._elastic_preempt_avoided_count = 0
+        self._free_demotion_before_preempt_success_count = 0
+        self._base_ready_requests_detected = 0
+        self._base_ready_requests_scheduled = 0
+        self._exact_ready_requests_scheduled = 0
+        self._base_ready_pairs_executed = 0
+        self._base_ready_blocks_executed = 0
+        self._needs_elastic_decision_requests = 0
+        self._unavailable_requests = 0
+        self._incomplete_native_tail_blocks_executed = 0
+        self._scheduler_steps = 0
+        self._skipped_due_to_readiness = 0
+        self._skipped_due_to_backend_guard = 0
+        self._skipped_due_to_inflight = 0
+        self._skipped_due_to_allocation_failure = 0
+        self._closed_loop_debug_enabled = (
+            _elastic_closed_loop_debug_enabled_from_env()
+        )
+        self._closed_loop_debug_interval_sec = (
+            _elastic_closed_loop_debug_interval_sec_from_env()
+        )
+        self._last_closed_loop_debug_log_at = 0.0
 
         # Scheduling constraints.
         self.max_num_running_reqs = self.scheduler_config.max_num_seqs
@@ -147,6 +192,16 @@ class Scheduler(SchedulerInterface):
 
         num_gpu_blocks = self.cache_config.num_gpu_blocks
         assert num_gpu_blocks is not None and num_gpu_blocks > 0
+        self._elastic_prepare_start_watermark = 0.80
+        self._elastic_prepare_high_watermark = 0.95
+        self._elastic_demotable_inventory_target_blocks = max(
+            32, int(num_gpu_blocks * 0.05)
+        )
+        self._elastic_backend_enabled = (
+            self.vllm_config.attention_config.backend is not None
+            and self.vllm_config.attention_config.backend.name
+            == "ELASTIC_TRITON_ATTN"
+        )
 
         self.block_size = block_size
         self.dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
@@ -317,7 +372,311 @@ class Scheduler(SchedulerInterface):
                 pass
         return num_new_tokens
 
+    def _count_demotable_inventory_blocks(self) -> int:
+        return sum(
+            len(request_entry.demotable_pair_ids)
+            for request_entry in self.kv_cache_manager.logical_block_state_table.requests.values()
+        )
+
+    def _iter_prepare_candidate_requests(
+        self, scheduled_req_ids: set[str]
+    ) -> Iterable[Request]:
+        if self.policy == SchedulingPolicy.PRIORITY:
+            ordered_requests = sorted(
+                self.running,
+                key=lambda r: (r.priority, r.arrival_time),
+                reverse=True,
+            )
+        else:
+            ordered_requests = list(reversed(self.running))
+        for request in ordered_requests:
+            if request.request_id in scheduled_req_ids:
+                continue
+            if RequestStatus.is_finished(request.status):
+                continue
+            yield request
+
+    def _get_request_base_pair_ids(self, request_id: str) -> list[int]:
+        request_entry = self.kv_cache_manager.logical_block_state_table.get_request_entry(
+            request_id
+        )
+        if request_entry is None:
+            return []
+        pair_ids: list[int] = []
+        for pair_id in request_entry.pair_ids:
+            pair = self.kv_cache_manager.logical_block_state_table.get_pair_by_id(pair_id)
+            if pair is None:
+                continue
+            if (
+                self.kv_cache_manager.logical_block_state_table._pair_is_complete(pair_id)
+                and pair.representation.name == "BASE"
+            ):
+                pair_ids.append(pair_id)
+        return pair_ids
+
+    def _count_incomplete_native_tail_blocks(self, request_id: str) -> int:
+        request_entry = self.kv_cache_manager.logical_block_state_table.get_request_entry(
+            request_id
+        )
+        if request_entry is None:
+            return 0
+        count = 0
+        for pair_id in request_entry.pair_ids:
+            if self.kv_cache_manager.logical_block_state_table._pair_is_complete(pair_id):
+                continue
+            pair = self.kv_cache_manager.logical_block_state_table.get_pair_by_id(pair_id)
+            if pair is None or pair.representation != pair.representation.NATIVE_FULL:
+                continue
+            count += int(pair.pair_gpu_block_id1 is not None)
+            count += int(pair.pair_gpu_block_id2 is not None)
+        return count
+
+    def _request_has_unsafe_inflight_transition(self, request_id: str) -> bool:
+        request_entry = self.kv_cache_manager.logical_block_state_table.get_request_entry(
+            request_id
+        )
+        if request_entry is None:
+            return False
+        for pair_id in request_entry.pair_ids:
+            pair = self.kv_cache_manager.logical_block_state_table.get_pair_by_id(pair_id)
+            if pair is None or not pair.in_flight:
+                continue
+            if not self.kv_cache_manager.logical_block_state_table._is_safe_cow_restore_in_flight(
+                pair
+            ):
+                return True
+        return False
+
+    def _maybe_log_closed_loop_debug_summary(
+        self,
+        *,
+        scheduled_requests_this_step: int,
+        step_exact_ready_requests: int,
+        step_base_ready_requests: int,
+    ) -> None:
+        if not self._closed_loop_debug_enabled:
+            return
+        now = time.monotonic()
+        if now - self._last_closed_loop_debug_log_at < self._closed_loop_debug_interval_sec:
+            return
+        self._last_closed_loop_debug_log_at = now
+        logger.info(
+            "[ElasticKV][ClosedLoopDebug] scheduler_steps=%d num_waiting=%d "
+            "num_running=%d scheduled_requests_this_step=%d "
+            "exact_ready_requests=%d base_ready_requests=%d "
+            "needs_elastic_decision_requests=%d unavailable_requests=%d "
+            "skipped_due_to_readiness=%d skipped_due_to_backend_guard=%d "
+            "skipped_due_to_inflight=%d skipped_due_to_allocation_failure=%d "
+            "gpu_prepare_intents_emitted=%d free_demotion_attempts=%d "
+            "base_ready_requests_scheduled=%d restore_intents_emitted=%d",
+            self._scheduler_steps,
+            len(self.waiting),
+            len(self.running),
+            scheduled_requests_this_step,
+            step_exact_ready_requests,
+            step_base_ready_requests,
+            self._needs_elastic_decision_requests,
+            self._unavailable_requests,
+            self._skipped_due_to_readiness,
+            self._skipped_due_to_backend_guard,
+            self._skipped_due_to_inflight,
+            self._skipped_due_to_allocation_failure,
+            self.kv_cache_manager.gpu_prepare_intents_emitted,
+            self.kv_cache_manager.free_demotion_attempts,
+            self._base_ready_requests_scheduled,
+            self.kv_cache_manager.restore_intents_emitted,
+        )
+
+    def _resolve_request_readiness(
+        self,
+        request: Request,
+        elastic_transition_tasks: list[ElasticTransitionTaskIntent],
+    ) -> ElasticRequestReadiness | None:
+        request_entry = self.kv_cache_manager.logical_block_state_table.get_request_entry(
+            request.request_id
+        )
+        if request_entry is None or not request_entry.pair_ids:
+            return ElasticRequestReadiness.EXACT_READY
+        readiness = self.kv_cache_manager.get_request_readiness(request.request_id)
+        if readiness == ElasticRequestReadiness.EXACT_READY:
+            return readiness
+        if readiness == ElasticRequestReadiness.BASE_READY:
+            self._base_ready_requests_detected += 1
+            if not self._elastic_backend_enabled:
+                self._skipped_due_to_backend_guard += 1
+                raise RuntimeError(
+                    "ElasticKV BASE_READY execution requires "
+                    "--attention-backend ELASTIC_TRITON_ATTN"
+                )
+            return readiness
+        if readiness == ElasticRequestReadiness.UNAVAILABLE:
+            self._unavailable_requests += 1
+            self._skipped_due_to_readiness += 1
+            if self._request_has_unsafe_inflight_transition(request.request_id):
+                self._skipped_due_to_inflight += 1
+            return None
+
+        self._needs_elastic_decision_requests += 1
+        request_entry = self.kv_cache_manager.logical_block_state_table.get_request_entry(
+            request.request_id
+        )
+        if request_entry is None:
+            return None
+
+        blocked_pair_ids: list[int] = []
+        for pair_id in request_entry.pair_ids:
+            pair = self.kv_cache_manager.logical_block_state_table.get_pair_by_id(pair_id)
+            if (
+                pair is None
+                or pair.representation != pair.representation.ELASTIC_FULL
+                or not self.kv_cache_manager.logical_block_state_table._pair_is_complete(
+                    pair_id
+                )
+            ):
+                continue
+            freed_blocks = self.kv_cache_manager.free_demote_pair(pair_id)
+            if freed_blocks == 0:
+                blocked_pair_ids.append(pair_id)
+        readiness = self.kv_cache_manager.get_request_readiness(request.request_id)
+        if readiness == ElasticRequestReadiness.BASE_READY:
+            if not self._elastic_backend_enabled:
+                self._skipped_due_to_backend_guard += 1
+                raise RuntimeError(
+                    "ElasticKV BASE_READY execution requires "
+                    "--attention-backend ELASTIC_TRITON_ATTN"
+                )
+            self._base_ready_requests_detected += 1
+            return readiness
+        if blocked_pair_ids:
+            for pair_id in blocked_pair_ids:
+                try:
+                    elastic_transition_tasks.append(
+                        self.kv_cache_manager.build_elastic_transition_intent(
+                            pair_id,
+                            "GPU_ELASTIC_TO_NATIVE",
+                        )
+                    )
+                except ValueError:
+                    continue
+        self._skipped_due_to_readiness += 1
+        return None
+
+    def _try_elastic_demotion_before_preempt(
+        self,
+        request: Request,
+        num_new_tokens: int,
+        scheduled_req_ids: set[str],
+    ) -> KVCacheBlocks | None:
+        candidate_requests = list(self._iter_prepare_candidate_requests(scheduled_req_ids))
+        if request.request_id not in scheduled_req_ids:
+            candidate_requests.insert(0, request)
+        seen_req_ids: set[str] = set()
+        for victim in candidate_requests:
+            if victim.request_id in seen_req_ids:
+                continue
+            seen_req_ids.add(victim.request_id)
+            request_entry = self.kv_cache_manager.logical_block_state_table.get_request_entry(
+                victim.request_id
+            )
+            if request_entry is None or not request_entry.demotable_pair_ids:
+                continue
+            for pair_id in tuple(sorted(request_entry.demotable_pair_ids)):
+                if self.kv_cache_manager.free_demote_pair(pair_id):
+                    retry_blocks = self.kv_cache_manager.allocate_slots(
+                        request,
+                        num_new_tokens,
+                        num_lookahead_tokens=self.num_lookahead_tokens,
+                    )
+                    if retry_blocks is not None:
+                        self._elastic_preempt_avoided_count += 1
+                        self._free_demotion_before_preempt_success_count += 1
+                        return retry_blocks
+        return None
+
+    def _emit_gpu_prepare_intents(
+        self,
+        scheduled_req_ids: set[str],
+        elastic_transition_tasks: list[ElasticTransitionTaskIntent],
+    ) -> None:
+        usage = self.kv_cache_manager.usage
+        if usage < self._elastic_prepare_start_watermark:
+            return
+        if self._count_demotable_inventory_blocks() >= self._elastic_demotable_inventory_target_blocks:
+            return
+
+        if usage >= self._elastic_prepare_high_watermark:
+            max_requests = 4
+            max_pairs_per_request = 32
+            max_pairs_total = 128
+        else:
+            max_requests = 2
+            max_pairs_per_request = 16
+            max_pairs_total = 32
+
+        selected_requests = 0
+        selected_pairs = 0
+        checked_requests = 0
+        for request in self._iter_prepare_candidate_requests(scheduled_req_ids):
+            if selected_requests >= max_requests or selected_pairs >= max_pairs_total:
+                break
+            checked_requests += 1
+            self.kv_cache_manager.gpu_prepare_candidates_checked += 1
+            eligible_pair_ids = self.kv_cache_manager.get_gpu_prepare_eligible_pair_ids(
+                request.request_id
+            )
+            if not eligible_pair_ids:
+                if checked_requests >= max_requests * 4:
+                    break
+                continue
+            emitted_for_request = 0
+            for pair_id in eligible_pair_ids:
+                if emitted_for_request >= max_pairs_per_request or selected_pairs >= max_pairs_total:
+                    break
+                try:
+                    elastic_transition_tasks.append(
+                        self.kv_cache_manager.build_elastic_transition_intent(
+                            pair_id,
+                            "GPU_NATIVE_TO_ELASTIC",
+                        )
+                    )
+                except ValueError:
+                    continue
+                self.kv_cache_manager.gpu_prepare_intents_emitted += 1
+                emitted_for_request += 1
+                selected_pairs += 1
+            if emitted_for_request:
+                selected_requests += 1
+            if checked_requests >= max_requests * 4:
+                break
+
+    def _emit_restore_intents(
+        self,
+        scheduled_req_ids: set[str],
+        elastic_restore_tasks: list[ElasticKVRestoreTaskIntent],
+    ) -> None:
+        if not self._elastic_backend_enabled:
+            return
+        candidate_request_ids: list[str] = list(scheduled_req_ids)
+        candidate_request_ids.extend(
+            request_id
+            for request_id in self.kv_cache_manager.logical_block_state_table.restore_candidate_request_ids
+            if request_id not in scheduled_req_ids
+        )
+        seen_req_ids: set[str] = set()
+        for request_id in candidate_request_ids:
+            if request_id in seen_req_ids:
+                continue
+            seen_req_ids.add(request_id)
+            for pair_id in self.kv_cache_manager.get_restore_candidate_pair_ids(request_id):
+                restore_intent = self.kv_cache_manager.build_restore_intent(
+                    request_id, pair_id
+                )
+                if restore_intent is None:
+                    continue
+                elastic_restore_tasks.append(restore_intent)
+
     def schedule(self) -> SchedulerOutput:
+        self._scheduler_steps += 1
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
         # Each request just has the num_computed_tokens and
@@ -342,6 +701,9 @@ class Scheduler(SchedulerInterface):
         encoder_compute_budget = self.max_num_encoder_input_tokens
         # Spec decode-related.
         scheduled_spec_decode_tokens: dict[str, list[int]] = {}
+        elastic_transition_tasks: list[ElasticTransitionTaskIntent] = []
+        elastic_restore_tasks: list[ElasticKVRestoreTaskIntent] = []
+        scheduled_req_readiness: dict[str, ElasticRequestReadiness] = {}
 
         # For logging.
         scheduled_timestamp = time.monotonic()
@@ -430,6 +792,13 @@ class Scheduler(SchedulerInterface):
                 req_index += 1
                 continue
 
+            readiness = self._resolve_request_readiness(
+                request, elastic_transition_tasks
+            )
+            if readiness is None:
+                req_index += 1
+                continue
+
             # Schedule newly needed KV blocks for the request.
             with record_function_or_nullcontext("schedule: allocate_slots"):
                 while True:
@@ -441,6 +810,15 @@ class Scheduler(SchedulerInterface):
 
                     if new_blocks is not None:
                         # The request can be scheduled.
+                        break
+
+                    demoted_retry_blocks = self._try_elastic_demotion_before_preempt(
+                        request,
+                        num_new_tokens,
+                        {req.request_id for req in scheduled_running_reqs},
+                    )
+                    if demoted_retry_blocks is not None:
+                        new_blocks = demoted_retry_blocks
                         break
 
                     # The request cannot be scheduled.
@@ -484,12 +862,14 @@ class Scheduler(SchedulerInterface):
 
             if new_blocks is None:
                 # Cannot schedule this request.
+                self._skipped_due_to_allocation_failure += 1
                 break
 
             # Schedule the request.
             scheduled_running_reqs.append(request)
             req_to_new_blocks[request.request_id] = new_blocks
             num_scheduled_tokens[request.request_id] = num_new_tokens
+            scheduled_req_readiness[request.request_id] = readiness
             token_budget -= num_new_tokens
             req_index += 1
 
@@ -699,6 +1079,14 @@ class Scheduler(SchedulerInterface):
                     if num_new_tokens == 0:
                         break
 
+                readiness = self._resolve_request_readiness(
+                    request, elastic_transition_tasks
+                )
+                if readiness is None:
+                    self.waiting.pop_request()
+                    skipped_waiting_requests.prepend_request(request)
+                    continue
+
                 # Handles an edge case when P/D Disaggregation
                 # is used with Spec Decoding where an
                 # extra block gets allocated which
@@ -732,6 +1120,7 @@ class Scheduler(SchedulerInterface):
                     # manager
                     if request.has_encoder_inputs:
                         self.encoder_cache_manager.free(request)
+                    self._skipped_due_to_allocation_failure += 1
                     break
 
                 # KVTransfer: the connector uses this info to determine
@@ -775,6 +1164,7 @@ class Scheduler(SchedulerInterface):
                     self.kv_cache_manager.get_blocks(request.request_id)
                 )
                 num_scheduled_tokens[request.request_id] = num_new_tokens
+                scheduled_req_readiness[request.request_id] = readiness
                 token_budget -= num_new_tokens
                 request.status = RequestStatus.RUNNING
                 request.num_computed_tokens = num_computed_tokens
@@ -865,6 +1255,9 @@ class Scheduler(SchedulerInterface):
         self.prev_step_scheduled_req_ids.clear()
         self.prev_step_scheduled_req_ids.update(num_scheduled_tokens.keys())
 
+        scheduled_req_ids = set(num_scheduled_tokens)
+        self._emit_gpu_prepare_intents(scheduled_req_ids, elastic_transition_tasks)
+
         elastic_attention_request_metadata = {
             req_id: metadata
             for req_id in num_scheduled_tokens
@@ -875,6 +1268,33 @@ class Scheduler(SchedulerInterface):
             )
             is not None
         }
+
+        for req_id, readiness in scheduled_req_readiness.items():
+            if readiness == ElasticRequestReadiness.EXACT_READY:
+                self._exact_ready_requests_scheduled += 1
+            elif readiness == ElasticRequestReadiness.BASE_READY:
+                self._base_ready_requests_scheduled += 1
+                base_pair_ids = self._get_request_base_pair_ids(req_id)
+                self._base_ready_pairs_executed += len(base_pair_ids)
+                self._base_ready_blocks_executed += len(base_pair_ids) * 2
+                self._incomplete_native_tail_blocks_executed += (
+                    self._count_incomplete_native_tail_blocks(req_id)
+                )
+                for pair_id in base_pair_ids:
+                    self.kv_cache_manager.mark_base_pair_executed(pair_id)
+
+        self._emit_restore_intents(scheduled_req_ids, elastic_restore_tasks)
+        self._maybe_log_closed_loop_debug_summary(
+            scheduled_requests_this_step=len(num_scheduled_tokens),
+            step_exact_ready_requests=sum(
+                readiness == ElasticRequestReadiness.EXACT_READY
+                for readiness in scheduled_req_readiness.values()
+            ),
+            step_base_ready_requests=sum(
+                readiness == ElasticRequestReadiness.BASE_READY
+                for readiness in scheduled_req_readiness.values()
+            ),
+        )
 
         scheduler_output = SchedulerOutput(
             scheduled_new_reqs=new_reqs_data,
@@ -892,6 +1312,8 @@ class Scheduler(SchedulerInterface):
             finished_req_ids=self.finished_req_ids,
             free_encoder_mm_hashes=self.encoder_cache_manager.get_freed_mm_hashes(),
             elastic_attention_request_metadata=elastic_attention_request_metadata,
+            elastic_transition_tasks=elastic_transition_tasks,
+            elastic_restore_tasks=elastic_restore_tasks,
         )
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
@@ -1830,6 +2252,10 @@ class Scheduler(SchedulerInterface):
         connector_stats_payload = (
             kv_connector_stats.data if kv_connector_stats else None
         )
+        logical_stats = self.kv_cache_manager.logical_block_state_table.stats()
+        logical_snapshot = (
+            self.kv_cache_manager.logical_block_state_table.get_backup_debug_snapshot()
+        )
         return SchedulerStats(
             num_running_reqs=len(self.running),
             num_waiting_reqs=len(self.waiting),
@@ -1848,6 +2274,39 @@ class Scheduler(SchedulerInterface):
             attention_layer_calls=self._attention_layer_calls,
             model_execution_total_time_ms=self._model_execution_total_time_ms,
             model_execution_calls=self._model_execution_calls,
+            elastic_preempt_avoided_count=self._elastic_preempt_avoided_count,
+            free_demotion_before_preempt_success_count=self._free_demotion_before_preempt_success_count,
+            exact_ready_requests_scheduled=self._exact_ready_requests_scheduled,
+            base_ready_requests_detected=self._base_ready_requests_detected,
+            base_ready_requests_scheduled=self._base_ready_requests_scheduled,
+            base_ready_pairs_executed=self._base_ready_pairs_executed,
+            base_ready_blocks_executed=self._base_ready_blocks_executed,
+            needs_elastic_decision_requests=self._needs_elastic_decision_requests,
+            unavailable_requests=self._unavailable_requests,
+            incomplete_native_tail_blocks_executed=self._incomplete_native_tail_blocks_executed,
+            gpu_prepare_candidates_added=logical_snapshot["gpu_prepare_candidates_added_total"],
+            gpu_prepare_candidates_checked=self.kv_cache_manager.gpu_prepare_candidates_checked,
+            gpu_prepare_intents_emitted=self.kv_cache_manager.gpu_prepare_intents_emitted,
+            gpu_prepare_tasks_submitted=self.kv_cache_manager.gpu_prepare_tasks_submitted,
+            gpu_prepare_tasks_completed=self.kv_cache_manager.gpu_prepare_tasks_completed,
+            gpu_prepare_tasks_failed=self.kv_cache_manager.gpu_prepare_tasks_failed,
+            gpu_elastic_full_pairs=logical_stats.num_elastic_full_pairs,
+            free_demotion_attempts=self.kv_cache_manager.free_demotion_attempts,
+            free_demotion_successes=self.kv_cache_manager.free_demotion_successes,
+            free_demoted_pairs=self.kv_cache_manager.free_demoted_pairs,
+            free_demoted_blocks=self.kv_cache_manager.free_demoted_blocks,
+            restore_candidates_added=logical_snapshot["restore_candidates_added_total"],
+            restore_candidates_checked=self.kv_cache_manager.restore_candidates_checked,
+            restore_intents_emitted=self.kv_cache_manager.restore_intents_emitted,
+            restore_load_tasks_submitted=self.kv_cache_manager.restore_load_tasks_submitted,
+            restore_load_tasks_completed=self.kv_cache_manager.restore_load_tasks_completed,
+            restore_load_tasks_failed=self.kv_cache_manager.restore_load_tasks_failed,
+            restore_success_pairs=self.kv_cache_manager.restore_success_pairs,
+            restore_failed_pairs=self.kv_cache_manager.restore_failed_pairs,
+            restore_cow_swaps=self.kv_cache_manager.restore_cow_swaps,
+            restore_old_base_blocks_freed=self.kv_cache_manager.restore_old_base_blocks_freed,
+            restore_skipped_cpu_not_native_full=self.kv_cache_manager.restore_skipped_cpu_not_native_full,
+            restore_skipped_no_gpu_blocks=self.kv_cache_manager.restore_skipped_no_gpu_blocks,
         )
 
     def make_spec_decoding_stats(
@@ -1995,6 +2454,11 @@ class Scheduler(SchedulerInterface):
         if kv_connector_output.elastic_backup_events:
             self.kv_cache_manager.apply_elastic_cpu_backup_events(
                 kv_connector_output.elastic_backup_events
+            )
+
+        if kv_connector_output.elastic_restore_completed_events:
+            self.kv_cache_manager.apply_elastic_restore_events(
+                kv_connector_output.elastic_restore_completed_events
             )
 
         if self.connector is not None:

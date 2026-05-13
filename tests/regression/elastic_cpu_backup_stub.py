@@ -167,8 +167,8 @@ def main() -> None:
     assert "refresh_request_entry=False" in manager_source
     assert "emit_cpu_native_to_elastic_intents" not in manager_source
     assert "emit_cpu_native_to_elastic_intents" not in scheduler_source
-    assert "_submit_elastic_transition_tasks" not in worker_v1_source
-    assert "_submit_elastic_transition_tasks" not in worker_v2_source
+    assert "_submit_elastic_transition_tasks" in worker_v1_source
+    assert "_submit_elastic_transition_tasks" in worker_v2_source
     assert "build_cpu_native_to_elastic_tensor_groups" not in cpu_worker_source
     assert "build_cpu_native_to_elastic_tensor_groups" not in cpu_source
     assert "build_cpu_native_to_elastic_tensor_groups" not in connector_source

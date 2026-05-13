@@ -11,12 +11,21 @@ from typing import Literal, overload
 from vllm.distributed.kv_events import KVCacheEvent
 from vllm.logger import init_logger
 from vllm.v1.attention.elastic_metadata import ElasticAttentionRequestMetadata
-from vllm.v1.core.elastic_block_state import LogicalBlockStateTable
+from vllm.v1.core.elastic_block_state import (
+    ElasticBlockRepresentation,
+    ElasticRequestReadiness,
+    LogicalBlockStateTable,
+)
 from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
+from vllm.v1.core.sched.output import (
+    ElasticKVRestoreTaskIntent,
+    ElasticTransitionTaskIntent,
+)
 from vllm.v1.kv_cache_interface import CrossAttentionSpec, KVCacheConfig
 from vllm.v1.kv_offload.elastic_cpu_backing import ElasticKVBackupCompletedEvent
+from vllm.v1.kv_offload.elastic_restore import ElasticKVRestoreCompletedEvent
 from vllm.v1.metrics.stats import PrefixCacheStats
 from vllm.v1.request import Request
 
@@ -164,6 +173,27 @@ class KVCacheManager:
         self._cpu_full_backup_duplicate_events_total = 0
         self._cpu_full_backup_mismatch_events_total = 0
         self._elastic_transition_events_applied_total = 0
+        self._pending_restore_targets: dict[tuple[str, int], tuple[KVCacheBlock, KVCacheBlock]] = {}
+        self.gpu_prepare_candidates_checked = 0
+        self.gpu_prepare_intents_emitted = 0
+        self.gpu_prepare_tasks_submitted = 0
+        self.gpu_prepare_tasks_completed = 0
+        self.gpu_prepare_tasks_failed = 0
+        self.free_demotion_attempts = 0
+        self.free_demotion_successes = 0
+        self.free_demoted_pairs = 0
+        self.free_demoted_blocks = 0
+        self.restore_candidates_checked = 0
+        self.restore_intents_emitted = 0
+        self.restore_load_tasks_submitted = 0
+        self.restore_load_tasks_completed = 0
+        self.restore_load_tasks_failed = 0
+        self.restore_success_pairs = 0
+        self.restore_failed_pairs = 0
+        self.restore_cow_swaps = 0
+        self.restore_old_base_blocks_freed = 0
+        self.restore_skipped_cpu_not_native_full = 0
+        self.restore_skipped_no_gpu_blocks = 0
         self._logical_block_canonical_group_index = next(
             (
                 i
@@ -205,6 +235,8 @@ class KVCacheManager:
             f"cpu_full_backup_mismatch_events={self._cpu_full_backup_mismatch_events_total} "
             f"cpu_native_full_pairs={cpu_native_full_pairs_total} "
             f"transition_events_applied={self._elastic_transition_events_applied_total} "
+            f"gpu_prepare_candidates_added={snapshot['gpu_prepare_candidates_added_total']} "
+            f"restore_candidates_added={snapshot['restore_candidates_added_total']} "
             f"cpu_backup_block_ratio={self._safe_ratio(snapshot['cpu_full_backup_blocks_recorded_total'], logical_blocks_registered_total):.3f} "
             f"cpu_native_pair_ratio={self._safe_ratio(cpu_native_full_pairs_total, complete_pairs_total):.3f}"
         )
@@ -600,6 +632,123 @@ class KVCacheManager:
             request_id
         )
 
+    def get_request_readiness(self, request_id: str) -> ElasticRequestReadiness:
+        return self.logical_block_state_table.get_request_readiness(request_id)
+
+    def get_gpu_prepare_eligible_pair_ids(self, request_id: str) -> tuple[int, ...]:
+        return self.logical_block_state_table.get_gpu_prepare_eligible_pair_ids(request_id)
+
+    def get_restore_candidate_pair_ids(self, request_id: str) -> tuple[int, ...]:
+        return self.logical_block_state_table.get_restore_candidate_pair_ids(request_id)
+
+    def mark_base_pair_executed(self, pair_id: int) -> bool:
+        return self.logical_block_state_table.mark_base_pair_executed(pair_id)
+
+    def build_elastic_transition_intent(
+        self, pair_id: int, task_type: str
+    ) -> ElasticTransitionTaskIntent:
+        pair = self.logical_block_state_table.get_pair_by_id(pair_id)
+        if pair is None:
+            raise ValueError(f"Unknown ElasticPair pair_id={pair_id}")
+        self.logical_block_state_table.mark_transition_submitted(pair_id, task_type)
+        self.gpu_prepare_tasks_submitted += int(task_type == "GPU_NATIVE_TO_ELASTIC")
+        return ElasticTransitionTaskIntent(
+            request_id=pair.request_id,
+            pair_id=pair_id,
+            task_type=task_type,
+            pair_gpu_block_id1=pair.pair_gpu_block_id1,
+            pair_gpu_block_id2=pair.pair_gpu_block_id2,
+            pair_cpu_block_id1=pair.pair_cpu_block_id1,
+            pair_cpu_block_sub_index1=self.logical_block_state_table.get_pair_cpu_block_sub_index(
+                pair_id, 0
+            ),
+            pair_cpu_block_id2=pair.pair_cpu_block_id2,
+            pair_cpu_block_sub_index2=self.logical_block_state_table.get_pair_cpu_block_sub_index(
+                pair_id, 1
+            ),
+        )
+
+    def _get_request_block_list(self, request_id: str) -> list[KVCacheBlock]:
+        if self._logical_block_canonical_group_index is None:
+            raise RuntimeError("ElasticKV requires a canonical KV cache group")
+        return self.coordinator.get_blocks(request_id)[self._logical_block_canonical_group_index]
+
+    def free_demote_pair(self, pair_id: int) -> int:
+        self.free_demotion_attempts += 1
+        pair = self.logical_block_state_table.get_pair_by_id(pair_id)
+        if pair is None or not self.logical_block_state_table._is_pair_demotable(pair):
+            return 0
+        request_blocks = self._get_request_block_list(pair.request_id)
+        slot_idx_b = pair.pair_id_in_req * 2 + 1
+        if slot_idx_b >= len(request_blocks):
+            return 0
+        block_to_free = request_blocks[slot_idx_b]
+        request_blocks[slot_idx_b] = self.block_pool.null_block
+        self.block_pool.free_blocks([block_to_free])
+        self.logical_block_state_table.gpu_block_to_pair_slot.pop(
+            pair.pair_gpu_block_id2, None
+        )
+        pair.pair_gpu_block_id2 = None
+        pair.representation = ElasticBlockRepresentation.BASE
+        self.logical_block_state_table._refresh_request_entry(pair.request_id)
+        self.free_demotion_successes += 1
+        self.free_demoted_pairs += 1
+        self.free_demoted_blocks += 1
+        return 1
+
+    def build_restore_intent(
+        self, request_id: str, pair_id: int
+    ) -> ElasticKVRestoreTaskIntent | None:
+        pair = self.logical_block_state_table.get_pair_by_id(pair_id)
+        if pair is None or pair.request_id != request_id:
+            return None
+        self.restore_candidates_checked += 1
+        if pair.cpu_representation != ElasticBlockRepresentation.NATIVE_FULL:
+            self.restore_skipped_cpu_not_native_full += 1
+            return None
+        cpu_sub_index1 = self.logical_block_state_table.get_pair_cpu_block_sub_index(
+            pair_id, 0
+        )
+        cpu_sub_index2 = self.logical_block_state_table.get_pair_cpu_block_sub_index(
+            pair_id, 1
+        )
+        if cpu_sub_index1 is None or cpu_sub_index2 is None:
+            raise ValueError(
+                f"Missing CPU block sub-index for restore pair_id={pair_id}"
+            )
+        assert pair.pair_cpu_block_id1 is not None and pair.pair_cpu_block_id2 is not None
+        free_blocks = self.block_pool.get_num_free_blocks()
+        if free_blocks < 2:
+            self.restore_skipped_no_gpu_blocks += 1
+            return None
+        target_block1, target_block2 = self.block_pool.get_new_blocks(2)
+        try:
+            self.logical_block_state_table.mark_restore_submitted(
+                pair_id,
+                target_gpu_block_id1=target_block1.block_id,
+                target_gpu_block_id2=target_block2.block_id,
+            )
+        except Exception:
+            self.block_pool.free_blocks([target_block2, target_block1])
+            raise
+        self._pending_restore_targets[(request_id, pair_id)] = (
+            target_block1,
+            target_block2,
+        )
+        self.restore_intents_emitted += 1
+        self.restore_load_tasks_submitted += 1
+        return ElasticKVRestoreTaskIntent(
+            request_id=request_id,
+            pair_id=pair_id,
+            pair_id_in_req=pair.pair_id_in_req,
+            pair_cpu_block_id1=pair.pair_cpu_block_id1,
+            pair_cpu_block_sub_index1=cpu_sub_index1,
+            pair_cpu_block_id2=pair.pair_cpu_block_id2,
+            pair_cpu_block_sub_index2=cpu_sub_index2,
+            target_gpu_block_id1=target_block1.block_id,
+            target_gpu_block_id2=target_block2.block_id,
+        )
+
     def apply_elastic_cpu_backup_events(
         self, events: Sequence[ElasticKVBackupCompletedEvent]
     ) -> None:
@@ -669,7 +818,43 @@ class KVCacheManager:
                 continue
             if status == "failed":
                 self._elastic_transition_failed_event_count += 1
+                if getattr(getattr(event, "task_type", None), "value", None) == "GPU_NATIVE_TO_ELASTIC":
+                    self.gpu_prepare_tasks_failed += 1
+            elif getattr(getattr(event, "task_type", None), "value", None) == "GPU_NATIVE_TO_ELASTIC":
+                self.gpu_prepare_tasks_completed += 1
         self._maybe_log_backup_debug_summary()
+
+    def apply_elastic_restore_events(self, events: Sequence[ElasticKVRestoreCompletedEvent]) -> None:
+        for event in events:
+            key = (event.request_id, event.pair_id)
+            pending_targets = self._pending_restore_targets.pop(key, None)
+            if pending_targets is None:
+                continue
+            target_block1, target_block2 = pending_targets
+            pair = self.logical_block_state_table.get_pair_by_id(event.pair_id)
+            if pair is None:
+                self.block_pool.free_blocks([target_block2, target_block1])
+                continue
+            if event.success:
+                request_blocks = self._get_request_block_list(event.request_id)
+                slot_idx_a = pair.pair_id_in_req * 2
+                slot_idx_b = slot_idx_a + 1
+                old_base_block = request_blocks[slot_idx_a]
+                request_blocks[slot_idx_a] = target_block1
+                if slot_idx_b < len(request_blocks):
+                    request_blocks[slot_idx_b] = target_block2
+                self.block_pool.free_blocks([old_base_block])
+                self.restore_old_base_blocks_freed += 1
+                self.restore_cow_swaps += 1
+            else:
+                self.block_pool.free_blocks([target_block2, target_block1])
+            status = self.logical_block_state_table.apply_restore_completion(event)
+            if status == "applied":
+                self.restore_load_tasks_completed += 1
+                self.restore_success_pairs += 1
+            elif status == "failed":
+                self.restore_load_tasks_failed += 1
+                self.restore_failed_pairs += 1
 
     def remove_skipped_blocks(
         self, request_id: str, total_computed_tokens: int
