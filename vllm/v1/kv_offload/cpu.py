@@ -115,19 +115,3 @@ class CPUOffloadingSpec(OffloadingSpec):
         assert self._handlers is not None
         yield GPULoadStoreSpec, CPULoadStoreSpec, self._handlers.gpu_to_cpu_handler
         yield CPULoadStoreSpec, GPULoadStoreSpec, self._handlers.cpu_to_gpu_handler
-
-    def build_cpu_native_to_elastic_tensor_groups(
-        self,
-        cpu_block_id1: int,
-        cpu_block_sub_index1: int,
-        cpu_block_id2: int,
-        cpu_block_sub_index2: int,
-    ) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
-        if self._handlers is None:
-            raise ValueError("CPU offloading handlers are not initialized")
-        return self._handlers.build_cpu_native_to_elastic_tensor_groups(
-            cpu_block_id1=cpu_block_id1,
-            cpu_block_sub_index1=cpu_block_sub_index1,
-            cpu_block_id2=cpu_block_id2,
-            cpu_block_sub_index2=cpu_block_sub_index2,
-        )

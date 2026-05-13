@@ -892,7 +892,6 @@ class Scheduler(SchedulerInterface):
             finished_req_ids=self.finished_req_ids,
             free_encoder_mm_hashes=self.encoder_cache_manager.get_freed_mm_hashes(),
             elastic_attention_request_metadata=elastic_attention_request_metadata,
-            elastic_transition_tasks=self.kv_cache_manager.emit_cpu_native_to_elastic_intents(),
         )
 
         # NOTE(Kuntai): this function is designed for multiple purposes:

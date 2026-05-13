@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import logging
-import os
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -60,41 +59,6 @@ class ElasticTransitionMetrics:
     elastic_transition_cpu_native_to_elastic_ms: float = 0.0
     elastic_transition_pending_restore: int = 0
     elastic_transition_pending_prepare: int = 0
-    cpu_native_to_elastic_tasks_submitted: int = 0
-    cpu_native_to_elastic_tasks_completed: int = 0
-    cpu_native_to_elastic_tasks_failed: int = 0
-    cpu_split_intents_received_total: int = 0
-    cpu_native_to_elastic_skipped_restore_backlog: int = 0
-    cpu_native_to_elastic_skipped_pending_limit: int = 0
-    cpu_native_to_elastic_skipped_inflight: int = 0
-    cpu_native_to_elastic_skipped_invalid_state: int = 0
-    cpu_native_to_elastic_skipped_tensor_view_error: int = 0
-    cpu_split_failure_non_contiguous: int = 0
-    cpu_split_failure_inference_tensor_update: int = 0
-    cpu_split_failure_dtype: int = 0
-    cpu_split_failure_shape_mismatch: int = 0
-    cpu_split_failure_output_shape: int = 0
-    cpu_split_failure_alias_copy: int = 0
-    cpu_split_failure_unknown_exception: int = 0
-
-
-def _elastic_backup_debug_enabled_from_env() -> bool:
-    return os.environ.get("ELASTICKV_BACKUP_DEBUG", "") in {
-        "1",
-        "true",
-        "True",
-        "TRUE",
-        "yes",
-        "on",
-    }
-
-
-def _elastic_backup_debug_interval_sec_from_env() -> float:
-    raw_value = os.environ.get("ELASTICKV_BACKUP_DEBUG_INTERVAL_SEC", "60")
-    try:
-        return max(1.0, float(raw_value))
-    except ValueError:
-        return 60.0
 
 
 @dataclass
@@ -379,12 +343,6 @@ class ElasticTransitionEngine:
         self._pending_restore_gpu: dict[int, _PendingGPUTask] = {}
         self._pending_prepare_cpu: dict[int, _PendingCPUTask] = {}
         self._ready_completions: list[ElasticTransitionCompletedEvent] = []
-        self._cpu_split_failure_reason_counts: dict[str, int] = {}
-        self.max_pending_cpu_split_tasks = 4
-        self.max_cpu_split_submit_per_step = 2
-        self._backup_debug_enabled = _elastic_backup_debug_enabled_from_env()
-        self._backup_debug_interval_sec = _elastic_backup_debug_interval_sec_from_env()
-        self._last_backup_debug_log_at = 0.0
 
         if self.device.type == "cuda" and torch.cuda.is_available():
             self._prepare_stream = torch.cuda.Stream(device=self.device)
@@ -399,59 +357,6 @@ class ElasticTransitionEngine:
             self._prepare_stream = None
             self._restore_stream = None
 
-    def _safe_ratio(self, numerator: int, denominator: int) -> float:
-        if denominator <= 0:
-            return 0.0
-        return numerator / denominator
-
-    def format_backup_debug_summary(self) -> str:
-        metrics = self.metrics
-        submitted = metrics.cpu_native_to_elastic_tasks_submitted
-        completed = metrics.cpu_native_to_elastic_tasks_completed
-        total_ms = metrics.elastic_transition_cpu_native_to_elastic_ms
-        recent_failure_reasons = ", ".join(
-            f"{reason}={count}"
-            for reason, count in sorted(
-                self._cpu_split_failure_reason_counts.items(),
-                key=lambda item: (-item[1], item[0]),
-            )[:3]
-        ) or "none"
-        return (
-            "[ElasticKV][BackupDebug][worker] "
-            f"cpu_split_intents_received={metrics.cpu_split_intents_received_total} "
-            f"cpu_split_tasks_submitted={submitted} "
-            f"cpu_split_tasks_completed={completed} "
-            f"cpu_split_tasks_failed={metrics.cpu_native_to_elastic_tasks_failed} "
-            f"skipped_restore_backlog={metrics.cpu_native_to_elastic_skipped_restore_backlog} "
-            f"skipped_pending_limit={metrics.cpu_native_to_elastic_skipped_pending_limit} "
-            f"skipped_inflight={metrics.cpu_native_to_elastic_skipped_inflight} "
-            f"skipped_invalid_state={metrics.cpu_native_to_elastic_skipped_invalid_state} "
-            f"skipped_tensor_view_error={metrics.cpu_native_to_elastic_skipped_tensor_view_error} "
-            f"failure_non_contiguous={metrics.cpu_split_failure_non_contiguous} "
-            f"failure_inference_tensor_update={metrics.cpu_split_failure_inference_tensor_update} "
-            f"failure_dtype={metrics.cpu_split_failure_dtype} "
-            f"failure_shape_mismatch={metrics.cpu_split_failure_shape_mismatch} "
-            f"failure_output_shape={metrics.cpu_split_failure_output_shape} "
-            f"failure_alias_copy={metrics.cpu_split_failure_alias_copy} "
-            f"failure_unknown_exception={metrics.cpu_split_failure_unknown_exception} "
-            f"pending_cpu_split_tasks={self.pending_prepare_count()} "
-            f"cpu_split_total_bytes={metrics.elastic_transition_cpu_native_to_elastic_bytes} "
-            f"cpu_split_total_ms={total_ms:.3f} "
-            f"cpu_split_avg_ms={self._safe_ratio(total_ms, completed):.3f} "
-            f"cpu_split_submit_ratio={self._safe_ratio(submitted, metrics.cpu_split_intents_received_total):.3f} "
-            f"cpu_split_complete_ratio={self._safe_ratio(completed, submitted):.3f} "
-            f"recent_failure_reasons={recent_failure_reasons}"
-        )
-
-    def _maybe_log_backup_debug_summary(self, *, force: bool = False) -> None:
-        if not self._backup_debug_enabled:
-            return
-        now = time.monotonic()
-        if not force and (now - self._last_backup_debug_log_at) < self._backup_debug_interval_sec:
-            return
-        self._last_backup_debug_log_at = now
-        logger.info("%s", self.format_backup_debug_summary())
-
     def shutdown(self) -> None:
         self._cpu_executor.shutdown(wait=False, cancel_futures=True)
 
@@ -463,52 +368,6 @@ class ElasticTransitionEngine:
 
     def pending_restore_count(self) -> int:
         return len(self._pending_restore_gpu)
-
-    def _is_tensor_view_error(self, message: str) -> bool:
-        return any(
-            token in message
-            for token in (
-                "raw 16-bit dtype",
-                "must be contiguous",
-                "must be a uint8 byte container",
-                "CPU block index out of range",
-                "CPU_NATIVE_TO_ELASTIC requires CPU tensors",
-                "must expose exactly",
-            )
-        )
-
-    def _record_cpu_split_failure_reason(self, error_message: str) -> None:
-        metrics = self.metrics
-        if "InferenceMode" in error_message or (
-            "inference tensor outside InferenceMode" in error_message
-        ):
-            metrics.cpu_split_failure_inference_tensor_update += 1
-        elif "contiguous" in error_message:
-            metrics.cpu_split_failure_non_contiguous += 1
-        elif (
-            "raw 16-bit dtype" in error_message
-            or "share dtype" in error_message
-            or "dtype must" in error_message
-        ):
-            metrics.cpu_split_failure_dtype += 1
-        elif (
-            "same element count" in error_message
-            or "shape mismatch" in error_message
-            or "view size is not compatible" in error_message
-        ):
-            metrics.cpu_split_failure_shape_mismatch += 1
-        elif (
-            "must expose exactly" in error_message
-            or "uint8 byte container" in error_message
-        ):
-            metrics.cpu_split_failure_output_shape += 1
-        elif "overlap" in error_message or "alias" in error_message:
-            metrics.cpu_split_failure_alias_copy += 1
-        else:
-            metrics.cpu_split_failure_unknown_exception += 1
-        self._cpu_split_failure_reason_counts[error_message] = (
-            self._cpu_split_failure_reason_counts.get(error_message, 0) + 1
-        )
 
     def _describe_tensor(self, name: str, tensor: torch.Tensor) -> str:
         return (
@@ -534,77 +393,6 @@ class ElasticTransitionEngine:
                 f"full_b_out_refine_same_storage={full_b.untyped_storage().data_ptr() == out_refine.untyped_storage().data_ptr()}",
             )
         )
-
-    def submit_cpu_native_to_elastic_intents(
-        self,
-        intents: list[object] | tuple[object, ...],
-        tensor_group_builder,
-    ) -> None:
-        submitted_this_step = 0
-        self.metrics.cpu_split_intents_received_total += len(intents)
-        for intent in intents:
-            task_type = getattr(intent, "task_type", None)
-            if getattr(task_type, "value", task_type) != ElasticTransitionTaskType.CPU_NATIVE_TO_ELASTIC.value:
-                self.metrics.cpu_native_to_elastic_skipped_invalid_state += 1
-                self._ready_completions.append(
-                    self._make_declined_completion(
-                        intent,
-                        error_message="skipped_invalid_state",
-                    )
-                )
-                continue
-            if self.has_restore_backlog():
-                self.metrics.cpu_native_to_elastic_skipped_restore_backlog += 1
-                self._ready_completions.append(
-                    self._make_declined_completion(
-                        intent,
-                        error_message="skipped_restore_backlog",
-                    )
-                )
-                continue
-            if (
-                len(self._pending_prepare_cpu) >= self.max_pending_cpu_split_tasks
-                or submitted_this_step >= self.max_cpu_split_submit_per_step
-            ):
-                self.metrics.cpu_native_to_elastic_skipped_pending_limit += 1
-                self._ready_completions.append(
-                    self._make_declined_completion(
-                        intent,
-                        error_message="skipped_pending_limit",
-                    )
-                )
-                continue
-
-            try:
-                tensor_groups = tensor_group_builder(intent)
-                self.submit_task(
-                    request_id=getattr(intent, "request_id"),
-                    pair_id=getattr(intent, "pair_id"),
-                    task_type=ElasticTransitionTaskType.CPU_NATIVE_TO_ELASTIC,
-                    tensor_groups=tensor_groups,
-                    pair_cpu_block_id1=getattr(intent, "pair_cpu_block_id1", None),
-                    pair_cpu_block_id2=getattr(intent, "pair_cpu_block_id2", None),
-                )
-            except Exception as exc:  # noqa: BLE001
-                message = str(exc)
-                if "in-flight" in message:
-                    self.metrics.cpu_native_to_elastic_skipped_inflight += 1
-                    error_message = "skipped_inflight"
-                elif self._is_tensor_view_error(message):
-                    self.metrics.cpu_native_to_elastic_skipped_tensor_view_error += 1
-                    error_message = f"skipped_tensor_view_error:{message}"
-                else:
-                    self.metrics.cpu_native_to_elastic_skipped_invalid_state += 1
-                    error_message = f"skipped_invalid_state:{message}"
-                self._ready_completions.append(
-                    self._make_declined_completion(
-                        intent,
-                        error_message=error_message,
-                    )
-                )
-                continue
-            submitted_this_step += 1
-        self._maybe_log_backup_debug_summary()
 
     def submit_task(
         self,
@@ -728,7 +516,6 @@ class ElasticTransitionEngine:
                         error_message=error_message,
                     )
                 )
-                self._record_cpu_split_failure_reason(error_message)
                 self._record_failure(pending.task, elapsed_ms)
             else:
                 completions.append(
@@ -744,7 +531,6 @@ class ElasticTransitionEngine:
             self._pending_prepare_cpu.pop(task_id, None)
 
         self._update_pending_metrics()
-        self._maybe_log_backup_debug_summary()
         return completions
 
     def _validate_groups(
@@ -837,20 +623,6 @@ class ElasticTransitionEngine:
             pair_cpu_block_id2=task.pair_cpu_block_id2,
         )
 
-    def _make_declined_completion(
-        self, intent: object, *, error_message: str
-    ) -> ElasticTransitionCompletedEvent:
-        return ElasticTransitionCompletedEvent(
-            request_id=getattr(intent, "request_id"),
-            pair_id=getattr(intent, "pair_id"),
-            task_type=ElasticTransitionTaskType.CPU_NATIVE_TO_ELASTIC,
-            success=False,
-            elapsed_ms=0.0,
-            error_message=error_message,
-            pair_cpu_block_id1=getattr(intent, "pair_cpu_block_id1", None),
-            pair_cpu_block_id2=getattr(intent, "pair_cpu_block_id2", None),
-        )
-
     def _gpu_elapsed_ms(self, pending: _PendingGPUTask) -> float:
         try:
             return float(pending.start_event.elapsed_time(pending.end_event))
@@ -869,7 +641,6 @@ class ElasticTransitionEngine:
         elif task.task_type == ElasticTransitionTaskType.CPU_NATIVE_TO_ELASTIC:
             metrics.elastic_transition_cpu_native_to_elastic_tasks += 1
             metrics.elastic_transition_cpu_native_to_elastic_bytes += task.total_bytes
-            metrics.cpu_native_to_elastic_tasks_submitted += 1
 
     def _record_completion(
         self, task: ElasticTransitionTask, elapsed_ms: float
@@ -882,12 +653,9 @@ class ElasticTransitionEngine:
             metrics.elastic_transition_gpu_elastic_to_native_ms += elapsed_ms
         elif task.task_type == ElasticTransitionTaskType.CPU_NATIVE_TO_ELASTIC:
             metrics.elastic_transition_cpu_native_to_elastic_ms += elapsed_ms
-            metrics.cpu_native_to_elastic_tasks_completed += 1
 
     def _record_failure(self, task: ElasticTransitionTask, elapsed_ms: float) -> None:
         self.metrics.elastic_transition_tasks_failed += 1
-        if task.task_type == ElasticTransitionTaskType.CPU_NATIVE_TO_ELASTIC:
-            self.metrics.cpu_native_to_elastic_tasks_failed += 1
         self._record_completion(task, elapsed_ms)
 
     def _update_pending_metrics(self) -> None:
