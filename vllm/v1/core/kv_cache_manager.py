@@ -44,7 +44,7 @@ def _elastic_backup_debug_enabled_from_env() -> bool:
 
 
 def _elastic_backup_debug_interval_sec_from_env() -> float:
-    raw_value = os.environ.get("BACKUP_STORE_DEBUG_INTERVAL_SEC", "60")
+    raw_value = os.environ.get("BACKUP_STORE_DEBUG_INTERVAL_SEC", "20")
     try:
         return max(1.0, float(raw_value))
     except ValueError:
@@ -168,7 +168,7 @@ class KVCacheManager:
         self._elastic_transition_failed_event_count = 0
         self._backup_debug_enabled = _elastic_backup_debug_enabled_from_env()
         self._backup_debug_interval_sec = _elastic_backup_debug_interval_sec_from_env()
-        self._last_backup_debug_log_at = 0.0
+        self._last_backup_debug_log_at: float | None = None
         self._cpu_full_backup_block_events_total = 0
         self._cpu_full_backup_duplicate_events_total = 0
         self._cpu_full_backup_mismatch_events_total = 0
@@ -179,10 +179,24 @@ class KVCacheManager:
         self.gpu_prepare_tasks_submitted = 0
         self.gpu_prepare_tasks_completed = 0
         self.gpu_prepare_tasks_failed = 0
+        self.gpu_prepare_tasks_succeeded = 0
+        self.gpu_prepare_completion_stale = 0
+        self.gpu_elastic_full_pairs_cleared_by_request_cleanup = 0
+        self.gpu_elastic_full_pairs_cleared_by_state_transition = 0
         self.free_demotion_attempts = 0
         self.free_demotion_successes = 0
         self.free_demoted_pairs = 0
         self.free_demoted_blocks = 0
+        self.allocate_slots_failures_total = 0
+        self.elastic_demotion_hook_calls = 0
+        self.free_demotion_no_demotable_victim = 0
+        self.free_demotion_no_elastic_full_pairs = 0
+        self.free_demotion_victim_candidates_checked = 0
+        self.free_demotion_retry_allocate_successes = 0
+        self.free_demotion_retry_allocate_failures = 0
+        self.free_demotion_victims_prepared_before = 0
+        self.free_demotion_victims_with_elastic_full = 0
+        self.free_demotion_victims_without_elastic_full = 0
         self.restore_candidates_checked = 0
         self.restore_intents_emitted = 0
         self.restore_load_tasks_submitted = 0
@@ -235,7 +249,15 @@ class KVCacheManager:
             f"cpu_full_backup_mismatch_events={self._cpu_full_backup_mismatch_events_total} "
             f"cpu_native_full_pairs={cpu_native_full_pairs_total} "
             f"transition_events_applied={self._elastic_transition_events_applied_total} "
+            f"gpu_prepare_tasks_succeeded={self.gpu_prepare_tasks_succeeded} "
+            f"gpu_prepare_tasks_failed={self.gpu_prepare_tasks_failed} "
+            f"gpu_prepare_completion_stale={self.gpu_prepare_completion_stale} "
+            f"gpu_elastic_full_pairs_cleared_by_request_cleanup={self.gpu_elastic_full_pairs_cleared_by_request_cleanup} "
+            f"gpu_elastic_full_pairs_cleared_by_state_transition={self.gpu_elastic_full_pairs_cleared_by_state_transition} "
             f"gpu_prepare_candidates_added={snapshot['gpu_prepare_candidates_added_total']} "
+            f"gpu_elastic_full_pairs_current={snapshot['gpu_elastic_full_pairs_current']} "
+            f"demotable_pairs_current={snapshot['demotable_pairs_current']} "
+            f"active_requests_with_elastic_full={snapshot['active_requests_with_elastic_full']} "
             f"restore_candidates_added={snapshot['restore_candidates_added_total']} "
             f"cpu_backup_block_ratio={self._safe_ratio(snapshot['cpu_full_backup_blocks_recorded_total'], logical_blocks_registered_total):.3f} "
             f"cpu_native_pair_ratio={self._safe_ratio(cpu_native_full_pairs_total, complete_pairs_total):.3f}"
@@ -245,10 +267,17 @@ class KVCacheManager:
         if not self._backup_debug_enabled:
             return
         now = time.monotonic()
-        if not force and (now - self._last_backup_debug_log_at) < self._backup_debug_interval_sec:
+        if (
+            not force
+            and self._last_backup_debug_log_at is not None
+            and (now - self._last_backup_debug_log_at) < self._backup_debug_interval_sec
+        ):
             return
         self._last_backup_debug_log_at = now
         logger.info("%s", self._format_backup_debug_summary())
+
+    def maybe_log_backup_debug_summary(self) -> None:
+        self._maybe_log_backup_debug_summary()
 
     def _should_log_elastic_cpu_backup_warning(self, key: str) -> bool:
         count = self._elastic_cpu_backup_warning_counts.get(key, 0) + 1
@@ -622,6 +651,11 @@ class KVCacheManager:
         Args:
             request: The request to free the blocks.
         """
+        request_entry = self.logical_block_state_table.get_request_entry(request.request_id)
+        if request_entry is not None:
+            self.gpu_elastic_full_pairs_cleared_by_request_cleanup += (
+                request_entry.num_elastic_full_pairs
+            )
         self.coordinator.free(request.request_id)
         self.logical_block_state_table.remove_request(request.request_id)
 
@@ -794,6 +828,8 @@ class KVCacheManager:
     def apply_elastic_transition_events(self, events: Sequence[object]) -> None:
         for event in events:
             self._elastic_transition_events_applied_total += 1
+            pair = self.logical_block_state_table.get_pair_by_id(getattr(event, "pair_id"))
+            previous_representation = getattr(pair, "representation", None)
             try:
                 status = self.logical_block_state_table.apply_transition_completion(event)
             except ValueError as exc:
@@ -805,6 +841,8 @@ class KVCacheManager:
                     )
                 continue
             if status == "missing":
+                if getattr(getattr(event, "task_type", None), "value", None) == "GPU_NATIVE_TO_ELASTIC":
+                    self.gpu_prepare_completion_stale += 1
                 if self._should_log_elastic_cpu_backup_warning(
                     "missing_transition_pair"
                 ):
@@ -822,6 +860,14 @@ class KVCacheManager:
                     self.gpu_prepare_tasks_failed += 1
             elif getattr(getattr(event, "task_type", None), "value", None) == "GPU_NATIVE_TO_ELASTIC":
                 self.gpu_prepare_tasks_completed += 1
+                self.gpu_prepare_tasks_succeeded += 1
+            elif (
+                previous_representation is not None
+                and getattr(previous_representation, "value", None) == "ELASTIC_FULL"
+                and getattr(getattr(pair, "representation", None), "value", None)
+                != "ELASTIC_FULL"
+            ):
+                self.gpu_elastic_full_pairs_cleared_by_state_transition += 1
         self._maybe_log_backup_debug_summary()
 
     def apply_elastic_restore_events(self, events: Sequence[ElasticKVRestoreCompletedEvent]) -> None:

@@ -882,6 +882,7 @@ class LogicalBlockStateTable:
         return "applied"
 
     def get_backup_debug_snapshot(self) -> dict[str, int]:
+        stats = self.stats()
         return {
             "logical_blocks_registered_total": self.registered_blocks,
             "pairs_created_total": self.pairs_created_total,
@@ -894,6 +895,12 @@ class LogicalBlockStateTable:
             "restore_candidates_added_total": self.restore_candidates_added_total,
             "gpu_prepare_eligible_requests": len(self.gpu_prepare_eligible_request_ids),
             "restore_candidate_requests": len(self.restore_candidate_request_ids),
+            "gpu_elastic_full_pairs_current": stats.num_elastic_full_pairs,
+            "demotable_pairs_current": stats.num_demotable_pairs,
+            "active_requests_with_elastic_full": sum(
+                request_entry.num_elastic_full_pairs > 0
+                for request_entry in self.requests.values()
+            ),
         }
 
     def stats(self) -> LogicalBlockStateTableStats:

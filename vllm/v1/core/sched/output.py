@@ -186,6 +186,8 @@ class ElasticTransitionTaskIntent:
     request_id: str
     pair_id: int
     task_type: str
+    submitted_from_running: bool | None = None
+    submission_scheduler_step: int | None = None
     pair_gpu_block_id1: int | None = None
     pair_gpu_block_id2: int | None = None
     pair_cpu_block_id1: int | None = None
