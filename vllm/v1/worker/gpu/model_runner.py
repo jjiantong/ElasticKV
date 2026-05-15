@@ -281,6 +281,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 pair_cpu_block_id2=task.pair_cpu_block_id2,
             )
 
+    def hotpath_demote_native_full_pairs_to_base_sync(
+        self,
+        pair_gpu_block_id1: list[int] | tuple[int, ...],
+        pair_gpu_block_id2: list[int] | tuple[int, ...],
+    ):
+        return self.elastic_transition_engine.demote_native_full_pairs_to_base_inplace_sync(
+            block_tensors=tuple(self._iter_unique_elastic_kv_cache_tensors()),
+            pair_gpu_block_id1=pair_gpu_block_id1,
+            pair_gpu_block_id2=pair_gpu_block_id2,
+        )
+
     def update_max_model_len(self, max_model_len: int) -> None:
         self.max_model_len = max_model_len
         self.req_states.max_model_len = max_model_len

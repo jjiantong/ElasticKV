@@ -4,7 +4,7 @@ import itertools
 import os
 import time
 from collections import defaultdict, deque
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import replace
 from typing import Any
 
@@ -65,6 +65,8 @@ from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.utils import record_function_or_nullcontext
 
 logger = init_logger(__name__)
+
+HOTPATH_DEMOTION_MAX_PAIRS = 64
 
 
 def _elastic_closed_loop_debug_enabled_from_env() -> bool:
@@ -181,6 +183,33 @@ class Scheduler(SchedulerInterface):
             _elastic_closed_loop_debug_interval_sec_from_env()
         )
         self._last_closed_loop_debug_log_at: float | None = None
+        self._hotpath_native_full_demoter: (
+            Callable[[list[int], list[int]], dict[str, Any]] | None
+        ) = None
+        self._hotpath_demotion_attempt_steps = 0
+        self._hotpath_demotion_shortage_blocks_sum = 0
+        self._hotpath_demotion_target_pairs_sum = 0
+        self._hotpath_demotion_candidate_pairs_sum = 0
+        self._hotpath_demotion_demoted_pairs_sum = 0
+        self._hotpath_demotion_freed_blocks_sum = 0
+        self._hotpath_demotion_full_cover_steps = 0
+        self._hotpath_demotion_partial_cover_steps = 0
+        self._hotpath_demotion_zero_candidate_steps = 0
+        self._hotpath_demotion_failed_steps = 0
+        self._hotpath_demotion_kernel1_time_ms = 0.0
+        self._hotpath_demotion_kernel2_time_ms = 0.0
+        self._hotpath_demotion_total_time_ms = 0.0
+        self._hotpath_demotion_last_shortage_blocks = 0
+        self._hotpath_demotion_last_target_pairs = 0
+        self._hotpath_demotion_last_candidate_pairs = 0
+        self._hotpath_demotion_last_demoted_pairs = 0
+        self._hotpath_demotion_last_freed_blocks = 0
+        self._hotpath_demotion_last_failure_reason = "none"
+        self._hotpath_demotion_last_tensor_shape = "none"
+        self._hotpath_demotion_last_tensor_stride = "none"
+        self._hotpath_demotion_last_block_stride_elems = -1
+        self._hotpath_demotion_last_block_numel = -1
+        self._hotpath_demotion_last_block_inner_contiguous = "unknown"
 
         # Scheduling constraints.
         self.max_num_running_reqs = self.scheduler_config.max_num_seqs
@@ -425,6 +454,12 @@ class Scheduler(SchedulerInterface):
     def _get_prepare_remaining_tokens(self, request: Request) -> int:
         return max(request.num_tokens - request.num_computed_tokens, 0)
 
+    def set_hotpath_native_full_demoter(
+        self,
+        callback: Callable[[list[int], list[int]], dict[str, Any]] | None,
+    ) -> None:
+        self._hotpath_native_full_demoter = callback
+
     def _get_request_base_pair_ids(self, request_id: str) -> list[int]:
         request_entry = self.kv_cache_manager.logical_block_state_table.get_request_entry(
             request_id
@@ -600,6 +635,122 @@ class Scheduler(SchedulerInterface):
 
         return shortage_blocks
 
+    def _maybe_run_hotpath_native_full_demotion(self, shortage_blocks: int) -> bool:
+        self._hotpath_demotion_last_shortage_blocks = shortage_blocks
+        self._hotpath_demotion_last_target_pairs = 0
+        self._hotpath_demotion_last_candidate_pairs = 0
+        self._hotpath_demotion_last_demoted_pairs = 0
+        self._hotpath_demotion_last_freed_blocks = 0
+        self._hotpath_demotion_last_failure_reason = "none"
+        self._hotpath_demotion_last_tensor_shape = "none"
+        self._hotpath_demotion_last_tensor_stride = "none"
+        self._hotpath_demotion_last_block_stride_elems = -1
+        self._hotpath_demotion_last_block_numel = -1
+        self._hotpath_demotion_last_block_inner_contiguous = "unknown"
+        if shortage_blocks <= 0:
+            return False
+
+        target_pairs = min(shortage_blocks, HOTPATH_DEMOTION_MAX_PAIRS)
+        self._hotpath_demotion_last_target_pairs = target_pairs
+        if self._closed_loop_debug_enabled:
+            self._hotpath_demotion_attempt_steps += 1
+            self._hotpath_demotion_shortage_blocks_sum += shortage_blocks
+            self._hotpath_demotion_target_pairs_sum += target_pairs
+
+        candidate_requests = self._get_prepare_scan_order_requests()
+        candidates = self.kv_cache_manager.collect_hotpath_demotion_candidate_pairs(
+            [request.request_id for request in candidate_requests],
+            target_pairs=target_pairs,
+        )
+        self._hotpath_demotion_last_candidate_pairs = len(candidates)
+        if self._closed_loop_debug_enabled:
+            self._hotpath_demotion_candidate_pairs_sum += len(candidates)
+
+        if not candidates:
+            self._hotpath_demotion_last_failure_reason = "no_candidates"
+            if self._closed_loop_debug_enabled:
+                self._hotpath_demotion_zero_candidate_steps += 1
+            return True
+
+        if self._hotpath_native_full_demoter is None:
+            self._hotpath_demotion_last_failure_reason = "callback_unavailable"
+            if self._closed_loop_debug_enabled:
+                self._hotpath_demotion_failed_steps += 1
+            return True
+
+        try:
+            metrics = self._hotpath_native_full_demoter(
+                [candidate.pair_gpu_block_id1 for candidate in candidates],
+                [candidate.pair_gpu_block_id2 for candidate in candidates],
+            )
+        except Exception as exc:
+            self._hotpath_demotion_last_failure_reason = (
+                f"kernel_failure:{type(exc).__name__}"
+            )
+            if self._closed_loop_debug_enabled:
+                self._hotpath_demotion_failed_steps += 1
+            raise
+
+        if not bool(metrics.get("success", True)):
+            self._hotpath_demotion_last_failure_reason = str(
+                metrics.get("failure_reason", "worker_reported_failure")
+            )
+            self._hotpath_demotion_last_tensor_shape = str(
+                metrics.get("tensor_shape", "none")
+            )
+            self._hotpath_demotion_last_tensor_stride = str(
+                metrics.get("tensor_stride", "none")
+            )
+            self._hotpath_demotion_last_block_stride_elems = int(
+                metrics.get("block_stride_elems", -1) or -1
+            )
+            self._hotpath_demotion_last_block_numel = int(
+                metrics.get("block_numel", -1) or -1
+            )
+            self._hotpath_demotion_last_block_inner_contiguous = str(
+                metrics.get("block_inner_contiguous", "unknown")
+            )
+            if self._closed_loop_debug_enabled:
+                self._hotpath_demotion_failed_steps += 1
+                self._hotpath_demotion_kernel1_time_ms += float(
+                    metrics.get("kernel1_time_ms", 0.0)
+                )
+                self._hotpath_demotion_kernel2_time_ms += float(
+                    metrics.get("kernel2_time_ms", 0.0)
+                )
+                self._hotpath_demotion_total_time_ms += float(
+                    metrics.get("total_time_ms", 0.0)
+                )
+            return True
+
+        demoted_pairs, freed_blocks = (
+            self.kv_cache_manager.commit_hotpath_native_full_pairs_to_base(
+                [candidate.pair_id for candidate in candidates]
+            )
+        )
+        self._hotpath_demotion_last_demoted_pairs = demoted_pairs
+        self._hotpath_demotion_last_freed_blocks = freed_blocks
+        if demoted_pairs == 0:
+            self._hotpath_demotion_last_failure_reason = "stale_candidates"
+
+        if self._closed_loop_debug_enabled:
+            self._hotpath_demotion_demoted_pairs_sum += demoted_pairs
+            self._hotpath_demotion_freed_blocks_sum += freed_blocks
+            self._hotpath_demotion_kernel1_time_ms += float(
+                metrics.get("kernel1_time_ms", 0.0)
+            )
+            self._hotpath_demotion_kernel2_time_ms += float(
+                metrics.get("kernel2_time_ms", 0.0)
+            )
+            self._hotpath_demotion_total_time_ms += float(
+                metrics.get("total_time_ms", 0.0)
+            )
+            if freed_blocks >= shortage_blocks:
+                self._hotpath_demotion_full_cover_steps += 1
+            elif freed_blocks > 0:
+                self._hotpath_demotion_partial_cover_steps += 1
+        return True
+
     def _update_shortage_estimator_eval_counters(
         self,
         *,
@@ -716,7 +867,31 @@ class Scheduler(SchedulerInterface):
             "shortage_estimator_actual_running_allocate_failures_this_step=%d "
             "shortage_estimator_actual_waiting_allocate_failures_this_step=%d "
             "shortage_estimator_actual_preempts_this_step=%d "
-            "shortage_estimator_total_time_ms=%.3f"
+            "shortage_estimator_total_time_ms=%.3f "
+            "hotpath_demotion_attempt_steps=%d "
+            "hotpath_demotion_shortage_blocks_sum=%d "
+            "hotpath_demotion_target_pairs_sum=%d "
+            "hotpath_demotion_candidate_pairs_sum=%d "
+            "hotpath_demotion_demoted_pairs_sum=%d "
+            "hotpath_demotion_freed_blocks_sum=%d "
+            "hotpath_demotion_full_cover_steps=%d "
+            "hotpath_demotion_partial_cover_steps=%d "
+            "hotpath_demotion_zero_candidate_steps=%d "
+            "hotpath_demotion_failed_steps=%d "
+            "hotpath_demotion_kernel1_time_ms=%.3f "
+            "hotpath_demotion_kernel2_time_ms=%.3f "
+            "hotpath_demotion_total_time_ms=%.3f "
+            "hotpath_demotion_last_shortage_blocks=%d "
+            "hotpath_demotion_last_target_pairs=%d "
+            "hotpath_demotion_last_candidate_pairs=%d "
+            "hotpath_demotion_last_demoted_pairs=%d "
+            "hotpath_demotion_last_freed_blocks=%d "
+            "hotpath_demotion_last_failure_reason=%s "
+            "hotpath_demotion_last_tensor_shape=%s "
+            "hotpath_demotion_last_tensor_stride=%s "
+            "hotpath_demotion_last_block_stride_elems=%d "
+            "hotpath_demotion_last_block_numel=%d "
+            "hotpath_demotion_last_block_inner_contiguous=%s"
         ) % (
             self._scheduler_steps,
             len(self.waiting),
@@ -769,6 +944,30 @@ class Scheduler(SchedulerInterface):
             self._shortage_estimator_last_actual_waiting_allocate_failures_this_step,
             self._shortage_estimator_last_actual_preempts_this_step,
             self._shortage_estimator_total_time_ms,
+            self._hotpath_demotion_attempt_steps,
+            self._hotpath_demotion_shortage_blocks_sum,
+            self._hotpath_demotion_target_pairs_sum,
+            self._hotpath_demotion_candidate_pairs_sum,
+            self._hotpath_demotion_demoted_pairs_sum,
+            self._hotpath_demotion_freed_blocks_sum,
+            self._hotpath_demotion_full_cover_steps,
+            self._hotpath_demotion_partial_cover_steps,
+            self._hotpath_demotion_zero_candidate_steps,
+            self._hotpath_demotion_failed_steps,
+            self._hotpath_demotion_kernel1_time_ms,
+            self._hotpath_demotion_kernel2_time_ms,
+            self._hotpath_demotion_total_time_ms,
+            self._hotpath_demotion_last_shortage_blocks,
+            self._hotpath_demotion_last_target_pairs,
+            self._hotpath_demotion_last_candidate_pairs,
+            self._hotpath_demotion_last_demoted_pairs,
+            self._hotpath_demotion_last_freed_blocks,
+            self._hotpath_demotion_last_failure_reason,
+            self._hotpath_demotion_last_tensor_shape,
+            self._hotpath_demotion_last_tensor_stride,
+            self._hotpath_demotion_last_block_stride_elems,
+            self._hotpath_demotion_last_block_numel,
+            self._hotpath_demotion_last_block_inner_contiguous,
         )
 
     def _resolve_request_readiness(
@@ -963,7 +1162,10 @@ class Scheduler(SchedulerInterface):
             self.kv_cache_manager.allocate_slots_failures_total
         )
         native_preempt_count_before_schedule = self._native_preempt_count
-        self._run_running_block_shortage_estimator()
+        shortage_blocks = self._run_running_block_shortage_estimator()
+        skip_waiting_admission = self._maybe_run_hotpath_native_full_demotion(
+            shortage_blocks
+        )
 
         # First, schedule the RUNNING requests.
         req_index = 0
@@ -1180,7 +1382,7 @@ class Scheduler(SchedulerInterface):
         skipped_waiting_requests = create_request_queue(self.policy)
 
         # Next, schedule the WAITING requests.
-        if not preempted_reqs:
+        if not preempted_reqs and not skip_waiting_admission:
             while self.waiting and token_budget > 0:
                 if len(self.running) == self.max_num_running_reqs:
                     break

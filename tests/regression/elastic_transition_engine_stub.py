@@ -176,6 +176,67 @@ def _manual_cpu_task_roundtrip(transition_mod, *, dtype: torch.dtype) -> None:
     _assert_bitwise_equal(restored_b, original_b)
 
 
+def _hotpath_native_full_to_base_inplace_gpu_test(transition_mod) -> None:
+    if not torch.cuda.is_available() or not getattr(transition_mod, "HAS_TRITON", False):
+        print("elastic_transition_gpu_tests_skipped")
+        return
+
+    engine = transition_mod.ElasticTransitionEngine(device="cuda")
+    try:
+        block_tensor = _make_full_tensor(4 * 256, torch.float16, "cuda").reshape(4, 256)
+        original = block_tensor.clone()
+        metrics = engine.demote_native_full_pairs_to_base_inplace_sync(
+            block_tensors=[block_tensor],
+            pair_gpu_block_id1=[0, 2],
+            pair_gpu_block_id2=[1, 3],
+        )
+        assert metrics.success is True
+        assert metrics.demoted_pairs == 2
+        block_bytes = block_tensor[0].numel() * block_tensor[0].element_size()
+        half_bytes = block_bytes // 2
+        for a_block_id, b_block_id in ((0, 1), (2, 3)):
+            demoted_bytes = block_tensor[a_block_id].view(torch.uint8)
+            original_a_bytes = original[a_block_id].view(torch.uint8)
+            original_b_bytes = original[b_block_id].view(torch.uint8)
+            assert torch.equal(
+                demoted_bytes[:half_bytes],
+                original_a_bytes[1::2],
+            )
+            assert torch.equal(
+                demoted_bytes[half_bytes:],
+                original_b_bytes[1::2],
+            )
+    finally:
+        engine.shutdown()
+
+
+def _hotpath_layout_analysis_tests(transition_mod) -> None:
+    engine = transition_mod.ElasticTransitionEngine(device="cpu")
+    try:
+        base = _make_full_tensor(4 * 4 * 8, torch.float16, "cpu").reshape(4, 4, 8)
+        outer_noncontig_inner_contig = base[:, :3, :]
+        layout = engine._analyze_hotpath_block_tensor_layout(
+            outer_noncontig_inner_contig
+        )
+        assert not isinstance(layout, transition_mod.ElasticHotpathDemotionMetrics)
+        assert layout.tensor_is_contiguous is False
+        assert layout.block_inner_contiguous is True
+        assert layout.block_stride_elems == outer_noncontig_inner_contig.stride(0)
+        assert layout.block_numel == outer_noncontig_inner_contig[0].numel()
+        assert layout.byte_blocks.untyped_storage().data_ptr() == (
+            outer_noncontig_inner_contig.untyped_storage().data_ptr()
+        )
+
+        inner_noncontig = base.transpose(1, 2)
+        failure = engine._analyze_hotpath_block_tensor_layout(inner_noncontig)
+        assert isinstance(failure, transition_mod.ElasticHotpathDemotionMetrics)
+        assert failure.success is False
+        assert failure.failure_reason == "unsupported_noncontiguous_inner_block"
+        assert failure.block_inner_contiguous is False
+    finally:
+        engine.shutdown()
+
+
 def main() -> None:
     repo_root = pathlib.Path(__file__).resolve().parents[2]
     block_mod = _load_module(
@@ -203,6 +264,7 @@ def main() -> None:
     _real_cpu_backing_group_roundtrip(transition_mod, dtype=torch.bfloat16)
     _manual_cpu_task_roundtrip(transition_mod, dtype=torch.float16)
     _manual_cpu_task_roundtrip(transition_mod, dtype=torch.bfloat16)
+    _hotpath_layout_analysis_tests(transition_mod)
 
     float32_a = torch.randn(32, dtype=torch.float32)
     float32_b = torch.randn(32, dtype=torch.float32)
@@ -258,6 +320,7 @@ def main() -> None:
         assert gpu_completions[0].success is True
         assert gpu_engine.pending_prepare_count() == 0
         gpu_engine.shutdown()
+        _hotpath_native_full_to_base_inplace_gpu_test(transition_mod)
     else:
         print("elastic_transition_gpu_tests_skipped")
 
@@ -368,6 +431,8 @@ def main() -> None:
     assert "_attach_transition_feedback" in worker_v2_source
     assert "_submit_elastic_transition_tasks" in worker_v1_source
     assert "_submit_elastic_transition_tasks" in worker_v2_source
+    assert "hotpath_demote_native_full_pairs_to_base_sync" in worker_v1_source
+    assert "hotpath_demote_native_full_pairs_to_base_sync" in worker_v2_source
     assert "submit_cpu_native_to_elastic_intents" not in worker_v1_source
     assert "submit_cpu_native_to_elastic_intents" not in worker_v2_source
     assert "build_cpu_native_to_elastic_tensor_groups" not in cpu_gpu_source

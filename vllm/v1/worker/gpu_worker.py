@@ -172,6 +172,17 @@ class Worker(WorkerBase):
         self.cache_config.num_gpu_blocks = num_gpu_blocks
         self.cache_config.num_cpu_blocks = num_cpu_blocks
 
+    def hotpath_demote_native_full_pairs_to_base_sync(
+        self,
+        pair_gpu_block_id1: list[int] | tuple[int, ...],
+        pair_gpu_block_id2: list[int] | tuple[int, ...],
+    ):
+        assert self.model_runner is not None
+        return self.model_runner.hotpath_demote_native_full_pairs_to_base_sync(
+            pair_gpu_block_id1,
+            pair_gpu_block_id2,
+        )
+
     def init_device(self):
         if self.device_config.device_type == "cuda":
             # This env var set by Ray causes exceptions with graph building.

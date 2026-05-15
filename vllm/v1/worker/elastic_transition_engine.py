@@ -11,6 +11,12 @@ from enum import Enum
 from typing import TypeAlias
 
 import torch
+try:
+    from vllm.triton_utils import HAS_TRITON, tl, triton
+except ModuleNotFoundError:
+    HAS_TRITON = False
+    tl = None
+    triton = None
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +68,21 @@ class ElasticTransitionMetrics:
 
 
 @dataclass
+class ElasticHotpathDemotionMetrics:
+    demoted_pairs: int
+    kernel1_time_ms: float
+    kernel2_time_ms: float
+    total_time_ms: float
+    success: bool = True
+    failure_reason: str | None = None
+    tensor_shape: str | None = None
+    tensor_stride: str | None = None
+    block_stride_elems: int | None = None
+    block_numel: int | None = None
+    block_inner_contiguous: bool | None = None
+
+
+@dataclass
 class ElasticTransitionTask:
     task_id: int
     request_id: str
@@ -88,6 +109,72 @@ class _PendingGPUTask:
 class _PendingCPUTask:
     task: ElasticTransitionTask
     future: Future[None]
+
+
+@dataclass(frozen=True)
+class _HotpathBlockTensorLayout:
+    byte_blocks: torch.Tensor
+    tensor_shape: tuple[int, ...]
+    tensor_stride: tuple[int, ...]
+    block0_shape: tuple[int, ...]
+    block0_stride: tuple[int, ...]
+    tensor_is_contiguous: bool
+    block_inner_contiguous: bool
+    storage_offset: int
+    block_stride_elems: int
+    byte_block_stride: int
+    block_numel: int
+    block_bytes: int
+
+
+if HAS_TRITON:
+
+    @triton.jit
+    def _hotpath_pack_a_inplace_kernel(
+        blocks_ptr,
+        block_stride,
+        block_ids_ptr,
+        num_pairs,
+        half_bytes,
+        chunk_bytes: tl.constexpr,
+    ):
+        pair_idx = tl.program_id(0)
+        if pair_idx >= num_pairs:
+            return
+        block_id = tl.load(block_ids_ptr + pair_idx)
+        block_base = blocks_ptr + block_id * block_stride
+        chunk_start = 0
+        while chunk_start < half_bytes:
+            offs = chunk_start + tl.arange(0, chunk_bytes)
+            mask = offs < half_bytes
+            src = tl.load(block_base + offs * 2 + 1, mask=mask, other=0)
+            tl.store(block_base + offs, src, mask=mask)
+            chunk_start += chunk_bytes
+
+
+    @triton.jit
+    def _hotpath_pack_b_to_a_kernel(
+        blocks_ptr,
+        block_stride,
+        block_ids_a_ptr,
+        block_ids_b_ptr,
+        num_pairs,
+        half_bytes,
+        chunk_bytes: tl.constexpr,
+    ):
+        pair_idx = tl.program_id(0)
+        chunk_idx = tl.program_id(1)
+        if pair_idx >= num_pairs:
+            return
+        block_id_a = tl.load(block_ids_a_ptr + pair_idx)
+        block_id_b = tl.load(block_ids_b_ptr + pair_idx)
+        block_a_base = blocks_ptr + block_id_a * block_stride
+        block_b_base = blocks_ptr + block_id_b * block_stride
+        chunk_start = chunk_idx * chunk_bytes
+        offs = chunk_start + tl.arange(0, chunk_bytes)
+        mask = offs < half_bytes
+        src = tl.load(block_b_base + offs * 2 + 1, mask=mask, other=0)
+        tl.store(block_a_base + half_bytes + offs, src, mask=mask)
 
 
 def _require_supported_full_tensor(tensor: torch.Tensor, name: str) -> None:
@@ -343,6 +430,9 @@ class ElasticTransitionEngine:
         self._pending_restore_gpu: dict[int, _PendingGPUTask] = {}
         self._pending_prepare_cpu: dict[int, _PendingCPUTask] = {}
         self._ready_completions: list[ElasticTransitionCompletedEvent] = []
+        self._hotpath_block_ids_a: torch.Tensor | None = None
+        self._hotpath_block_ids_b: torch.Tensor | None = None
+        self._hotpath_layout_warning_emitted = False
 
         if self.device.type == "cuda" and torch.cuda.is_available():
             self._prepare_stream = torch.cuda.Stream(device=self.device)
@@ -368,6 +458,258 @@ class ElasticTransitionEngine:
 
     def pending_restore_count(self) -> int:
         return len(self._pending_restore_gpu)
+
+    def _get_hotpath_block_id_buffers(
+        self, required_pairs: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.device.type != "cuda" or not torch.cuda.is_available():
+            raise RuntimeError("Hot-path demotion requires CUDA")
+        if (
+            self._hotpath_block_ids_a is None
+            or self._hotpath_block_ids_b is None
+            or self._hotpath_block_ids_a.numel() < required_pairs
+            or self._hotpath_block_ids_b.numel() < required_pairs
+        ):
+            size = max(required_pairs, 64)
+            self._hotpath_block_ids_a = torch.empty(
+                size, dtype=torch.int32, device=self.device
+            )
+            self._hotpath_block_ids_b = torch.empty(
+                size, dtype=torch.int32, device=self.device
+            )
+        return self._hotpath_block_ids_a, self._hotpath_block_ids_b
+
+    def _make_hotpath_failure_metrics(
+        self,
+        *,
+        failure_reason: str,
+        tensor: torch.Tensor | None = None,
+        block_stride_elems: int | None = None,
+        block_numel: int | None = None,
+        block_inner_contiguous: bool | None = None,
+    ) -> ElasticHotpathDemotionMetrics:
+        tensor_shape = None
+        tensor_stride = None
+        if tensor is not None:
+            tensor_shape = str(tuple(tensor.shape))
+            tensor_stride = str(tuple(tensor.stride()))
+        metrics = ElasticHotpathDemotionMetrics(
+            demoted_pairs=0,
+            kernel1_time_ms=0.0,
+            kernel2_time_ms=0.0,
+            total_time_ms=0.0,
+            success=False,
+            failure_reason=failure_reason,
+            tensor_shape=tensor_shape,
+            tensor_stride=tensor_stride,
+            block_stride_elems=block_stride_elems,
+            block_numel=block_numel,
+            block_inner_contiguous=block_inner_contiguous,
+        )
+        if not self._hotpath_layout_warning_emitted and tensor is not None:
+            block0 = tensor[0] if tensor.ndim > 0 else None
+            logger.warning(
+                "[ElasticKV][HotpathDemotion] failure_reason=%s tensor_shape=%s "
+                "tensor_stride=%s tensor_dtype=%s tensor_device=%s "
+                "storage_offset=%s tensor_contiguous=%s block0_shape=%s "
+                "block0_stride=%s block0_contiguous=%s block_stride_elems=%s "
+                "block_numel=%s",
+                failure_reason,
+                tuple(tensor.shape),
+                tuple(tensor.stride()),
+                tensor.dtype,
+                tensor.device,
+                tensor.storage_offset(),
+                tensor.is_contiguous(),
+                tuple(block0.shape) if block0 is not None else None,
+                tuple(block0.stride()) if block0 is not None else None,
+                block0.is_contiguous() if block0 is not None else None,
+                block_stride_elems,
+                block_numel,
+            )
+            self._hotpath_layout_warning_emitted = True
+        return metrics
+
+    def _analyze_hotpath_block_tensor_layout(
+        self, tensor: torch.Tensor
+    ) -> _HotpathBlockTensorLayout | ElasticHotpathDemotionMetrics:
+        if tensor.dtype not in SUPPORTED_16BIT_DTYPES:
+            return self._make_hotpath_failure_metrics(
+                failure_reason=f"unsupported_dtype:{tensor.dtype}",
+                tensor=tensor,
+            )
+        if tensor.device != self.device:
+            return self._make_hotpath_failure_metrics(
+                failure_reason=f"device_mismatch:{tensor.device}",
+                tensor=tensor,
+            )
+        if tensor.ndim < 2:
+            return self._make_hotpath_failure_metrics(
+                failure_reason="unsupported_block_tensor_rank",
+                tensor=tensor,
+            )
+
+        block0 = tensor[0]
+        block_inner_contiguous = block0.is_contiguous()
+        block_numel = int(block0.numel())
+        block_stride_elems = int(tensor.stride(0))
+        if not block_inner_contiguous:
+            return self._make_hotpath_failure_metrics(
+                failure_reason="unsupported_noncontiguous_inner_block",
+                tensor=tensor,
+                block_stride_elems=block_stride_elems,
+                block_numel=block_numel,
+                block_inner_contiguous=block_inner_contiguous,
+            )
+
+        flat_blocks = tensor.flatten(1)
+        if flat_blocks.untyped_storage().data_ptr() != tensor.untyped_storage().data_ptr():
+            return self._make_hotpath_failure_metrics(
+                failure_reason="unsupported_flatten_requires_copy",
+                tensor=tensor,
+                block_stride_elems=block_stride_elems,
+                block_numel=block_numel,
+                block_inner_contiguous=block_inner_contiguous,
+            )
+        try:
+            byte_blocks = flat_blocks.view(torch.uint8)
+        except RuntimeError:
+            return self._make_hotpath_failure_metrics(
+                failure_reason="unsupported_byte_reinterpret",
+                tensor=tensor,
+                block_stride_elems=block_stride_elems,
+                block_numel=block_numel,
+                block_inner_contiguous=block_inner_contiguous,
+            )
+        block_bytes = int(byte_blocks.shape[1])
+        if block_bytes % 2 != 0:
+            return self._make_hotpath_failure_metrics(
+                failure_reason="unsupported_odd_block_bytes",
+                tensor=tensor,
+                block_stride_elems=block_stride_elems,
+                block_numel=block_numel,
+                block_inner_contiguous=block_inner_contiguous,
+            )
+        return _HotpathBlockTensorLayout(
+            byte_blocks=byte_blocks,
+            tensor_shape=tuple(tensor.shape),
+            tensor_stride=tuple(tensor.stride()),
+            block0_shape=tuple(block0.shape),
+            block0_stride=tuple(block0.stride()),
+            tensor_is_contiguous=tensor.is_contiguous(),
+            block_inner_contiguous=block_inner_contiguous,
+            storage_offset=tensor.storage_offset(),
+            block_stride_elems=block_stride_elems,
+            byte_block_stride=int(byte_blocks.stride(0)),
+            block_numel=block_numel,
+            block_bytes=block_bytes,
+        )
+
+    def demote_native_full_pairs_to_base_inplace_sync(
+        self,
+        *,
+        block_tensors: list[torch.Tensor] | tuple[torch.Tensor, ...],
+        pair_gpu_block_id1: list[int] | tuple[int, ...],
+        pair_gpu_block_id2: list[int] | tuple[int, ...],
+    ) -> ElasticHotpathDemotionMetrics:
+        if len(pair_gpu_block_id1) != len(pair_gpu_block_id2):
+            raise ValueError("A/B block id lists must have the same length")
+        num_pairs = len(pair_gpu_block_id1)
+        if num_pairs == 0:
+            return ElasticHotpathDemotionMetrics(
+                demoted_pairs=0,
+                kernel1_time_ms=0.0,
+                kernel2_time_ms=0.0,
+                total_time_ms=0.0,
+            )
+        if not block_tensors:
+            return self._make_hotpath_failure_metrics(
+                failure_reason="no_eligible_tensors"
+            )
+        if self.device.type != "cuda" or not torch.cuda.is_available():
+            return self._make_hotpath_failure_metrics(
+                failure_reason="cuda_unavailable"
+            )
+        if not HAS_TRITON:
+            return self._make_hotpath_failure_metrics(
+                failure_reason="triton_unavailable"
+            )
+
+        analyzed_layouts: list[_HotpathBlockTensorLayout] = []
+        for tensor in block_tensors:
+            layout_or_failure = self._analyze_hotpath_block_tensor_layout(tensor)
+            if isinstance(layout_or_failure, ElasticHotpathDemotionMetrics):
+                return layout_or_failure
+            analyzed_layouts.append(layout_or_failure)
+
+        ids_a_buf, ids_b_buf = self._get_hotpath_block_id_buffers(num_pairs)
+        ids_a = torch.tensor(pair_gpu_block_id1, dtype=torch.int32)
+        ids_b = torch.tensor(pair_gpu_block_id2, dtype=torch.int32)
+        ids_a_buf[:num_pairs].copy_(ids_a)
+        ids_b_buf[:num_pairs].copy_(ids_b)
+        ids_a_view = ids_a_buf[:num_pairs]
+        ids_b_view = ids_b_buf[:num_pairs]
+
+        stream = self._prepare_stream
+        assert stream is not None
+        total_start = torch.cuda.Event(enable_timing=True)
+        total_end = torch.cuda.Event(enable_timing=True)
+        kernel1_start = torch.cuda.Event(enable_timing=True)
+        kernel1_end = torch.cuda.Event(enable_timing=True)
+        kernel2_start = torch.cuda.Event(enable_timing=True)
+        kernel2_end = torch.cuda.Event(enable_timing=True)
+
+        with torch.cuda.stream(stream):
+            stream.wait_stream(torch.cuda.current_stream(self.device))
+            total_start.record(stream)
+            kernel1_start.record(stream)
+            for layout in analyzed_layouts:
+                half_bytes = layout.block_bytes // 2
+                grid = (num_pairs,)
+                _hotpath_pack_a_inplace_kernel[grid](
+                    layout.byte_blocks,
+                    layout.byte_block_stride,
+                    ids_a_view,
+                    num_pairs,
+                    half_bytes,
+                    chunk_bytes=128,
+                    num_warps=4,
+                )
+            kernel1_end.record(stream)
+            kernel2_start.record(stream)
+            for layout in analyzed_layouts:
+                half_bytes = layout.block_bytes // 2
+                num_chunks = triton.cdiv(half_bytes, 128)
+                grid = (num_pairs, num_chunks)
+                _hotpath_pack_b_to_a_kernel[grid](
+                    layout.byte_blocks,
+                    layout.byte_block_stride,
+                    ids_a_view,
+                    ids_b_view,
+                    num_pairs,
+                    half_bytes,
+                    chunk_bytes=128,
+                    num_warps=4,
+                )
+            kernel2_end.record(stream)
+            total_end.record(stream)
+
+        try:
+            total_end.synchronize()
+        except RuntimeError as exc:
+            raise RuntimeError(
+                "Hot-path native FULL -> BASE demotion CUDA failure after in-place "
+                "kernel launch; metadata rollback is unsafe"
+            ) from exc
+
+        torch.cuda.current_stream(self.device).wait_stream(stream)
+        return ElasticHotpathDemotionMetrics(
+            demoted_pairs=num_pairs,
+            kernel1_time_ms=float(kernel1_start.elapsed_time(kernel1_end)),
+            kernel2_time_ms=float(kernel2_start.elapsed_time(kernel2_end)),
+            total_time_ms=float(total_start.elapsed_time(total_end)),
+            success=True,
+        )
 
     def _describe_tensor(self, name: str, tensor: torch.Tensor) -> str:
         return (

@@ -274,6 +274,16 @@ class LogicalBlockStateTable:
             and pair.pair_cpu_block_id2 is not None
         )
 
+    def _is_pair_native_full_demotable(self, pair: ElasticPairEntry) -> bool:
+        return (
+            self._pair_is_complete(pair.pair_id)
+            and pair.representation == ElasticBlockRepresentation.NATIVE_FULL
+            and not pair.in_flight
+            and not pair.keep_full
+            and pair.pair_gpu_block_id1 is not None
+            and pair.pair_gpu_block_id2 is not None
+        )
+
     def _is_pair_gpu_prepare_eligible(self, pair: ElasticPairEntry) -> bool:
         return (
             self._pair_is_complete(pair.pair_id)

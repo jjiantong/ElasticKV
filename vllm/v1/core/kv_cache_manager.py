@@ -124,6 +124,15 @@ class KVCacheBlocks:
         return KVCacheBlocks(tuple(() for _ in range(len(self.blocks))))
 
 
+@dataclass(frozen=True)
+class HotpathNativeFullDemotionCandidate:
+    request_id: str
+    pair_id: int
+    pair_id_in_req: int
+    pair_gpu_block_id1: int
+    pair_gpu_block_id2: int
+
+
 class KVCacheManager:
     def __init__(
         self,
@@ -710,6 +719,94 @@ class KVCacheManager:
             total_computed_tokens=total_computed_tokens,
             num_tokens_main_model=num_tokens_main_model,
         )
+
+    def is_native_full_pair_demotable(self, pair_id: int) -> bool:
+        pair = self.logical_block_state_table.get_pair_by_id(pair_id)
+        if (
+            pair is None
+            or not self.logical_block_state_table._is_pair_native_full_demotable(pair)
+        ):
+            return False
+        request_blocks = self._get_request_block_list(pair.request_id)
+        slot_idx_a = pair.pair_id_in_req * 2
+        slot_idx_b = slot_idx_a + 1
+        if slot_idx_b >= len(request_blocks):
+            return False
+        block_a = request_blocks[slot_idx_a]
+        block_b = request_blocks[slot_idx_b]
+        if block_a.is_null or block_b.is_null:
+            return False
+        if (
+            block_a.block_id != pair.pair_gpu_block_id1
+            or block_b.block_id != pair.pair_gpu_block_id2
+        ):
+            return False
+        if block_a.ref_cnt != 1 or block_b.ref_cnt != 1:
+            return False
+        return True
+
+    def collect_hotpath_demotion_candidate_pairs(
+        self,
+        request_ids_in_victim_order: Sequence[str],
+        *,
+        target_pairs: int,
+    ) -> tuple[HotpathNativeFullDemotionCandidate, ...]:
+        if target_pairs <= 0:
+            return ()
+        candidates: list[HotpathNativeFullDemotionCandidate] = []
+        for request_id in request_ids_in_victim_order:
+            request_entry = self.logical_block_state_table.get_request_entry(request_id)
+            if request_entry is None:
+                continue
+            for pair_id in request_entry.pair_ids:
+                if len(candidates) >= target_pairs:
+                    return tuple(candidates)
+                if not self.is_native_full_pair_demotable(pair_id):
+                    continue
+                pair = self.logical_block_state_table.get_pair_by_id(pair_id)
+                assert (
+                    pair is not None
+                    and pair.pair_gpu_block_id1 is not None
+                    and pair.pair_gpu_block_id2 is not None
+                )
+                candidates.append(
+                    HotpathNativeFullDemotionCandidate(
+                        request_id=pair.request_id,
+                        pair_id=pair_id,
+                        pair_id_in_req=pair.pair_id_in_req,
+                        pair_gpu_block_id1=pair.pair_gpu_block_id1,
+                        pair_gpu_block_id2=pair.pair_gpu_block_id2,
+                    )
+                )
+        return tuple(candidates)
+
+    def commit_hotpath_native_full_pairs_to_base(
+        self, pair_ids: Sequence[int]
+    ) -> tuple[int, int]:
+        demoted_pairs = 0
+        freed_blocks = 0
+        for pair_id in pair_ids:
+            if not self.is_native_full_pair_demotable(pair_id):
+                continue
+            pair = self.logical_block_state_table.get_pair_by_id(pair_id)
+            assert pair is not None and pair.pair_gpu_block_id1 is not None
+            request_blocks = self._get_request_block_list(pair.request_id)
+            slot_idx_a = pair.pair_id_in_req * 2
+            slot_idx_b = slot_idx_a + 1
+            block_a = request_blocks[slot_idx_a]
+            block_b = request_blocks[slot_idx_b]
+            self.block_pool.evict_blocks({block_a.block_id})
+            request_blocks[slot_idx_b] = self.block_pool.null_block
+            self.block_pool.free_blocks([block_b])
+            self.logical_block_state_table.gpu_block_to_pair_slot.pop(
+                block_b.block_id, None
+            )
+            pair.pair_gpu_block_id2 = None
+            pair.representation = ElasticBlockRepresentation.BASE
+            self.logical_block_state_table._refresh_request_entry(pair.request_id)
+            demoted_pairs += 1
+            freed_blocks += 1
+        return demoted_pairs, freed_blocks
 
     def free_demote_pair(self, pair_id: int) -> int:
         self.free_demotion_attempts += 1

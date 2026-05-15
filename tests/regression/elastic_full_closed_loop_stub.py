@@ -385,6 +385,33 @@ def _make_table_with_three_blocks(state_mod):
     return table
 
 
+def _init_hotpath_demotion_debug_fields(scheduler) -> None:
+    scheduler._hotpath_demotion_attempt_steps = 0
+    scheduler._hotpath_demotion_shortage_blocks_sum = 0
+    scheduler._hotpath_demotion_target_pairs_sum = 0
+    scheduler._hotpath_demotion_candidate_pairs_sum = 0
+    scheduler._hotpath_demotion_demoted_pairs_sum = 0
+    scheduler._hotpath_demotion_freed_blocks_sum = 0
+    scheduler._hotpath_demotion_full_cover_steps = 0
+    scheduler._hotpath_demotion_partial_cover_steps = 0
+    scheduler._hotpath_demotion_zero_candidate_steps = 0
+    scheduler._hotpath_demotion_failed_steps = 0
+    scheduler._hotpath_demotion_kernel1_time_ms = 0.0
+    scheduler._hotpath_demotion_kernel2_time_ms = 0.0
+    scheduler._hotpath_demotion_total_time_ms = 0.0
+    scheduler._hotpath_demotion_last_shortage_blocks = 0
+    scheduler._hotpath_demotion_last_target_pairs = 0
+    scheduler._hotpath_demotion_last_candidate_pairs = 0
+    scheduler._hotpath_demotion_last_demoted_pairs = 0
+    scheduler._hotpath_demotion_last_freed_blocks = 0
+    scheduler._hotpath_demotion_last_failure_reason = "none"
+    scheduler._hotpath_demotion_last_tensor_shape = "none"
+    scheduler._hotpath_demotion_last_tensor_stride = "none"
+    scheduler._hotpath_demotion_last_block_stride_elems = -1
+    scheduler._hotpath_demotion_last_block_numel = -1
+    scheduler._hotpath_demotion_last_block_inner_contiguous = "unknown"
+
+
 def test_incomplete_tail_readiness_and_metadata():
     elastic_metadata_mod, state_mod, _, _ = _load_state_modules()
     table = _make_table_with_three_blocks(state_mod)
@@ -1259,6 +1286,163 @@ def test_shortage_estimator_prediction_vs_actual_counters():
     assert scheduler._shortage_estimator_last_actual_preempts_this_step == 1
 
 
+def test_hotpath_native_full_demotion_helper_controls_flow():
+    scheduler_mod = _load_scheduler_module()
+    scheduler = object.__new__(scheduler_mod.Scheduler)
+    scheduler._closed_loop_debug_enabled = True
+    _init_hotpath_demotion_debug_fields(scheduler)
+
+    callback_calls: list[tuple[list[int], list[int]]] = []
+
+    class FakeManager:
+        def __init__(self):
+            self.collected: list[tuple[list[str], int]] = []
+            self.committed: list[list[int]] = []
+
+        def collect_hotpath_demotion_candidate_pairs(
+            self, request_ids_in_victim_order, *, target_pairs
+        ):
+            self.collected.append((list(request_ids_in_victim_order), target_pairs))
+            return (
+                SimpleNamespace(
+                    pair_id=11,
+                    pair_gpu_block_id1=101,
+                    pair_gpu_block_id2=102,
+                ),
+                SimpleNamespace(
+                    pair_id=12,
+                    pair_gpu_block_id1=103,
+                    pair_gpu_block_id2=104,
+                ),
+            )
+
+        def commit_hotpath_native_full_pairs_to_base(self, pair_ids):
+            self.committed.append(list(pair_ids))
+            return len(pair_ids), len(pair_ids)
+
+    scheduler.kv_cache_manager = FakeManager()
+    scheduler._get_prepare_scan_order_requests = lambda: [
+        SimpleNamespace(request_id="req-tail"),
+        SimpleNamespace(request_id="req-head"),
+    ]
+    scheduler._hotpath_native_full_demoter = (
+        lambda block_ids_a, block_ids_b: callback_calls.append(
+            (list(block_ids_a), list(block_ids_b))
+        )
+        or {
+            "kernel1_time_ms": 1.5,
+            "kernel2_time_ms": 2.5,
+            "total_time_ms": 4.0,
+        }
+    )
+
+    assert scheduler._maybe_run_hotpath_native_full_demotion(0) is False
+    assert callback_calls == []
+
+    assert scheduler._maybe_run_hotpath_native_full_demotion(5) is True
+    assert callback_calls == [([101, 103], [102, 104])]
+    assert scheduler.kv_cache_manager.collected == [
+        (["req-tail", "req-head"], 5)
+    ]
+    assert scheduler.kv_cache_manager.committed == [[11, 12]]
+    assert scheduler._hotpath_demotion_attempt_steps == 1
+    assert scheduler._hotpath_demotion_shortage_blocks_sum == 5
+    assert scheduler._hotpath_demotion_target_pairs_sum == 5
+    assert scheduler._hotpath_demotion_candidate_pairs_sum == 2
+    assert scheduler._hotpath_demotion_demoted_pairs_sum == 2
+    assert scheduler._hotpath_demotion_freed_blocks_sum == 2
+    assert scheduler._hotpath_demotion_partial_cover_steps == 1
+    assert scheduler._hotpath_demotion_last_shortage_blocks == 5
+    assert scheduler._hotpath_demotion_last_target_pairs == 5
+    assert scheduler._hotpath_demotion_last_candidate_pairs == 2
+    assert scheduler._hotpath_demotion_last_demoted_pairs == 2
+    assert scheduler._hotpath_demotion_last_freed_blocks == 2
+    assert scheduler._hotpath_demotion_last_failure_reason == "none"
+
+
+def test_hotpath_native_full_demotion_helper_zero_candidates_and_waiting_skip_gate():
+    scheduler_mod = _load_scheduler_module()
+    scheduler = object.__new__(scheduler_mod.Scheduler)
+    scheduler._closed_loop_debug_enabled = True
+    _init_hotpath_demotion_debug_fields(scheduler)
+    scheduler.kv_cache_manager = SimpleNamespace(
+        collect_hotpath_demotion_candidate_pairs=lambda request_ids_in_victim_order, *, target_pairs: ()
+    )
+    scheduler._get_prepare_scan_order_requests = lambda: [
+        SimpleNamespace(request_id="req-tail")
+    ]
+    scheduler._hotpath_native_full_demoter = lambda block_ids_a, block_ids_b: {
+        "kernel1_time_ms": 0.0,
+        "kernel2_time_ms": 0.0,
+        "total_time_ms": 0.0,
+    }
+
+    assert scheduler._maybe_run_hotpath_native_full_demotion(3) is True
+    assert scheduler._hotpath_demotion_attempt_steps == 1
+    assert scheduler._hotpath_demotion_zero_candidate_steps == 1
+    assert scheduler._hotpath_demotion_last_failure_reason == "no_candidates"
+
+    scheduler_source = (
+        ROOT / "vllm/v1/core/sched/scheduler.py"
+    ).read_text()
+    assert "HOTPATH_DEMOTION_MAX_PAIRS = 64" in scheduler_source
+    assert "if not preempted_reqs and not skip_waiting_admission:" in scheduler_source
+
+
+def test_hotpath_native_full_demotion_helper_gracefully_handles_layout_failure():
+    scheduler_mod = _load_scheduler_module()
+    scheduler = object.__new__(scheduler_mod.Scheduler)
+    scheduler._closed_loop_debug_enabled = True
+    _init_hotpath_demotion_debug_fields(scheduler)
+
+    committed: list[list[int]] = []
+
+    class FakeManager:
+        def collect_hotpath_demotion_candidate_pairs(
+            self, request_ids_in_victim_order, *, target_pairs
+        ):
+            return (
+                SimpleNamespace(
+                    pair_id=21,
+                    pair_gpu_block_id1=201,
+                    pair_gpu_block_id2=202,
+                ),
+            )
+
+        def commit_hotpath_native_full_pairs_to_base(self, pair_ids):
+            committed.append(list(pair_ids))
+            return 1, 1
+
+    scheduler.kv_cache_manager = FakeManager()
+    scheduler._get_prepare_scan_order_requests = lambda: [
+        SimpleNamespace(request_id="req-only")
+    ]
+    scheduler._hotpath_native_full_demoter = lambda block_ids_a, block_ids_b: {
+        "success": False,
+        "failure_reason": "unsupported_noncontiguous_inner_block",
+        "tensor_shape": "(4, 8, 64)",
+        "tensor_stride": "(8192, 1, 128)",
+        "block_stride_elems": 8192,
+        "block_numel": 512,
+        "block_inner_contiguous": "False",
+        "kernel1_time_ms": 0.0,
+        "kernel2_time_ms": 0.0,
+        "total_time_ms": 0.0,
+    }
+
+    assert scheduler._maybe_run_hotpath_native_full_demotion(2) is True
+    assert committed == []
+    assert scheduler._hotpath_demotion_failed_steps == 1
+    assert (
+        scheduler._hotpath_demotion_last_failure_reason
+        == "unsupported_noncontiguous_inner_block"
+    )
+    assert scheduler._hotpath_demotion_last_tensor_shape == "(4, 8, 64)"
+    assert scheduler._hotpath_demotion_last_tensor_stride == "(8192, 1, 128)"
+    assert scheduler._hotpath_demotion_last_block_stride_elems == 8192
+    assert scheduler._hotpath_demotion_last_block_numel == 512
+
+
 def test_cow_restore_inflight_base_pair_remains_base_ready():
     _, state_mod, _, _ = _load_state_modules()
     table = state_mod.LogicalBlockStateTable()
@@ -1425,6 +1609,7 @@ def test_debug_env_defaults_off_and_do_not_log(monkeypatch):
         scheduler._shortage_estimator_false_positive_steps = 0
         scheduler._shortage_estimator_false_negative_steps = 0
         scheduler._shortage_estimator_guard_skipped_but_running_pressure_steps = 0
+        _init_hotpath_demotion_debug_fields(scheduler)
         scheduler.kv_cache_manager = SimpleNamespace(
             free_demotion_attempts=0,
             restore_intents_emitted=0,
@@ -1503,6 +1688,30 @@ def test_closed_loop_debug_summary_string_and_env(monkeypatch):
     scheduler._shortage_estimator_false_positive_steps = 28
     scheduler._shortage_estimator_false_negative_steps = 29
     scheduler._shortage_estimator_guard_skipped_but_running_pressure_steps = 30
+    scheduler._hotpath_demotion_attempt_steps = 41
+    scheduler._hotpath_demotion_shortage_blocks_sum = 42
+    scheduler._hotpath_demotion_target_pairs_sum = 43
+    scheduler._hotpath_demotion_candidate_pairs_sum = 44
+    scheduler._hotpath_demotion_demoted_pairs_sum = 45
+    scheduler._hotpath_demotion_freed_blocks_sum = 46
+    scheduler._hotpath_demotion_full_cover_steps = 47
+    scheduler._hotpath_demotion_partial_cover_steps = 48
+    scheduler._hotpath_demotion_zero_candidate_steps = 49
+    scheduler._hotpath_demotion_failed_steps = 50
+    scheduler._hotpath_demotion_kernel1_time_ms = 51.5
+    scheduler._hotpath_demotion_kernel2_time_ms = 52.5
+    scheduler._hotpath_demotion_total_time_ms = 53.5
+    scheduler._hotpath_demotion_last_shortage_blocks = 54
+    scheduler._hotpath_demotion_last_target_pairs = 55
+    scheduler._hotpath_demotion_last_candidate_pairs = 56
+    scheduler._hotpath_demotion_last_demoted_pairs = 57
+    scheduler._hotpath_demotion_last_freed_blocks = 58
+    scheduler._hotpath_demotion_last_failure_reason = "none"
+    scheduler._hotpath_demotion_last_tensor_shape = "(4, 3, 8)"
+    scheduler._hotpath_demotion_last_tensor_stride = "(32, 8, 1)"
+    scheduler._hotpath_demotion_last_block_stride_elems = 32
+    scheduler._hotpath_demotion_last_block_numel = 24
+    scheduler._hotpath_demotion_last_block_inner_contiguous = "True"
     scheduler.kv_cache_manager = SimpleNamespace(
         free_demotion_attempts=31,
         restore_intents_emitted=32,
@@ -1553,6 +1762,30 @@ def test_closed_loop_debug_summary_string_and_env(monkeypatch):
     assert "shortage_estimator_actual_waiting_allocate_failures_this_step=12" in summary
     assert "shortage_estimator_actual_preempts_this_step=24" in summary
     assert "shortage_estimator_total_time_ms=14.500" in summary
+    assert "hotpath_demotion_attempt_steps=41" in summary
+    assert "hotpath_demotion_shortage_blocks_sum=42" in summary
+    assert "hotpath_demotion_target_pairs_sum=43" in summary
+    assert "hotpath_demotion_candidate_pairs_sum=44" in summary
+    assert "hotpath_demotion_demoted_pairs_sum=45" in summary
+    assert "hotpath_demotion_freed_blocks_sum=46" in summary
+    assert "hotpath_demotion_full_cover_steps=47" in summary
+    assert "hotpath_demotion_partial_cover_steps=48" in summary
+    assert "hotpath_demotion_zero_candidate_steps=49" in summary
+    assert "hotpath_demotion_failed_steps=50" in summary
+    assert "hotpath_demotion_kernel1_time_ms=51.500" in summary
+    assert "hotpath_demotion_kernel2_time_ms=52.500" in summary
+    assert "hotpath_demotion_total_time_ms=53.500" in summary
+    assert "hotpath_demotion_last_shortage_blocks=54" in summary
+    assert "hotpath_demotion_last_target_pairs=55" in summary
+    assert "hotpath_demotion_last_candidate_pairs=56" in summary
+    assert "hotpath_demotion_last_demoted_pairs=57" in summary
+    assert "hotpath_demotion_last_freed_blocks=58" in summary
+    assert "hotpath_demotion_last_failure_reason=none" in summary
+    assert "hotpath_demotion_last_tensor_shape=(4, 3, 8)" in summary
+    assert "hotpath_demotion_last_tensor_stride=(32, 8, 1)" in summary
+    assert "hotpath_demotion_last_block_stride_elems=32" in summary
+    assert "hotpath_demotion_last_block_numel=24" in summary
+    assert "hotpath_demotion_last_block_inner_contiguous=True" in summary
 
 
 def test_backup_store_debug_not_replaced_and_both_envs_can_enable(monkeypatch):
@@ -1625,6 +1858,7 @@ def test_backup_store_debug_not_replaced_and_both_envs_can_enable(monkeypatch):
     scheduler._shortage_estimator_false_positive_steps = 0
     scheduler._shortage_estimator_false_negative_steps = 0
     scheduler._shortage_estimator_guard_skipped_but_running_pressure_steps = 0
+    _init_hotpath_demotion_debug_fields(scheduler)
     scheduler.kv_cache_manager = SimpleNamespace(
         free_demotion_attempts=0,
         restore_intents_emitted=0,
