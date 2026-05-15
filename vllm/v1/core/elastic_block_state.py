@@ -122,7 +122,6 @@ class LogicalBlockStateTable:
         self.pair_slot_to_block_key: dict[tuple[int, int], LogicalBlockKey] = {}
         self.pair_slot_to_cpu_block_sub_index: dict[tuple[int, int], int] = {}
         self.gpu_block_to_pair_slot: dict[int, tuple[int, int]] = {}
-        self.gpu_prepare_eligible_request_ids: set[str] = set()
         self.restore_candidate_request_ids: set[str] = set()
         self.next_pair_id = 1
         self.register_native_block_calls = 0
@@ -132,7 +131,6 @@ class LogicalBlockStateTable:
         self.complete_pairs_total = 0
         self.cpu_full_backup_blocks_recorded_total = 0
         self.cpu_native_full_pairs_total = 0
-        self.gpu_prepare_candidates_added_total = 0
         self.restore_candidates_added_total = 0
         self._complete_pair_ids_current: set[int] = set()
         self._complete_pair_ids_ever: set[int] = set()
@@ -317,9 +315,6 @@ class LogicalBlockStateTable:
         request_entry = self.requests.get(request_id)
         if request_entry is None:
             return
-        previous_prepare_eligible_pair_ids = set(
-            request_entry.gpu_prepare_eligible_pair_ids
-        )
         previous_restore_candidate_pair_ids = set(
             request_entry.restore_candidate_pair_ids
         )
@@ -361,18 +356,10 @@ class LogicalBlockStateTable:
             ):
                 request_entry.restore_candidate_pair_ids.discard(pair_id)
 
-        if request_entry.gpu_prepare_eligible_pair_ids:
-            self.gpu_prepare_eligible_request_ids.add(request_id)
-        else:
-            self.gpu_prepare_eligible_request_ids.discard(request_id)
         if request_entry.restore_candidate_pair_ids:
             self.restore_candidate_request_ids.add(request_id)
         else:
             self.restore_candidate_request_ids.discard(request_id)
-        self.gpu_prepare_candidates_added_total += len(
-            request_entry.gpu_prepare_eligible_pair_ids
-            - previous_prepare_eligible_pair_ids
-        )
         self.restore_candidates_added_total += len(
             request_entry.restore_candidate_pair_ids
             - previous_restore_candidate_pair_ids
@@ -670,7 +657,6 @@ class LogicalBlockStateTable:
                         ),
                         None,
                     )
-        self.gpu_prepare_eligible_request_ids.discard(request_id)
         self.restore_candidate_request_ids.discard(request_id)
 
     def mark_transition_submitted(self, pair_id: int, task_type: object) -> None:
@@ -891,16 +877,8 @@ class LogicalBlockStateTable:
                 self.cpu_full_backup_blocks_recorded_total
             ),
             "cpu_native_full_pairs_total": self.cpu_native_full_pairs_total,
-            "gpu_prepare_candidates_added_total": self.gpu_prepare_candidates_added_total,
             "restore_candidates_added_total": self.restore_candidates_added_total,
-            "gpu_prepare_eligible_requests": len(self.gpu_prepare_eligible_request_ids),
             "restore_candidate_requests": len(self.restore_candidate_request_ids),
-            "gpu_elastic_full_pairs_current": stats.num_elastic_full_pairs,
-            "demotable_pairs_current": stats.num_demotable_pairs,
-            "active_requests_with_elastic_full": sum(
-                request_entry.num_elastic_full_pairs > 0
-                for request_entry in self.requests.values()
-            ),
         }
 
     def stats(self) -> LogicalBlockStateTableStats:

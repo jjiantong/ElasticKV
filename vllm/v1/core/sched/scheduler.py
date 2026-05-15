@@ -144,75 +144,36 @@ class Scheduler(SchedulerInterface):
         self._skipped_due_to_backend_guard = 0
         self._skipped_due_to_inflight = 0
         self._skipped_due_to_allocation_failure = 0
-        self._running_requests_with_elastic_full = 0
-        self._gpu_prepare_submitted_on_running_request = 0
-        self._gpu_prepare_submitted_on_non_running_request = 0
-        self._gpu_prepare_completion_on_running_request = 0
-        self._gpu_prepare_completion_on_non_running_request = 0
-        self._gpu_prepare_submitted_then_completed_after_request_left_running = 0
-        self._gpu_prepare_submit_to_completion_steps_max = 0
-        self._gpu_prepare_request_intents_emitted = 0
-        self._gpu_prepare_pairs_submitted = 0
-        self._gpu_prepare_pairs_per_request_sum = 0
-        self._gpu_prepare_pairs_per_request_count = 0
-        self._gpu_prepare_pairs_per_request_max = 0
-        self._gpu_prepare_first_selected_request_scan_index_sum = 0
-        self._gpu_prepare_first_selected_request_scan_index_count = 0
-        self._gpu_prepare_first_selected_request_scan_index_max = 0
-        self._gpu_prepare_skipped_scheduled_request = 0
-        self._gpu_prepare_scan_stopped_at_scheduled_request = 0
-        self._gpu_prepare_requests_after_scheduled_stop_not_scanned = 0
-        self._gpu_prepare_skipped_not_running = 0
-        self._gpu_prepare_skipped_finished_or_finishing = 0
-        self._gpu_prepare_skipped_no_eligible_pairs = 0
-        self._gpu_prepare_skipped_no_cpu_native_full = 0
-        self._gpu_prepare_skipped_inflight = 0
-        self._gpu_prepare_skipped_keep_full = 0
-        self._gpu_prepare_skipped_pair_budget_full = 0
-        self._gpu_prepare_skipped_unknown_reason = 0
-        self._gpu_prepare_selected_request_queue_index_sum = 0
-        self._gpu_prepare_selected_request_queue_index_count = 0
-        self._gpu_prepare_selected_request_queue_index_min: int | None = None
-        self._gpu_prepare_selected_request_queue_index_max = 0
-        self._gpu_prepare_selected_requests_count = 0
-        self._gpu_prepare_selected_requests_near_finish = 0
-        self._gpu_prepare_selected_remaining_tokens_sum = 0
-        self._gpu_prepare_selected_remaining_tokens_count = 0
-        self._gpu_prepare_selected_num_output_tokens_sum = 0
-        self._gpu_prepare_selected_max_tokens_sum = 0
-        self._gpu_prepare_selected_request_eligible_pairs_sum = 0
-        self._gpu_prepare_selected_request_eligible_pairs_count = 0
-        self._gpu_prepare_scanned_request_eligible_pairs_sum = 0
-        self._gpu_prepare_scanned_request_eligible_pairs_count = 0
-        self._gpu_prepare_submitted_on_finished_request = 0
-        self._gpu_prepare_submitted_on_finishing_request = 0
-        self._gpu_prepare_submitted_remaining_tokens_sum = 0
-        self._gpu_prepare_submitted_remaining_tokens_count = 0
-        self._gpu_prepare_submitted_remaining_tokens_min: int | None = None
-        self._gpu_prepare_submitted_num_output_tokens_sum = 0
-        self._gpu_prepare_submitted_num_output_tokens_count = 0
-        self._gpu_prepare_submitted_max_tokens_sum = 0
-        self._gpu_prepare_submitted_max_tokens_count = 0
-        self._gpu_prepare_submitted_finish_reason_present = 0
-        self._gpu_prepare_scheduled_exclusion_set_size = 0
-        self._gpu_prepare_candidate_running_set_size = 0
-        self._gpu_prepare_unique_submitted_request_ids: set[str] = set()
-        self._gpu_prepare_unique_completed_request_ids: set[str] = set()
-        self._gpu_prepare_success_on_running_request = 0
-        self._gpu_prepare_success_on_non_running_request = 0
-        self._gpu_prepare_success_then_request_finished = 0
-        self._gpu_prepare_success_then_pair_removed = 0
-        self._gpu_prepare_success_then_cleanup_same_step = 0
-        self._gpu_prepare_success_lifetime_steps_sum = 0
-        self._gpu_prepare_success_lifetime_steps_count = 0
-        self._gpu_prepare_cleanup_reason_finished = 0
-        self._gpu_prepare_cleanup_reason_preempted = 0
-        self._gpu_prepare_cleanup_reason_aborted = 0
-        self._gpu_prepare_cleanup_reason_removed_unknown = 0
-        self._gpu_prepare_submission_running_by_pair_id: dict[int, bool] = {}
-        self._gpu_prepare_submission_step_by_pair_id: dict[int, int] = {}
-        self._gpu_prepare_completion_step_by_pair_id: dict[int, int] = {}
-        self._gpu_prepare_submitted_request_ids: set[str] = set()
+        self._shortage_estimator_steps = 0
+        self._shortage_estimator_guard_skipped = 0
+        self._shortage_estimator_detailed_steps = 0
+        self._shortage_estimator_predicted_pressure_steps = 0
+        self._shortage_estimator_positive_shortage_blocks_sum = 0
+        self._shortage_estimator_positive_shortage_blocks_max = 0
+        self._shortage_estimator_shortage_hist_1 = 0
+        self._shortage_estimator_shortage_hist_2_4 = 0
+        self._shortage_estimator_shortage_hist_5_8 = 0
+        self._shortage_estimator_shortage_hist_9_16 = 0
+        self._shortage_estimator_shortage_hist_17_32 = 0
+        self._shortage_estimator_shortage_hist_gt_32 = 0
+        self._shortage_estimator_total_time_ms = 0.0
+        self._shortage_estimator_last_free_blocks_before = 0
+        self._shortage_estimator_last_safe_upper_bound = 0
+        self._shortage_estimator_last_candidate_running_reqs = 0
+        self._shortage_estimator_last_candidate_running_tokens = 0
+        self._shortage_estimator_last_required_new_blocks = 0
+        self._shortage_estimator_last_shortage_blocks = 0
+        self._shortage_estimator_last_guard_skipped = False
+        self._shortage_estimator_last_actual_allocate_failures_this_step = 0
+        self._shortage_estimator_last_actual_running_allocate_failures_this_step = 0
+        self._shortage_estimator_last_actual_waiting_allocate_failures_this_step = 0
+        self._shortage_estimator_last_actual_preempts_this_step = 0
+        self._shortage_estimator_eval_steps = 0
+        self._shortage_estimator_actual_running_pressure_steps = 0
+        self._shortage_estimator_true_positive_steps = 0
+        self._shortage_estimator_false_positive_steps = 0
+        self._shortage_estimator_false_negative_steps = 0
+        self._shortage_estimator_guard_skipped_but_running_pressure_steps = 0
         self._closed_loop_debug_enabled = (
             _elastic_closed_loop_debug_enabled_from_env()
         )
@@ -262,13 +223,6 @@ class Scheduler(SchedulerInterface):
                 config=self.vllm_config, role=ECConnectorRole.SCHEDULER
             )
 
-        num_gpu_blocks = self.cache_config.num_gpu_blocks
-        assert num_gpu_blocks is not None and num_gpu_blocks > 0
-        self._elastic_prepare_start_watermark = 0.80
-        self._elastic_prepare_high_watermark = 0.95
-        self._elastic_demotable_inventory_target_blocks = max(
-            32, int(num_gpu_blocks * 0.05)
-        )
         self._elastic_backend_enabled = (
             self.vllm_config.attention_config.backend is not None
             and self.vllm_config.attention_config.backend.name
@@ -444,12 +398,6 @@ class Scheduler(SchedulerInterface):
                 pass
         return num_new_tokens
 
-    def _count_demotable_inventory_blocks(self) -> int:
-        return sum(
-            len(request_entry.demotable_pair_ids)
-            for request_entry in self.kv_cache_manager.logical_block_state_table.requests.values()
-        )
-
     def _iter_prepare_candidate_requests(
         self, scheduled_req_ids: set[str]
     ) -> Iterable[Request]:
@@ -476,49 +424,6 @@ class Scheduler(SchedulerInterface):
 
     def _get_prepare_remaining_tokens(self, request: Request) -> int:
         return max(request.num_tokens - request.num_computed_tokens, 0)
-
-    def _classify_prepare_no_eligible_pairs_reason(self, request: Request) -> str:
-        request_entry = self.kv_cache_manager.logical_block_state_table.get_request_entry(
-            request.request_id
-        )
-        if request_entry is None:
-            return "unknown"
-        saw_keep_full = False
-        saw_inflight = False
-        saw_no_cpu_native_full = False
-        saw_candidate_like_pair = False
-        for pair_id in request_entry.pair_ids:
-            pair = self.kv_cache_manager.logical_block_state_table.get_pair_by_id(pair_id)
-            if pair is None:
-                continue
-            if not self.kv_cache_manager.logical_block_state_table._pair_is_complete(pair_id):
-                continue
-            if pair.representation != ElasticBlockRepresentation.NATIVE_FULL:
-                continue
-            if pair.pair_gpu_block_id1 is None or pair.pair_gpu_block_id2 is None:
-                continue
-            saw_candidate_like_pair = True
-            if pair.keep_full:
-                saw_keep_full = True
-                continue
-            if pair.in_flight:
-                saw_inflight = True
-                continue
-            if pair.cpu_representation != ElasticBlockRepresentation.NATIVE_FULL:
-                saw_no_cpu_native_full = True
-                continue
-            if pair.pair_cpu_block_id1 is None or pair.pair_cpu_block_id2 is None:
-                saw_no_cpu_native_full = True
-                continue
-        if saw_keep_full:
-            return "keep_full"
-        if saw_inflight:
-            return "inflight"
-        if saw_no_cpu_native_full:
-            return "no_cpu_native_full"
-        if saw_candidate_like_pair:
-            return "unknown"
-        return "no_eligible_pairs"
 
     def _get_request_base_pair_ids(self, request_id: str) -> list[int]:
         request_entry = self.kv_cache_manager.logical_block_state_table.get_request_entry(
@@ -571,6 +476,171 @@ class Scheduler(SchedulerInterface):
                 return True
         return False
 
+    def _get_shortage_estimator_safe_upper_bound(self) -> int:
+        tokens_upper_bound = (
+            (self.max_num_scheduled_tokens + self.block_size - 1) // self.block_size
+        )
+        return max(self.max_num_running_reqs, tokens_upper_bound)
+
+    def _estimate_running_request_num_new_tokens(
+        self,
+        request: Request,
+        *,
+        token_budget: int,
+    ) -> int:
+        if self.use_pp and request.num_output_placeholders > 0:
+            return 0
+
+        if (
+            request.num_output_placeholders > 0
+            and request.num_computed_tokens + 2 - request.num_output_placeholders
+            >= request.num_prompt_tokens + request.max_tokens
+        ):
+            return 0
+
+        num_new_tokens = (
+            request.num_tokens_with_spec
+            + request.num_output_placeholders
+            - request.num_computed_tokens
+        )
+        if 0 < self.scheduler_config.long_prefill_token_threshold < num_new_tokens:
+            num_new_tokens = self.scheduler_config.long_prefill_token_threshold
+        num_new_tokens = min(num_new_tokens, token_budget)
+        num_new_tokens = min(
+            num_new_tokens, self.max_model_len - 1 - request.num_computed_tokens
+        )
+
+        # v1 estimator keeps encoder-heavy paths side-effect free by not trying
+        # to emulate encoder cache / budget mutations. Current ElasticKV
+        # benchmark runs are decoder-only, so this conservative skip is fine.
+        if request.has_encoder_inputs:
+            return 0
+
+        if self.need_mamba_block_aligned_split:
+            num_new_tokens = self._mamba_block_aligned_split(request, num_new_tokens)
+        return max(num_new_tokens, 0)
+
+    def _run_running_block_shortage_estimator(self) -> int:
+        timer_start: float | None = None
+        if self._closed_loop_debug_enabled:
+            timer_start = time.perf_counter()
+
+        free_blocks_before_schedule = self.kv_cache_manager.get_num_free_blocks()
+        safe_upper_bound = self._get_shortage_estimator_safe_upper_bound()
+        candidate_running_reqs = 0
+        candidate_running_tokens = 0
+        required_new_blocks = 0
+        shortage_blocks = 0
+        guard_skipped = free_blocks_before_schedule >= safe_upper_bound
+
+        if not guard_skipped:
+            token_budget = self.max_num_scheduled_tokens
+            for request in self.running:
+                if token_budget <= 0:
+                    break
+                num_new_tokens = self._estimate_running_request_num_new_tokens(
+                    request,
+                    token_budget=token_budget,
+                )
+                if num_new_tokens == 0:
+                    continue
+                candidate_running_reqs += 1
+                candidate_running_tokens += num_new_tokens
+                token_budget -= num_new_tokens
+                required_new_blocks += (
+                    self.kv_cache_manager.estimate_num_blocks_to_allocate_for_running_request(
+                        request,
+                        num_new_tokens=num_new_tokens,
+                        num_lookahead_tokens=self.num_lookahead_tokens,
+                    )
+                )
+            shortage_blocks = max(0, required_new_blocks - free_blocks_before_schedule)
+
+        self._shortage_estimator_last_free_blocks_before = free_blocks_before_schedule
+        self._shortage_estimator_last_safe_upper_bound = safe_upper_bound
+        self._shortage_estimator_last_candidate_running_reqs = candidate_running_reqs
+        self._shortage_estimator_last_candidate_running_tokens = (
+            candidate_running_tokens
+        )
+        self._shortage_estimator_last_required_new_blocks = required_new_blocks
+        self._shortage_estimator_last_shortage_blocks = shortage_blocks
+        self._shortage_estimator_last_guard_skipped = guard_skipped
+
+        if self._closed_loop_debug_enabled:
+            self._shortage_estimator_steps += 1
+            if guard_skipped:
+                self._shortage_estimator_guard_skipped += 1
+            else:
+                self._shortage_estimator_detailed_steps += 1
+            if shortage_blocks > 0:
+                self._shortage_estimator_predicted_pressure_steps += 1
+                self._shortage_estimator_positive_shortage_blocks_sum += (
+                    shortage_blocks
+                )
+                self._shortage_estimator_positive_shortage_blocks_max = max(
+                    self._shortage_estimator_positive_shortage_blocks_max,
+                    shortage_blocks,
+                )
+                if shortage_blocks == 1:
+                    self._shortage_estimator_shortage_hist_1 += 1
+                elif shortage_blocks <= 4:
+                    self._shortage_estimator_shortage_hist_2_4 += 1
+                elif shortage_blocks <= 8:
+                    self._shortage_estimator_shortage_hist_5_8 += 1
+                elif shortage_blocks <= 16:
+                    self._shortage_estimator_shortage_hist_9_16 += 1
+                elif shortage_blocks <= 32:
+                    self._shortage_estimator_shortage_hist_17_32 += 1
+                else:
+                    self._shortage_estimator_shortage_hist_gt_32 += 1
+            assert timer_start is not None
+            self._shortage_estimator_total_time_ms += (
+                time.perf_counter() - timer_start
+            ) * 1000.0
+
+        return shortage_blocks
+
+    def _update_shortage_estimator_eval_counters(
+        self,
+        *,
+        running_allocate_failures_this_step: int,
+        waiting_allocate_failures_this_step: int,
+        actual_preempts_this_step: int,
+    ) -> None:
+        self._shortage_estimator_last_actual_running_allocate_failures_this_step = (
+            running_allocate_failures_this_step
+        )
+        self._shortage_estimator_last_actual_waiting_allocate_failures_this_step = (
+            waiting_allocate_failures_this_step
+        )
+        self._shortage_estimator_last_actual_allocate_failures_this_step = (
+            running_allocate_failures_this_step
+            + waiting_allocate_failures_this_step
+        )
+        self._shortage_estimator_last_actual_preempts_this_step = (
+            actual_preempts_this_step
+        )
+
+        if not self._closed_loop_debug_enabled:
+            return
+
+        predicted_pressure = self._shortage_estimator_last_shortage_blocks > 0
+        actual_running_pressure = (
+            running_allocate_failures_this_step > 0
+            or actual_preempts_this_step > 0
+        )
+        self._shortage_estimator_eval_steps += 1
+        if actual_running_pressure:
+            self._shortage_estimator_actual_running_pressure_steps += 1
+        if predicted_pressure and actual_running_pressure:
+            self._shortage_estimator_true_positive_steps += 1
+        elif predicted_pressure and not actual_running_pressure:
+            self._shortage_estimator_false_positive_steps += 1
+        elif not predicted_pressure and actual_running_pressure:
+            self._shortage_estimator_false_negative_steps += 1
+        if self._shortage_estimator_last_guard_skipped and actual_running_pressure:
+            self._shortage_estimator_guard_skipped_but_running_pressure_steps += 1
+
     def _maybe_log_closed_loop_debug_summary(
         self,
         *,
@@ -604,63 +674,6 @@ class Scheduler(SchedulerInterface):
         step_exact_ready_requests: int,
         step_base_ready_requests: int,
     ) -> str:
-        logical_snapshot = (
-            self.kv_cache_manager.logical_block_state_table.get_backup_debug_snapshot()
-        )
-        pairs_per_request_avg = (
-            self._gpu_prepare_pairs_per_request_sum
-            / self._gpu_prepare_pairs_per_request_count
-            if self._gpu_prepare_pairs_per_request_count
-            else 0.0
-        )
-        submitted_remaining_tokens_avg = (
-            self._gpu_prepare_submitted_remaining_tokens_sum
-            / self._gpu_prepare_submitted_remaining_tokens_count
-            if self._gpu_prepare_submitted_remaining_tokens_count
-            else 0.0
-        )
-        submitted_num_output_tokens_avg = (
-            self._gpu_prepare_submitted_num_output_tokens_sum
-            / self._gpu_prepare_submitted_num_output_tokens_count
-            if self._gpu_prepare_submitted_num_output_tokens_count
-            else 0.0
-        )
-        submitted_max_tokens_avg = (
-            self._gpu_prepare_submitted_max_tokens_sum
-            / self._gpu_prepare_submitted_max_tokens_count
-            if self._gpu_prepare_submitted_max_tokens_count
-            else 0.0
-        )
-        first_selected_request_scan_index_avg = (
-            self._gpu_prepare_first_selected_request_scan_index_sum
-            / self._gpu_prepare_first_selected_request_scan_index_count
-            if self._gpu_prepare_first_selected_request_scan_index_count
-            else 0.0
-        )
-        selected_request_queue_index_avg = (
-            self._gpu_prepare_selected_request_queue_index_sum
-            / self._gpu_prepare_selected_request_queue_index_count
-            if self._gpu_prepare_selected_request_queue_index_count
-            else 0.0
-        )
-        selected_remaining_tokens_avg = (
-            self._gpu_prepare_selected_remaining_tokens_sum
-            / self._gpu_prepare_selected_remaining_tokens_count
-            if self._gpu_prepare_selected_remaining_tokens_count
-            else 0.0
-        )
-        selected_request_eligible_pairs_avg = (
-            self._gpu_prepare_selected_request_eligible_pairs_sum
-            / self._gpu_prepare_selected_request_eligible_pairs_count
-            if self._gpu_prepare_selected_request_eligible_pairs_count
-            else 0.0
-        )
-        scanned_request_eligible_pairs_avg = (
-            self._gpu_prepare_scanned_request_eligible_pairs_sum
-            / self._gpu_prepare_scanned_request_eligible_pairs_count
-            if self._gpu_prepare_scanned_request_eligible_pairs_count
-            else 0.0
-        )
         return (
             "[ElasticKV][ClosedLoopDebug] scheduler_steps=%d num_waiting=%d "
             "num_running=%d scheduled_requests_this_step=%d "
@@ -668,89 +681,42 @@ class Scheduler(SchedulerInterface):
             "needs_elastic_decision_requests=%d unavailable_requests=%d "
             "skipped_due_to_readiness=%d skipped_due_to_backend_guard=%d "
             "skipped_due_to_inflight=%d skipped_due_to_allocation_failure=%d "
-            "gpu_prepare_intents_emitted=%d free_demotion_attempts=%d "
-            "base_ready_requests_scheduled=%d restore_intents_emitted=%d "
-            "gpu_prepare_tasks_succeeded=%d gpu_prepare_tasks_failed=%d "
-            "gpu_prepare_completion_stale=%d gpu_elastic_full_pairs_current=%d "
-            "demotable_pairs_current=%d active_requests_with_elastic_full=%d "
-            "running_requests_with_elastic_full=%d allocate_slots_failures_total=%d "
+            "free_demotion_attempts=%d base_ready_requests_scheduled=%d "
+            "restore_intents_emitted=%d allocate_slots_failures_total=%d "
             "elastic_demotion_hook_calls=%d free_demotion_no_demotable_victim=%d "
             "free_demotion_no_elastic_full_pairs=%d "
             "free_demotion_victim_candidates_checked=%d "
             "free_demotion_retry_allocate_successes=%d "
             "free_demotion_retry_allocate_failures=%d "
-            "gpu_prepare_submitted_on_running_request=%d "
-            "gpu_prepare_submitted_on_non_running_request=%d "
-            "gpu_prepare_completion_on_running_request=%d "
-            "gpu_prepare_completion_on_non_running_request=%d "
-            "gpu_prepare_submitted_then_completed_after_request_left_running=%d "
-            "gpu_prepare_submit_to_completion_steps_max=%d "
-            "gpu_prepare_request_intents_emitted=%d "
-            "gpu_prepare_pairs_submitted=%d "
-            "gpu_prepare_pairs_per_request_sum=%d "
-            "gpu_prepare_pairs_per_request_count=%d "
-            "gpu_prepare_pairs_per_request_avg=%.3f "
-            "gpu_prepare_pairs_per_request_max=%d "
-            "gpu_prepare_first_selected_request_scan_index_sum=%d "
-            "gpu_prepare_first_selected_request_scan_index_count=%d "
-            "gpu_prepare_first_selected_request_scan_index_avg=%.3f "
-            "gpu_prepare_first_selected_request_scan_index_max=%d "
-            "gpu_prepare_skipped_scheduled_request=%d "
-            "gpu_prepare_scan_stopped_at_scheduled_request=%d "
-            "gpu_prepare_requests_after_scheduled_stop_not_scanned=%d "
-            "gpu_prepare_skipped_not_running=%d "
-            "gpu_prepare_skipped_finished_or_finishing=%d "
-            "gpu_prepare_skipped_no_eligible_pairs=%d "
-            "gpu_prepare_skipped_no_cpu_native_full=%d "
-            "gpu_prepare_skipped_inflight=%d "
-            "gpu_prepare_skipped_keep_full=%d "
-            "gpu_prepare_skipped_pair_budget_full=%d "
-            "gpu_prepare_skipped_unknown_reason=%d "
-            "gpu_prepare_selected_request_queue_index_sum=%d "
-            "gpu_prepare_selected_request_queue_index_count=%d "
-            "gpu_prepare_selected_request_queue_index_avg=%.3f "
-            "gpu_prepare_selected_request_queue_index_min=%d "
-            "gpu_prepare_selected_request_queue_index_max=%d "
-            "gpu_prepare_selected_requests_count=%d "
-            "gpu_prepare_selected_requests_near_finish=%d "
-            "gpu_prepare_selected_remaining_tokens_sum=%d "
-            "gpu_prepare_selected_remaining_tokens_count=%d "
-            "gpu_prepare_selected_remaining_tokens_avg=%.3f "
-            "gpu_prepare_selected_num_output_tokens_sum=%d "
-            "gpu_prepare_selected_max_tokens_sum=%d "
-            "gpu_prepare_selected_request_eligible_pairs_sum=%d "
-            "gpu_prepare_selected_request_eligible_pairs_count=%d "
-            "gpu_prepare_selected_request_eligible_pairs_avg=%.3f "
-            "gpu_prepare_scanned_request_eligible_pairs_sum=%d "
-            "gpu_prepare_scanned_request_eligible_pairs_count=%d "
-            "gpu_prepare_scanned_request_eligible_pairs_avg=%.3f "
-            "gpu_prepare_submitted_on_finished_request=%d "
-            "gpu_prepare_submitted_on_finishing_request=%d "
-            "gpu_prepare_submitted_remaining_tokens_avg=%.3f "
-            "gpu_prepare_submitted_remaining_tokens_min=%d "
-            "gpu_prepare_submitted_num_output_tokens_avg=%.3f "
-            "gpu_prepare_submitted_max_tokens_avg=%.3f "
-            "gpu_prepare_submitted_finish_reason_present=%d "
-            "gpu_prepare_scheduled_exclusion_set_size=%d "
-            "gpu_prepare_candidate_running_set_size=%d "
-            "gpu_prepare_unique_requests_submitted=%d "
-            "gpu_prepare_unique_requests_completed=%d "
-            "gpu_prepare_success_on_running_request=%d "
-            "gpu_prepare_success_on_non_running_request=%d "
-            "gpu_prepare_success_then_request_finished=%d "
-            "gpu_prepare_success_then_pair_removed=%d "
-            "gpu_prepare_success_then_cleanup_same_step=%d "
-            "gpu_prepare_success_lifetime_steps_sum=%d "
-            "gpu_prepare_success_lifetime_steps_count=%d "
-            "gpu_prepare_cleanup_reason_finished=%d "
-            "gpu_prepare_cleanup_reason_preempted=%d "
-            "gpu_prepare_cleanup_reason_aborted=%d "
-            "gpu_prepare_cleanup_reason_removed_unknown=%d "
-            "free_demotion_victims_prepared_before=%d "
-            "free_demotion_victims_with_elastic_full=%d "
-            "free_demotion_victims_without_elastic_full=%d "
-            "gpu_elastic_full_pairs_cleared_by_request_cleanup=%d "
-            "gpu_elastic_full_pairs_cleared_by_state_transition=%d"
+            "shortage_estimator_steps=%d "
+            "shortage_estimator_guard_skipped=%d "
+            "shortage_estimator_detailed_steps=%d "
+            "shortage_estimator_free_blocks_before=%d "
+            "shortage_estimator_safe_upper_bound=%d "
+            "shortage_estimator_candidate_running_reqs=%d "
+            "shortage_estimator_candidate_running_tokens=%d "
+            "shortage_estimator_required_new_blocks=%d "
+            "shortage_estimator_shortage_blocks=%d "
+            "shortage_estimator_predicted_pressure_steps=%d "
+            "shortage_estimator_positive_shortage_blocks_sum=%d "
+            "shortage_estimator_positive_shortage_blocks_max=%d "
+            "shortage_estimator_shortage_hist_1=%d "
+            "shortage_estimator_shortage_hist_2_4=%d "
+            "shortage_estimator_shortage_hist_5_8=%d "
+            "shortage_estimator_shortage_hist_9_16=%d "
+            "shortage_estimator_shortage_hist_17_32=%d "
+            "shortage_estimator_shortage_hist_gt_32=%d "
+            "shortage_estimator_eval_steps=%d "
+            "shortage_estimator_actual_running_pressure_steps=%d "
+            "shortage_estimator_true_positive_steps=%d "
+            "shortage_estimator_false_positive_steps=%d "
+            "shortage_estimator_false_negative_steps=%d "
+            "shortage_estimator_guard_skipped_but_running_pressure_steps=%d "
+            "shortage_estimator_actual_allocate_failures_this_step=%d "
+            "shortage_estimator_actual_running_allocate_failures_this_step=%d "
+            "shortage_estimator_actual_waiting_allocate_failures_this_step=%d "
+            "shortage_estimator_actual_preempts_this_step=%d "
+            "shortage_estimator_total_time_ms=%.3f"
         ) % (
             self._scheduler_steps,
             len(self.waiting),
@@ -764,17 +730,9 @@ class Scheduler(SchedulerInterface):
             self._skipped_due_to_backend_guard,
             self._skipped_due_to_inflight,
             self._skipped_due_to_allocation_failure,
-            self.kv_cache_manager.gpu_prepare_intents_emitted,
             self.kv_cache_manager.free_demotion_attempts,
             self._base_ready_requests_scheduled,
             self.kv_cache_manager.restore_intents_emitted,
-            self.kv_cache_manager.gpu_prepare_tasks_succeeded,
-            self.kv_cache_manager.gpu_prepare_tasks_failed,
-            self.kv_cache_manager.gpu_prepare_completion_stale,
-            logical_snapshot["gpu_elastic_full_pairs_current"],
-            logical_snapshot["demotable_pairs_current"],
-            logical_snapshot["active_requests_with_elastic_full"],
-            self._running_requests_with_elastic_full,
             self.kv_cache_manager.allocate_slots_failures_total,
             self.kv_cache_manager.elastic_demotion_hook_calls,
             self.kv_cache_manager.free_demotion_no_demotable_victim,
@@ -782,158 +740,35 @@ class Scheduler(SchedulerInterface):
             self.kv_cache_manager.free_demotion_victim_candidates_checked,
             self.kv_cache_manager.free_demotion_retry_allocate_successes,
             self.kv_cache_manager.free_demotion_retry_allocate_failures,
-            self._gpu_prepare_submitted_on_running_request,
-            self._gpu_prepare_submitted_on_non_running_request,
-            self._gpu_prepare_completion_on_running_request,
-            self._gpu_prepare_completion_on_non_running_request,
-            self._gpu_prepare_submitted_then_completed_after_request_left_running,
-            self._gpu_prepare_submit_to_completion_steps_max,
-            self._gpu_prepare_request_intents_emitted,
-            self._gpu_prepare_pairs_submitted,
-            self._gpu_prepare_pairs_per_request_sum,
-            self._gpu_prepare_pairs_per_request_count,
-            pairs_per_request_avg,
-            self._gpu_prepare_pairs_per_request_max,
-            self._gpu_prepare_first_selected_request_scan_index_sum,
-            self._gpu_prepare_first_selected_request_scan_index_count,
-            first_selected_request_scan_index_avg,
-            self._gpu_prepare_first_selected_request_scan_index_max,
-            self._gpu_prepare_skipped_scheduled_request,
-            self._gpu_prepare_scan_stopped_at_scheduled_request,
-            self._gpu_prepare_requests_after_scheduled_stop_not_scanned,
-            self._gpu_prepare_skipped_not_running,
-            self._gpu_prepare_skipped_finished_or_finishing,
-            self._gpu_prepare_skipped_no_eligible_pairs,
-            self._gpu_prepare_skipped_no_cpu_native_full,
-            self._gpu_prepare_skipped_inflight,
-            self._gpu_prepare_skipped_keep_full,
-            self._gpu_prepare_skipped_pair_budget_full,
-            self._gpu_prepare_skipped_unknown_reason,
-            self._gpu_prepare_selected_request_queue_index_sum,
-            self._gpu_prepare_selected_request_queue_index_count,
-            selected_request_queue_index_avg,
-            self._gpu_prepare_selected_request_queue_index_min or 0,
-            self._gpu_prepare_selected_request_queue_index_max,
-            self._gpu_prepare_selected_requests_count,
-            self._gpu_prepare_selected_requests_near_finish,
-            self._gpu_prepare_selected_remaining_tokens_sum,
-            self._gpu_prepare_selected_remaining_tokens_count,
-            selected_remaining_tokens_avg,
-            self._gpu_prepare_selected_num_output_tokens_sum,
-            self._gpu_prepare_selected_max_tokens_sum,
-            self._gpu_prepare_selected_request_eligible_pairs_sum,
-            self._gpu_prepare_selected_request_eligible_pairs_count,
-            selected_request_eligible_pairs_avg,
-            self._gpu_prepare_scanned_request_eligible_pairs_sum,
-            self._gpu_prepare_scanned_request_eligible_pairs_count,
-            scanned_request_eligible_pairs_avg,
-            self._gpu_prepare_submitted_on_finished_request,
-            self._gpu_prepare_submitted_on_finishing_request,
-            submitted_remaining_tokens_avg,
-            self._gpu_prepare_submitted_remaining_tokens_min or 0,
-            submitted_num_output_tokens_avg,
-            submitted_max_tokens_avg,
-            self._gpu_prepare_submitted_finish_reason_present,
-            self._gpu_prepare_scheduled_exclusion_set_size,
-            self._gpu_prepare_candidate_running_set_size,
-            len(self._gpu_prepare_unique_submitted_request_ids),
-            len(self._gpu_prepare_unique_completed_request_ids),
-            self._gpu_prepare_success_on_running_request,
-            self._gpu_prepare_success_on_non_running_request,
-            self._gpu_prepare_success_then_request_finished,
-            self._gpu_prepare_success_then_pair_removed,
-            self._gpu_prepare_success_then_cleanup_same_step,
-            self._gpu_prepare_success_lifetime_steps_sum,
-            self._gpu_prepare_success_lifetime_steps_count,
-            self._gpu_prepare_cleanup_reason_finished,
-            self._gpu_prepare_cleanup_reason_preempted,
-            self._gpu_prepare_cleanup_reason_aborted,
-            self._gpu_prepare_cleanup_reason_removed_unknown,
-            self.kv_cache_manager.free_demotion_victims_prepared_before,
-            self.kv_cache_manager.free_demotion_victims_with_elastic_full,
-            self.kv_cache_manager.free_demotion_victims_without_elastic_full,
-            self.kv_cache_manager.gpu_elastic_full_pairs_cleared_by_request_cleanup,
-            self.kv_cache_manager.gpu_elastic_full_pairs_cleared_by_state_transition,
-        )
-
-    def _record_gpu_prepare_cleanup_reason(
-        self,
-        request: Request,
-        *,
-        reason: str,
-    ) -> None:
-        request_entry = self.kv_cache_manager.logical_block_state_table.get_request_entry(
-            request.request_id
-        )
-        if request_entry is None or request_entry.num_elastic_full_pairs <= 0:
-            return
-        if reason == "finished":
-            self._gpu_prepare_cleanup_reason_finished += 1
-        elif reason == "preempted":
-            self._gpu_prepare_cleanup_reason_preempted += 1
-        elif reason == "aborted":
-            self._gpu_prepare_cleanup_reason_aborted += 1
-        else:
-            self._gpu_prepare_cleanup_reason_removed_unknown += 1
-
-    def _record_gpu_prepare_submit_request_debug(
-        self,
-        request: Request,
-        emitted_pairs: int,
-    ) -> None:
-        remaining_tokens = self._get_prepare_remaining_tokens(request)
-        self._gpu_prepare_request_intents_emitted += 1
-        self._gpu_prepare_pairs_submitted += emitted_pairs
-        self._gpu_prepare_pairs_per_request_sum += emitted_pairs
-        self._gpu_prepare_pairs_per_request_count += 1
-        self._gpu_prepare_pairs_per_request_max = max(
-            self._gpu_prepare_pairs_per_request_max, emitted_pairs
-        )
-        self._gpu_prepare_submitted_remaining_tokens_sum += remaining_tokens
-        self._gpu_prepare_submitted_remaining_tokens_count += 1
-        if (
-            self._gpu_prepare_submitted_remaining_tokens_min is None
-            or remaining_tokens < self._gpu_prepare_submitted_remaining_tokens_min
-        ):
-            self._gpu_prepare_submitted_remaining_tokens_min = remaining_tokens
-        self._gpu_prepare_submitted_num_output_tokens_sum += request.num_output_tokens
-        self._gpu_prepare_submitted_num_output_tokens_count += 1
-        self._gpu_prepare_submitted_max_tokens_sum += request.max_tokens
-        self._gpu_prepare_submitted_max_tokens_count += 1
-        if request.is_finished():
-            self._gpu_prepare_submitted_on_finished_request += 1
-        if remaining_tokens <= 1:
-            self._gpu_prepare_submitted_on_finishing_request += 1
-        if request.get_finished_reason() is not None:
-            self._gpu_prepare_submitted_finish_reason_present += 1
-
-    def _record_gpu_prepare_selected_request_debug(
-        self,
-        request: Request,
-        *,
-        queue_index_from_head: int,
-        eligible_pair_count: int,
-    ) -> None:
-        remaining_tokens = self._get_prepare_remaining_tokens(request)
-        self._gpu_prepare_selected_requests_count += 1
-        if remaining_tokens <= 1:
-            self._gpu_prepare_selected_requests_near_finish += 1
-        self._gpu_prepare_selected_remaining_tokens_sum += remaining_tokens
-        self._gpu_prepare_selected_remaining_tokens_count += 1
-        self._gpu_prepare_selected_num_output_tokens_sum += request.num_output_tokens
-        self._gpu_prepare_selected_max_tokens_sum += request.max_tokens
-        self._gpu_prepare_selected_request_eligible_pairs_sum += eligible_pair_count
-        self._gpu_prepare_selected_request_eligible_pairs_count += 1
-        self._gpu_prepare_selected_request_queue_index_sum += queue_index_from_head
-        self._gpu_prepare_selected_request_queue_index_count += 1
-        if (
-            self._gpu_prepare_selected_request_queue_index_min is None
-            or queue_index_from_head < self._gpu_prepare_selected_request_queue_index_min
-        ):
-            self._gpu_prepare_selected_request_queue_index_min = queue_index_from_head
-        self._gpu_prepare_selected_request_queue_index_max = max(
-            self._gpu_prepare_selected_request_queue_index_max,
-            queue_index_from_head,
+            self._shortage_estimator_steps,
+            self._shortage_estimator_guard_skipped,
+            self._shortage_estimator_detailed_steps,
+            self._shortage_estimator_last_free_blocks_before,
+            self._shortage_estimator_last_safe_upper_bound,
+            self._shortage_estimator_last_candidate_running_reqs,
+            self._shortage_estimator_last_candidate_running_tokens,
+            self._shortage_estimator_last_required_new_blocks,
+            self._shortage_estimator_last_shortage_blocks,
+            self._shortage_estimator_predicted_pressure_steps,
+            self._shortage_estimator_positive_shortage_blocks_sum,
+            self._shortage_estimator_positive_shortage_blocks_max,
+            self._shortage_estimator_shortage_hist_1,
+            self._shortage_estimator_shortage_hist_2_4,
+            self._shortage_estimator_shortage_hist_5_8,
+            self._shortage_estimator_shortage_hist_9_16,
+            self._shortage_estimator_shortage_hist_17_32,
+            self._shortage_estimator_shortage_hist_gt_32,
+            self._shortage_estimator_eval_steps,
+            self._shortage_estimator_actual_running_pressure_steps,
+            self._shortage_estimator_true_positive_steps,
+            self._shortage_estimator_false_positive_steps,
+            self._shortage_estimator_false_negative_steps,
+            self._shortage_estimator_guard_skipped_but_running_pressure_steps,
+            self._shortage_estimator_last_actual_allocate_failures_this_step,
+            self._shortage_estimator_last_actual_running_allocate_failures_this_step,
+            self._shortage_estimator_last_actual_waiting_allocate_failures_this_step,
+            self._shortage_estimator_last_actual_preempts_this_step,
+            self._shortage_estimator_total_time_ms,
         )
 
     def _resolve_request_readiness(
@@ -1027,8 +862,6 @@ class Scheduler(SchedulerInterface):
                 continue
             seen_req_ids.add(victim.request_id)
             self.kv_cache_manager.free_demotion_victim_candidates_checked += 1
-            if victim.request_id in self._gpu_prepare_submitted_request_ids:
-                self.kv_cache_manager.free_demotion_victims_prepared_before += 1
             request_entry = self.kv_cache_manager.logical_block_state_table.get_request_entry(
                 victim.request_id
             )
@@ -1036,9 +869,6 @@ class Scheduler(SchedulerInterface):
                 continue
             if request_entry.num_elastic_full_pairs > 0:
                 saw_elastic_full_pairs = True
-                self.kv_cache_manager.free_demotion_victims_with_elastic_full += 1
-            else:
-                self.kv_cache_manager.free_demotion_victims_without_elastic_full += 1
             if not request_entry.demotable_pair_ids:
                 continue
             for pair_id in tuple(sorted(request_entry.demotable_pair_ids)):
@@ -1065,132 +895,7 @@ class Scheduler(SchedulerInterface):
         scheduled_req_ids: set[str],
         elastic_transition_tasks: list[ElasticTransitionTaskIntent],
     ) -> None:
-        usage = self.kv_cache_manager.usage
-        if usage < self._elastic_prepare_start_watermark:
-            return
-        if self._count_demotable_inventory_blocks() >= self._elastic_demotable_inventory_target_blocks:
-            return
-
-        if usage >= self._elastic_prepare_high_watermark:
-            max_requests = 4
-            max_pairs_per_request = 32
-            max_pairs_total = 128
-        else:
-            max_requests = 2
-            max_pairs_per_request = 16
-            max_pairs_total = 32
-
-        selected_requests = 0
-        selected_pairs = 0
-        checked_requests = 0
-        running_req_ids = {request.request_id for request in self.running}
-        running_queue_index_by_req_id = {
-            request.request_id: index for index, request in enumerate(self.running)
-        }
-        ordered_requests = self._get_prepare_scan_order_requests()
-        self._gpu_prepare_scheduled_exclusion_set_size = len(scheduled_req_ids)
-        self._gpu_prepare_candidate_running_set_size = sum(
-            request.request_id in running_req_ids
-            and getattr(getattr(request, "status", None), "value", getattr(request, "status", None))
-            == getattr(getattr(RequestStatus, "RUNNING", "running"), "value", getattr(RequestStatus, "RUNNING", "running"))
-            for request in self.running
-        )
-        for scan_index, request in enumerate(ordered_requests, start=1):
-            if selected_requests >= max_requests:
-                break
-            request_status = getattr(request.status, "value", request.status)
-            running_status_token = getattr(RequestStatus, "RUNNING", "running")
-            running_status = getattr(running_status_token, "value", running_status_token)
-            if request.request_id in scheduled_req_ids:
-                self._gpu_prepare_skipped_scheduled_request += 1
-                self._gpu_prepare_scan_stopped_at_scheduled_request += 1
-                self._gpu_prepare_requests_after_scheduled_stop_not_scanned += (
-                    len(ordered_requests) - scan_index
-                )
-                break
-            if request_status != running_status:
-                self._gpu_prepare_skipped_not_running += 1
-                continue
-            if RequestStatus.is_finished(request.status):
-                self._gpu_prepare_skipped_finished_or_finishing += 1
-                continue
-
-            checked_requests += 1
-            self.kv_cache_manager.gpu_prepare_candidates_checked += 1
-            eligible_pair_ids = self.kv_cache_manager.get_gpu_prepare_eligible_pair_ids(
-                request.request_id
-            )
-            self._gpu_prepare_scanned_request_eligible_pairs_sum += len(eligible_pair_ids)
-            self._gpu_prepare_scanned_request_eligible_pairs_count += 1
-            if not eligible_pair_ids:
-                self._gpu_prepare_skipped_no_eligible_pairs += 1
-                skip_reason = self._classify_prepare_no_eligible_pairs_reason(request)
-                if skip_reason == "no_cpu_native_full":
-                    self._gpu_prepare_skipped_no_cpu_native_full += 1
-                elif skip_reason == "inflight":
-                    self._gpu_prepare_skipped_inflight += 1
-                elif skip_reason == "keep_full":
-                    self._gpu_prepare_skipped_keep_full += 1
-                elif skip_reason == "unknown":
-                    self._gpu_prepare_skipped_unknown_reason += 1
-                if checked_requests >= max_requests * 4:
-                    break
-                continue
-            if selected_pairs >= max_pairs_total:
-                self._gpu_prepare_skipped_pair_budget_full += 1
-                break
-            emitted_for_request = 0
-            for pair_id in eligible_pair_ids:
-                if emitted_for_request >= max_pairs_per_request or selected_pairs >= max_pairs_total:
-                    break
-                try:
-                    intent = self.kv_cache_manager.build_elastic_transition_intent(
-                        pair_id,
-                        "GPU_NATIVE_TO_ELASTIC",
-                    )
-                except ValueError:
-                    continue
-                submitted_from_running = request.request_id in running_req_ids
-                intent.submitted_from_running = submitted_from_running
-                intent.submission_scheduler_step = self._scheduler_steps
-                elastic_transition_tasks.append(intent)
-                self.kv_cache_manager.gpu_prepare_intents_emitted += 1
-                self._gpu_prepare_submission_running_by_pair_id[pair_id] = (
-                    submitted_from_running
-                )
-                self._gpu_prepare_submission_step_by_pair_id[pair_id] = (
-                    self._scheduler_steps
-                )
-                self._gpu_prepare_submitted_request_ids.add(request.request_id)
-                self._gpu_prepare_unique_submitted_request_ids.add(request.request_id)
-                if submitted_from_running:
-                    self._gpu_prepare_submitted_on_running_request += 1
-                else:
-                    self._gpu_prepare_submitted_on_non_running_request += 1
-                emitted_for_request += 1
-                selected_pairs += 1
-            if emitted_for_request:
-                selected_requests += 1
-                if selected_requests == 1:
-                    self._gpu_prepare_first_selected_request_scan_index_sum += scan_index
-                    self._gpu_prepare_first_selected_request_scan_index_count += 1
-                    self._gpu_prepare_first_selected_request_scan_index_max = max(
-                        self._gpu_prepare_first_selected_request_scan_index_max,
-                        scan_index,
-                    )
-                queue_index_from_head = running_queue_index_by_req_id.get(
-                    request.request_id, -1
-                )
-                self._record_gpu_prepare_selected_request_debug(
-                    request,
-                    queue_index_from_head=queue_index_from_head,
-                    eligible_pair_count=len(eligible_pair_ids),
-                )
-                self._record_gpu_prepare_submit_request_debug(
-                    request, emitted_for_request
-                )
-            if checked_requests >= max_requests * 4:
-                break
+        del scheduled_req_ids, elastic_transition_tasks
 
     def _emit_restore_intents(
         self,
@@ -1247,9 +952,18 @@ class Scheduler(SchedulerInterface):
         elastic_transition_tasks: list[ElasticTransitionTaskIntent] = []
         elastic_restore_tasks: list[ElasticKVRestoreTaskIntent] = []
         scheduled_req_readiness: dict[str, ElasticRequestReadiness] = {}
+        running_allocate_failures_this_step = 0
+        waiting_allocate_failures_this_step = 0
 
         # For logging.
         scheduled_timestamp = time.monotonic()
+        # Capture cumulative counters before this scheduler step starts so we can
+        # publish same-step actual outcomes after native scheduling finishes.
+        allocate_failures_before_schedule = (
+            self.kv_cache_manager.allocate_slots_failures_total
+        )
+        native_preempt_count_before_schedule = self._native_preempt_count
+        self._run_running_block_shortage_estimator()
 
         # First, schedule the RUNNING requests.
         req_index = 0
@@ -1355,6 +1069,7 @@ class Scheduler(SchedulerInterface):
                         # The request can be scheduled.
                         break
                     self.kv_cache_manager.allocate_slots_failures_total += 1
+                    running_allocate_failures_this_step += 1
 
                     demoted_retry_blocks = self._try_elastic_demotion_before_preempt(
                         request,
@@ -1659,6 +1374,7 @@ class Scheduler(SchedulerInterface):
 
                 if new_blocks is None:
                     self.kv_cache_manager.allocate_slots_failures_total += 1
+                    waiting_allocate_failures_this_step += 1
                     demoted_retry_blocks = self._try_elastic_demotion_before_preempt(
                         request,
                         num_new_tokens,
@@ -1808,7 +1524,6 @@ class Scheduler(SchedulerInterface):
         self.prev_step_scheduled_req_ids.update(num_scheduled_tokens.keys())
 
         scheduled_req_ids = set(num_scheduled_tokens)
-        self._emit_gpu_prepare_intents(scheduled_req_ids, elastic_transition_tasks)
 
         elastic_attention_request_metadata = {
             req_id: metadata
@@ -1837,15 +1552,28 @@ class Scheduler(SchedulerInterface):
 
         self._emit_restore_intents(scheduled_req_ids, elastic_restore_tasks)
         self.kv_cache_manager.maybe_log_backup_debug_summary()
-        self._running_requests_with_elastic_full = sum(
-            (
-                request_entry := self.kv_cache_manager.logical_block_state_table.get_request_entry(
-                    req.request_id
-                )
-            )
-            is not None
-            and request_entry.num_elastic_full_pairs > 0
-            for req in self.running
+        # Overwrite the per-step actual outcome snapshot only after scheduling
+        # completes, so the debug summary for this step lines up prediction and
+        # actual outcomes from the same scheduler step.
+        actual_preempts_this_step = (
+            self._native_preempt_count - native_preempt_count_before_schedule
+        )
+        actual_allocate_failures_this_step = (
+            self.kv_cache_manager.allocate_slots_failures_total
+            - allocate_failures_before_schedule
+        )
+        assert actual_allocate_failures_this_step == (
+            running_allocate_failures_this_step
+            + waiting_allocate_failures_this_step
+        )
+        self._update_shortage_estimator_eval_counters(
+            running_allocate_failures_this_step=(
+                running_allocate_failures_this_step
+            ),
+            waiting_allocate_failures_this_step=(
+                waiting_allocate_failures_this_step
+            ),
+            actual_preempts_this_step=actual_preempts_this_step,
         )
         self._maybe_log_closed_loop_debug_summary(
             scheduled_requests_this_step=len(num_scheduled_tokens),
@@ -1909,7 +1637,6 @@ class Scheduler(SchedulerInterface):
         assert request.status == RequestStatus.RUNNING, (
             "Only running requests can be preempted"
         )
-        self._record_gpu_prepare_cleanup_reason(request, reason="preempted")
         self.kv_cache_manager.free(request)
         self.encoder_cache_manager.free(request)
         request.status = RequestStatus.PREEMPTED
@@ -2725,36 +2452,6 @@ class Scheduler(SchedulerInterface):
 
     def _free_blocks(self, request: Request):
         assert request.is_finished()
-        if request.status == RequestStatus.FINISHED_ABORTED:
-            self._record_gpu_prepare_cleanup_reason(request, reason="aborted")
-        else:
-            self._record_gpu_prepare_cleanup_reason(request, reason="finished")
-        request_entry = self.kv_cache_manager.logical_block_state_table.get_request_entry(
-            request.request_id
-        )
-        if request_entry is not None and request_entry.num_elastic_full_pairs > 0:
-            self._gpu_prepare_success_then_request_finished += 1
-            for pair_id in request_entry.pair_ids:
-                pair = self.kv_cache_manager.logical_block_state_table.get_pair_by_id(pair_id)
-                if (
-                    pair is None
-                    or pair.representation
-                    != ElasticBlockRepresentation.ELASTIC_FULL
-                ):
-                    continue
-                self._gpu_prepare_success_then_pair_removed += 1
-                completion_step = self._gpu_prepare_completion_step_by_pair_id.get(pair_id)
-                if completion_step is not None:
-                    lifetime_steps = self._scheduler_steps - completion_step
-                    self._gpu_prepare_success_lifetime_steps_sum += lifetime_steps
-                    self._gpu_prepare_success_lifetime_steps_count += 1
-                    if lifetime_steps == 0:
-                        self._gpu_prepare_success_then_cleanup_same_step += 1
-        if request_entry is not None:
-            for pair_id in request_entry.pair_ids:
-                self._gpu_prepare_submission_running_by_pair_id.pop(pair_id, None)
-                self._gpu_prepare_submission_step_by_pair_id.pop(pair_id, None)
-                self._gpu_prepare_completion_step_by_pair_id.pop(pair_id, None)
         self.kv_cache_manager.free(request)
         del self.requests[request.request_id]
 
@@ -2846,7 +2543,6 @@ class Scheduler(SchedulerInterface):
         connector_stats_payload = (
             kv_connector_stats.data if kv_connector_stats else None
         )
-        logical_stats = self.kv_cache_manager.logical_block_state_table.stats()
         logical_snapshot = (
             self.kv_cache_manager.logical_block_state_table.get_backup_debug_snapshot()
         )
@@ -2878,18 +2574,6 @@ class Scheduler(SchedulerInterface):
             needs_elastic_decision_requests=self._needs_elastic_decision_requests,
             unavailable_requests=self._unavailable_requests,
             incomplete_native_tail_blocks_executed=self._incomplete_native_tail_blocks_executed,
-            gpu_prepare_candidates_added=logical_snapshot["gpu_prepare_candidates_added_total"],
-            gpu_prepare_candidates_checked=self.kv_cache_manager.gpu_prepare_candidates_checked,
-            gpu_prepare_intents_emitted=self.kv_cache_manager.gpu_prepare_intents_emitted,
-            gpu_prepare_tasks_submitted=self.kv_cache_manager.gpu_prepare_tasks_submitted,
-            gpu_prepare_tasks_completed=self.kv_cache_manager.gpu_prepare_tasks_completed,
-            gpu_prepare_tasks_succeeded=self.kv_cache_manager.gpu_prepare_tasks_succeeded,
-            gpu_prepare_tasks_failed=self.kv_cache_manager.gpu_prepare_tasks_failed,
-            gpu_prepare_completion_stale=self.kv_cache_manager.gpu_prepare_completion_stale,
-            gpu_elastic_full_pairs=logical_stats.num_elastic_full_pairs,
-            demotable_pairs_current=logical_snapshot["demotable_pairs_current"],
-            active_requests_with_elastic_full=logical_snapshot["active_requests_with_elastic_full"],
-            running_requests_with_elastic_full=self._running_requests_with_elastic_full,
             free_demotion_attempts=self.kv_cache_manager.free_demotion_attempts,
             free_demotion_successes=self.kv_cache_manager.free_demotion_successes,
             free_demoted_pairs=self.kv_cache_manager.free_demoted_pairs,
@@ -2901,75 +2585,6 @@ class Scheduler(SchedulerInterface):
             free_demotion_victim_candidates_checked=self.kv_cache_manager.free_demotion_victim_candidates_checked,
             free_demotion_retry_allocate_successes=self.kv_cache_manager.free_demotion_retry_allocate_successes,
             free_demotion_retry_allocate_failures=self.kv_cache_manager.free_demotion_retry_allocate_failures,
-            gpu_prepare_submitted_on_running_request=self._gpu_prepare_submitted_on_running_request,
-            gpu_prepare_submitted_on_non_running_request=self._gpu_prepare_submitted_on_non_running_request,
-            gpu_prepare_completion_on_running_request=self._gpu_prepare_completion_on_running_request,
-            gpu_prepare_completion_on_non_running_request=self._gpu_prepare_completion_on_non_running_request,
-            gpu_prepare_submitted_then_completed_after_request_left_running=self._gpu_prepare_submitted_then_completed_after_request_left_running,
-            gpu_prepare_submit_to_completion_steps_max=self._gpu_prepare_submit_to_completion_steps_max,
-            gpu_prepare_request_intents_emitted=self._gpu_prepare_request_intents_emitted,
-            gpu_prepare_pairs_submitted=self._gpu_prepare_pairs_submitted,
-            gpu_prepare_pairs_per_request_sum=self._gpu_prepare_pairs_per_request_sum,
-            gpu_prepare_pairs_per_request_count=self._gpu_prepare_pairs_per_request_count,
-            gpu_prepare_pairs_per_request_max=self._gpu_prepare_pairs_per_request_max,
-            gpu_prepare_first_selected_request_scan_index_sum=self._gpu_prepare_first_selected_request_scan_index_sum,
-            gpu_prepare_first_selected_request_scan_index_count=self._gpu_prepare_first_selected_request_scan_index_count,
-            gpu_prepare_first_selected_request_scan_index_max=self._gpu_prepare_first_selected_request_scan_index_max,
-            gpu_prepare_skipped_scheduled_request=self._gpu_prepare_skipped_scheduled_request,
-            gpu_prepare_scan_stopped_at_scheduled_request=self._gpu_prepare_scan_stopped_at_scheduled_request,
-            gpu_prepare_requests_after_scheduled_stop_not_scanned=self._gpu_prepare_requests_after_scheduled_stop_not_scanned,
-            gpu_prepare_skipped_not_running=self._gpu_prepare_skipped_not_running,
-            gpu_prepare_skipped_finished_or_finishing=self._gpu_prepare_skipped_finished_or_finishing,
-            gpu_prepare_skipped_no_eligible_pairs=self._gpu_prepare_skipped_no_eligible_pairs,
-            gpu_prepare_skipped_no_cpu_native_full=self._gpu_prepare_skipped_no_cpu_native_full,
-            gpu_prepare_skipped_inflight=self._gpu_prepare_skipped_inflight,
-            gpu_prepare_skipped_keep_full=self._gpu_prepare_skipped_keep_full,
-            gpu_prepare_skipped_pair_budget_full=self._gpu_prepare_skipped_pair_budget_full,
-            gpu_prepare_skipped_unknown_reason=self._gpu_prepare_skipped_unknown_reason,
-            gpu_prepare_selected_request_queue_index_sum=self._gpu_prepare_selected_request_queue_index_sum,
-            gpu_prepare_selected_request_queue_index_count=self._gpu_prepare_selected_request_queue_index_count,
-            gpu_prepare_selected_request_queue_index_min=self._gpu_prepare_selected_request_queue_index_min
-            or 0,
-            gpu_prepare_selected_request_queue_index_max=self._gpu_prepare_selected_request_queue_index_max,
-            gpu_prepare_selected_requests_count=self._gpu_prepare_selected_requests_count,
-            gpu_prepare_selected_requests_near_finish=self._gpu_prepare_selected_requests_near_finish,
-            gpu_prepare_selected_remaining_tokens_sum=self._gpu_prepare_selected_remaining_tokens_sum,
-            gpu_prepare_selected_remaining_tokens_count=self._gpu_prepare_selected_remaining_tokens_count,
-            gpu_prepare_selected_num_output_tokens_sum=self._gpu_prepare_selected_num_output_tokens_sum,
-            gpu_prepare_selected_max_tokens_sum=self._gpu_prepare_selected_max_tokens_sum,
-            gpu_prepare_selected_request_eligible_pairs_sum=self._gpu_prepare_selected_request_eligible_pairs_sum,
-            gpu_prepare_selected_request_eligible_pairs_count=self._gpu_prepare_selected_request_eligible_pairs_count,
-            gpu_prepare_scanned_request_eligible_pairs_sum=self._gpu_prepare_scanned_request_eligible_pairs_sum,
-            gpu_prepare_scanned_request_eligible_pairs_count=self._gpu_prepare_scanned_request_eligible_pairs_count,
-            gpu_prepare_submitted_on_finished_request=self._gpu_prepare_submitted_on_finished_request,
-            gpu_prepare_submitted_on_finishing_request=self._gpu_prepare_submitted_on_finishing_request,
-            gpu_prepare_submitted_remaining_tokens_sum=self._gpu_prepare_submitted_remaining_tokens_sum,
-            gpu_prepare_submitted_remaining_tokens_count=self._gpu_prepare_submitted_remaining_tokens_count,
-            gpu_prepare_submitted_remaining_tokens_min=self._gpu_prepare_submitted_remaining_tokens_min
-            or 0,
-            gpu_prepare_submitted_num_output_tokens_sum=self._gpu_prepare_submitted_num_output_tokens_sum,
-            gpu_prepare_submitted_num_output_tokens_count=self._gpu_prepare_submitted_num_output_tokens_count,
-            gpu_prepare_submitted_max_tokens_sum=self._gpu_prepare_submitted_max_tokens_sum,
-            gpu_prepare_submitted_max_tokens_count=self._gpu_prepare_submitted_max_tokens_count,
-            gpu_prepare_submitted_finish_reason_present=self._gpu_prepare_submitted_finish_reason_present,
-            gpu_prepare_scheduled_exclusion_set_size=self._gpu_prepare_scheduled_exclusion_set_size,
-            gpu_prepare_candidate_running_set_size=self._gpu_prepare_candidate_running_set_size,
-            gpu_prepare_success_on_running_request=self._gpu_prepare_success_on_running_request,
-            gpu_prepare_success_on_non_running_request=self._gpu_prepare_success_on_non_running_request,
-            gpu_prepare_success_then_request_finished=self._gpu_prepare_success_then_request_finished,
-            gpu_prepare_success_then_pair_removed=self._gpu_prepare_success_then_pair_removed,
-            gpu_prepare_success_then_cleanup_same_step=self._gpu_prepare_success_then_cleanup_same_step,
-            gpu_prepare_success_lifetime_steps_sum=self._gpu_prepare_success_lifetime_steps_sum,
-            gpu_prepare_success_lifetime_steps_count=self._gpu_prepare_success_lifetime_steps_count,
-            gpu_prepare_cleanup_reason_finished=self._gpu_prepare_cleanup_reason_finished,
-            gpu_prepare_cleanup_reason_preempted=self._gpu_prepare_cleanup_reason_preempted,
-            gpu_prepare_cleanup_reason_aborted=self._gpu_prepare_cleanup_reason_aborted,
-            gpu_prepare_cleanup_reason_removed_unknown=self._gpu_prepare_cleanup_reason_removed_unknown,
-            gpu_elastic_full_pairs_cleared_by_request_cleanup=self.kv_cache_manager.gpu_elastic_full_pairs_cleared_by_request_cleanup,
-            gpu_elastic_full_pairs_cleared_by_state_transition=self.kv_cache_manager.gpu_elastic_full_pairs_cleared_by_state_transition,
-            free_demotion_victims_prepared_before=self.kv_cache_manager.free_demotion_victims_prepared_before,
-            free_demotion_victims_with_elastic_full=self.kv_cache_manager.free_demotion_victims_with_elastic_full,
-            free_demotion_victims_without_elastic_full=self.kv_cache_manager.free_demotion_victims_without_elastic_full,
             restore_candidates_added=logical_snapshot["restore_candidates_added_total"],
             restore_candidates_checked=self.kv_cache_manager.restore_candidates_checked,
             restore_intents_emitted=self.kv_cache_manager.restore_intents_emitted,
@@ -2982,6 +2597,7 @@ class Scheduler(SchedulerInterface):
             restore_old_base_blocks_freed=self.kv_cache_manager.restore_old_base_blocks_freed,
             restore_skipped_cpu_not_native_full=self.kv_cache_manager.restore_skipped_cpu_not_native_full,
             restore_skipped_no_gpu_blocks=self.kv_cache_manager.restore_skipped_no_gpu_blocks,
+            shortage_estimator_total_time_ms=self._shortage_estimator_total_time_ms,
         )
 
     def make_spec_decoding_stats(
@@ -3089,9 +2705,6 @@ class Scheduler(SchedulerInterface):
             else:
                 # No valid computed tokens, release allocated blocks.
                 # There may be a local cache hit on retry.
-                self._record_gpu_prepare_cleanup_reason(
-                    request, reason="removed_unknown"
-                )
                 self.kv_cache_manager.free(request)
 
             self.failed_recving_kv_req_ids.remove(request.request_id)
@@ -3128,46 +2741,6 @@ class Scheduler(SchedulerInterface):
             self.kv_cache_manager.apply_elastic_transition_events(
                 kv_connector_output.elastic_transition_completed_events
             )
-            running_req_ids = {req.request_id for req in self.running}
-            for event in kv_connector_output.elastic_transition_completed_events:
-                if not getattr(event, "success", False):
-                    continue
-                task_type_value = getattr(
-                    getattr(event, "task_type", None), "value", None
-                )
-                pair_id = getattr(event, "pair_id", None)
-                if task_type_value == "GPU_ELASTIC_TO_NATIVE" and pair_id is not None:
-                    self._gpu_prepare_submission_running_by_pair_id.pop(pair_id, None)
-                    self._gpu_prepare_submission_step_by_pair_id.pop(pair_id, None)
-                    self._gpu_prepare_completion_step_by_pair_id.pop(pair_id, None)
-                    continue
-                if task_type_value != "GPU_NATIVE_TO_ELASTIC":
-                    continue
-                request = self.requests.get(getattr(event, "request_id", ""))
-                submitted_on_running = (
-                    self._gpu_prepare_submission_running_by_pair_id.get(pair_id)
-                )
-                if request is not None and request.request_id in running_req_ids:
-                    self._gpu_prepare_completion_on_running_request += 1
-                    self._gpu_prepare_success_on_running_request += 1
-                else:
-                    self._gpu_prepare_completion_on_non_running_request += 1
-                    self._gpu_prepare_success_on_non_running_request += 1
-                    if submitted_on_running:
-                        self._gpu_prepare_submitted_then_completed_after_request_left_running += 1
-                if pair_id is not None:
-                    submission_step = self._gpu_prepare_submission_step_by_pair_id.get(pair_id)
-                    if submission_step is not None:
-                        step_delta = self._scheduler_steps - submission_step
-                        self._gpu_prepare_submit_to_completion_steps_max = max(
-                            self._gpu_prepare_submit_to_completion_steps_max, step_delta
-                        )
-                    self._gpu_prepare_completion_step_by_pair_id[pair_id] = (
-                        self._scheduler_steps
-                    )
-                request_id = getattr(event, "request_id", None)
-                if request_id is not None:
-                    self._gpu_prepare_unique_completed_request_ids.add(request_id)
 
         if kv_connector_output.elastic_backup_events:
             self.kv_cache_manager.apply_elastic_cpu_backup_events(

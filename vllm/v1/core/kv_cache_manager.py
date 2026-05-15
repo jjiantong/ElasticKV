@@ -174,15 +174,6 @@ class KVCacheManager:
         self._cpu_full_backup_mismatch_events_total = 0
         self._elastic_transition_events_applied_total = 0
         self._pending_restore_targets: dict[tuple[str, int], tuple[KVCacheBlock, KVCacheBlock]] = {}
-        self.gpu_prepare_candidates_checked = 0
-        self.gpu_prepare_intents_emitted = 0
-        self.gpu_prepare_tasks_submitted = 0
-        self.gpu_prepare_tasks_completed = 0
-        self.gpu_prepare_tasks_failed = 0
-        self.gpu_prepare_tasks_succeeded = 0
-        self.gpu_prepare_completion_stale = 0
-        self.gpu_elastic_full_pairs_cleared_by_request_cleanup = 0
-        self.gpu_elastic_full_pairs_cleared_by_state_transition = 0
         self.free_demotion_attempts = 0
         self.free_demotion_successes = 0
         self.free_demoted_pairs = 0
@@ -194,9 +185,6 @@ class KVCacheManager:
         self.free_demotion_victim_candidates_checked = 0
         self.free_demotion_retry_allocate_successes = 0
         self.free_demotion_retry_allocate_failures = 0
-        self.free_demotion_victims_prepared_before = 0
-        self.free_demotion_victims_with_elastic_full = 0
-        self.free_demotion_victims_without_elastic_full = 0
         self.restore_candidates_checked = 0
         self.restore_intents_emitted = 0
         self.restore_load_tasks_submitted = 0
@@ -249,15 +237,6 @@ class KVCacheManager:
             f"cpu_full_backup_mismatch_events={self._cpu_full_backup_mismatch_events_total} "
             f"cpu_native_full_pairs={cpu_native_full_pairs_total} "
             f"transition_events_applied={self._elastic_transition_events_applied_total} "
-            f"gpu_prepare_tasks_succeeded={self.gpu_prepare_tasks_succeeded} "
-            f"gpu_prepare_tasks_failed={self.gpu_prepare_tasks_failed} "
-            f"gpu_prepare_completion_stale={self.gpu_prepare_completion_stale} "
-            f"gpu_elastic_full_pairs_cleared_by_request_cleanup={self.gpu_elastic_full_pairs_cleared_by_request_cleanup} "
-            f"gpu_elastic_full_pairs_cleared_by_state_transition={self.gpu_elastic_full_pairs_cleared_by_state_transition} "
-            f"gpu_prepare_candidates_added={snapshot['gpu_prepare_candidates_added_total']} "
-            f"gpu_elastic_full_pairs_current={snapshot['gpu_elastic_full_pairs_current']} "
-            f"demotable_pairs_current={snapshot['demotable_pairs_current']} "
-            f"active_requests_with_elastic_full={snapshot['active_requests_with_elastic_full']} "
             f"restore_candidates_added={snapshot['restore_candidates_added_total']} "
             f"cpu_backup_block_ratio={self._safe_ratio(snapshot['cpu_full_backup_blocks_recorded_total'], logical_blocks_registered_total):.3f} "
             f"cpu_native_pair_ratio={self._safe_ratio(cpu_native_full_pairs_total, complete_pairs_total):.3f}"
@@ -292,6 +271,9 @@ class KVCacheManager:
             The KV cache usage (between 0.0 and 1.0).
         """
         return self.block_pool.get_usage()
+
+    def get_num_free_blocks(self) -> int:
+        return self.block_pool.get_num_free_blocks()
 
     def make_prefix_cache_stats(self) -> PrefixCacheStats | None:
         """Get (and reset) the prefix cache stats.
@@ -651,11 +633,6 @@ class KVCacheManager:
         Args:
             request: The request to free the blocks.
         """
-        request_entry = self.logical_block_state_table.get_request_entry(request.request_id)
-        if request_entry is not None:
-            self.gpu_elastic_full_pairs_cleared_by_request_cleanup += (
-                request_entry.num_elastic_full_pairs
-            )
         self.coordinator.free(request.request_id)
         self.logical_block_state_table.remove_request(request.request_id)
 
@@ -685,7 +662,6 @@ class KVCacheManager:
         if pair is None:
             raise ValueError(f"Unknown ElasticPair pair_id={pair_id}")
         self.logical_block_state_table.mark_transition_submitted(pair_id, task_type)
-        self.gpu_prepare_tasks_submitted += int(task_type == "GPU_NATIVE_TO_ELASTIC")
         return ElasticTransitionTaskIntent(
             request_id=pair.request_id,
             pair_id=pair_id,
@@ -706,6 +682,34 @@ class KVCacheManager:
         if self._logical_block_canonical_group_index is None:
             raise RuntimeError("ElasticKV requires a canonical KV cache group")
         return self.coordinator.get_blocks(request_id)[self._logical_block_canonical_group_index]
+
+    def estimate_num_blocks_to_allocate_for_running_request(
+        self,
+        request: Request,
+        *,
+        num_new_tokens: int,
+        num_lookahead_tokens: int = 0,
+        num_encoder_tokens: int = 0,
+    ) -> int:
+        if num_new_tokens <= 0:
+            return 0
+        total_computed_tokens = min(request.num_computed_tokens, self.max_model_len)
+        num_tokens_main_model = min(
+            total_computed_tokens + num_new_tokens,
+            self.max_model_len,
+        )
+        num_tokens_need_slot = min(
+            num_tokens_main_model + num_lookahead_tokens,
+            self.max_model_len,
+        )
+        return self.coordinator.get_num_blocks_to_allocate(
+            request_id=request.request_id,
+            num_tokens=num_tokens_need_slot,
+            new_computed_blocks=self.empty_kv_cache_blocks.blocks,
+            num_encoder_tokens=num_encoder_tokens,
+            total_computed_tokens=total_computed_tokens,
+            num_tokens_main_model=num_tokens_main_model,
+        )
 
     def free_demote_pair(self, pair_id: int) -> int:
         self.free_demotion_attempts += 1
@@ -828,8 +832,6 @@ class KVCacheManager:
     def apply_elastic_transition_events(self, events: Sequence[object]) -> None:
         for event in events:
             self._elastic_transition_events_applied_total += 1
-            pair = self.logical_block_state_table.get_pair_by_id(getattr(event, "pair_id"))
-            previous_representation = getattr(pair, "representation", None)
             try:
                 status = self.logical_block_state_table.apply_transition_completion(event)
             except ValueError as exc:
@@ -841,8 +843,6 @@ class KVCacheManager:
                     )
                 continue
             if status == "missing":
-                if getattr(getattr(event, "task_type", None), "value", None) == "GPU_NATIVE_TO_ELASTIC":
-                    self.gpu_prepare_completion_stale += 1
                 if self._should_log_elastic_cpu_backup_warning(
                     "missing_transition_pair"
                 ):
@@ -856,18 +856,6 @@ class KVCacheManager:
                 continue
             if status == "failed":
                 self._elastic_transition_failed_event_count += 1
-                if getattr(getattr(event, "task_type", None), "value", None) == "GPU_NATIVE_TO_ELASTIC":
-                    self.gpu_prepare_tasks_failed += 1
-            elif getattr(getattr(event, "task_type", None), "value", None) == "GPU_NATIVE_TO_ELASTIC":
-                self.gpu_prepare_tasks_completed += 1
-                self.gpu_prepare_tasks_succeeded += 1
-            elif (
-                previous_representation is not None
-                and getattr(previous_representation, "value", None) == "ELASTIC_FULL"
-                and getattr(getattr(pair, "representation", None), "value", None)
-                != "ELASTIC_FULL"
-            ):
-                self.gpu_elastic_full_pairs_cleared_by_state_transition += 1
         self._maybe_log_backup_debug_summary()
 
     def apply_elastic_restore_events(self, events: Sequence[ElasticKVRestoreCompletedEvent]) -> None:

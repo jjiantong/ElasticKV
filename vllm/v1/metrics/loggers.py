@@ -667,6 +667,20 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             counter_benchmark_model_execution_calls, engine_indexes, model_name
         )
 
+        counter_benchmark_shortage_estimator_total_time_ms = self._counter_cls(
+            name="vllm:benchmark_shortage_estimator_total_time_ms",
+            documentation=(
+                "Cumulative running-only shortage estimator time in "
+                "milliseconds timed in Python."
+            ),
+            labelnames=labelnames,
+        )
+        self.counter_benchmark_shortage_estimator_total_time_ms = make_per_engine(
+            counter_benchmark_shortage_estimator_total_time_ms,
+            engine_indexes,
+            model_name,
+        )
+
         counter_prompt_tokens = self._counter_cls(
             name="vllm:prompt_tokens",
             documentation="Number of prefill tokens processed.",
@@ -1118,6 +1132,10 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                 scheduler_stats.model_execution_calls
                 - last_benchmark.model_execution_calls
             )
+            shortage_estimator_total_time_delta = (
+                scheduler_stats.shortage_estimator_total_time_ms
+                - last_benchmark.shortage_estimator_total_time_ms
+            )
 
             if native_preempt_delta > 0:
                 self.counter_benchmark_native_preemptions[engine_idx].inc(
@@ -1147,6 +1165,10 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                 self.counter_benchmark_model_execution_calls[engine_idx].inc(
                     model_execution_calls_delta
                 )
+            if shortage_estimator_total_time_delta > 0:
+                self.counter_benchmark_shortage_estimator_total_time_ms[
+                    engine_idx
+                ].inc(shortage_estimator_total_time_delta)
             self._last_benchmark_counters[engine_idx] = SchedulerStats(
                 native_preempt_count=scheduler_stats.native_preempt_count,
                 unique_preempted_requests=scheduler_stats.unique_preempted_requests,
@@ -1157,6 +1179,9 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                     scheduler_stats.model_execution_total_time_ms
                 ),
                 model_execution_calls=scheduler_stats.model_execution_calls,
+                shortage_estimator_total_time_ms=(
+                    scheduler_stats.shortage_estimator_total_time_ms
+                ),
             )
 
             self.counter_prefix_cache_queries[engine_idx].inc(
