@@ -223,7 +223,13 @@ def _make_stub_vllm_config():
     return types.SimpleNamespace(compilation_config=compilation_config)
 
 
-def _make_metadata(module, *, batch_has_base: bool, max_query_len: int):
+def _make_metadata(
+    module,
+    *,
+    batch_has_base: bool,
+    max_query_len: int,
+    query_start_loc: torch.Tensor | None = None,
+):
     block_table = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
     block_mode_table = (
         torch.tensor([[1, 1], [0, 0]], dtype=torch.int32) if batch_has_base else None
@@ -234,10 +240,12 @@ def _make_metadata(module, *, batch_has_base: bool, max_query_len: int):
     has_base_seq = (
         torch.tensor([True, False], dtype=torch.bool) if batch_has_base else None
     )
+    if query_start_loc is None:
+        query_start_loc = torch.tensor([0, 1, 2], dtype=torch.int32)
     return module.ElasticTritonAttentionMetadata(
-        num_actual_tokens=2,
+        num_actual_tokens=int(query_start_loc[-1].item()),
         max_query_len=max_query_len,
-        query_start_loc=torch.tensor([0, 1, 2], dtype=torch.int32),
+        query_start_loc=query_start_loc,
         max_seq_len=4,
         seq_lens=torch.tensor([4, 4], dtype=torch.int32),
         block_table=block_table,
@@ -306,6 +314,68 @@ def _dense_reference(
         scores = torch.einsum("hd,thd->ht", q[b] * scale, k_seq).float()
         probs = torch.softmax(scores, dim=-1).to(q.dtype)
         out[b] = torch.einsum("ht,thd->hd", probs, v_seq)
+    return out
+
+
+def _decode_base_block_from_packed(
+    packed_block: torch.Tensor,
+    slot: int,
+) -> torch.Tensor:
+    assert packed_block.dtype in (torch.float16, torch.bfloat16)
+    block_shape = packed_block.shape
+    page_elems = int(torch.tensor(block_shape).prod().item())
+    block_bytes = packed_block.view(torch.uint8).reshape(-1)
+    high = block_bytes[slot * page_elems : (slot + 1) * page_elems]
+    out_bytes = torch.zeros(
+        (page_elems, 2), dtype=torch.uint8, device=packed_block.device
+    )
+    out_bytes[:, 1].copy_(high)
+    return out_bytes.reshape(*block_shape, 2).view(packed_block.dtype).reshape(block_shape)
+
+
+def _batched_reference(
+    q: torch.Tensor,
+    packed_k: torch.Tensor,
+    packed_v: torch.Tensor,
+    block_table: torch.Tensor,
+    block_mode_table: torch.Tensor,
+    base_slot_table: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    seq_lens: torch.Tensor,
+    block_size: int,
+) -> torch.Tensor:
+    scale = q.shape[-1] ** -0.5
+    out = torch.empty_like(q)
+    num_reqs = int(seq_lens.shape[0])
+    for req_idx in range(num_reqs):
+        q_start = int(cu_seqlens_q[req_idx].item())
+        q_end = int(cu_seqlens_q[req_idx + 1].item())
+        query_len = q_end - q_start
+        seq_len = int(seq_lens[req_idx].item())
+        context_len = seq_len - query_len
+        num_blocks = (seq_len + block_size - 1) // block_size
+        k_pages = []
+        v_pages = []
+        for logical_block in range(num_blocks):
+            physical = int(block_table[req_idx, logical_block].item())
+            mode = int(block_mode_table[req_idx, logical_block].item())
+            slot = int(base_slot_table[req_idx, logical_block].item())
+            if mode == 0:
+                k_pages.append(packed_k[physical])
+                v_pages.append(packed_v[physical])
+            else:
+                k_pages.append(_decode_base_block_from_packed(packed_k[physical], slot))
+                v_pages.append(_decode_base_block_from_packed(packed_v[physical], slot))
+        k_seq = torch.cat(k_pages, dim=0)[:seq_len]
+        v_seq = torch.cat(v_pages, dim=0)[:seq_len]
+        for local_q_idx in range(query_len):
+            q_token = q[q_start + local_q_idx]
+            visible_k = context_len + local_q_idx + 1
+            k_visible = k_seq[:visible_k]
+            v_visible = v_seq[:visible_k]
+            scores = torch.einsum("hd,thd->ht", q_token * scale, k_visible).float()
+            probs = torch.softmax(scores, dim=-1).to(q.dtype)
+            out[q_start + local_q_idx] = torch.einsum("ht,thd->hd", probs, v_visible)
     return out
 
 
@@ -440,10 +510,97 @@ def test_elastic_triton_base_path_dispatch_and_counters():
     assert counters["elastic_triton_base_ready_native_blocks"] == 2
 
 
-def test_elastic_triton_prefill_with_base_rejected():
+def test_elastic_triton_non_decode_base_path_dispatch():
     _install_backend_stubs()
     module = _load_module(
         "vllm.v1.attention.backends.elastic_triton_attn_test_prefill",
+        ROOT / "vllm/v1/attention/backends/elastic_triton_attn.py",
+    )
+    module.reset_elastic_triton_debug_counters()
+    calls: list[str] = []
+    module.native_unified_attention = lambda **kwargs: calls.append("native")
+    module.elastic_unified_attention = lambda **kwargs: calls.append("elastic")
+    impl = module.ElasticTritonAttentionImpl(
+        num_heads=2,
+        head_size=8,
+        scale=1.0,
+        num_kv_heads=2,
+        alibi_slopes=None,
+        sliding_window=None,
+        kv_cache_dtype="auto",
+        kv_sharing_target_layer_name=1,
+    )
+    metadata = _make_metadata(
+        module,
+        batch_has_base=True,
+        max_query_len=2,
+        query_start_loc=torch.tensor([0, 2, 4], dtype=torch.int32),
+    )
+    layer = types.SimpleNamespace(
+        _k_scale=torch.ones((1,), dtype=torch.float32),
+        _v_scale=torch.ones((1,), dtype=torch.float32),
+        _q_scale_float=1.0,
+    )
+    query = torch.zeros((4, 2, 8), dtype=torch.float16)
+    kv_cache = torch.zeros((4, 2, 4, 2, 8), dtype=torch.float16)
+    output = torch.empty_like(query)
+
+    impl.forward(layer, query, None, None, kv_cache, metadata, output=output)
+    counters = module.get_elastic_triton_debug_counters()
+    assert calls == ["elastic"]
+    assert counters["base_ready_non_decode_batches"] == 1
+    assert counters["base_ready_chunked_prefill_reqs"] == 2
+    assert counters["base_ready_non_decode_kernel_calls"] == 1
+    assert counters["elastic_triton_unsupported_prefill_with_base"] == 0
+
+
+def test_elastic_triton_mixed_decode_prefill_base_path_dispatch():
+    _install_backend_stubs()
+    module = _load_module(
+        "vllm.v1.attention.backends.elastic_triton_attn_test_mixed",
+        ROOT / "vllm/v1/attention/backends/elastic_triton_attn.py",
+    )
+    module.reset_elastic_triton_debug_counters()
+    calls: list[str] = []
+    module.native_unified_attention = lambda **kwargs: calls.append("native")
+    module.elastic_unified_attention = lambda **kwargs: calls.append("elastic")
+    impl = module.ElasticTritonAttentionImpl(
+        num_heads=2,
+        head_size=8,
+        scale=1.0,
+        num_kv_heads=2,
+        alibi_slopes=None,
+        sliding_window=None,
+        kv_cache_dtype="auto",
+        kv_sharing_target_layer_name=1,
+    )
+    metadata = _make_metadata(
+        module,
+        batch_has_base=True,
+        max_query_len=2,
+        query_start_loc=torch.tensor([0, 1, 3], dtype=torch.int32),
+    )
+    layer = types.SimpleNamespace(
+        _k_scale=torch.ones((1,), dtype=torch.float32),
+        _v_scale=torch.ones((1,), dtype=torch.float32),
+        _q_scale_float=1.0,
+    )
+    query = torch.zeros((3, 2, 8), dtype=torch.float16)
+    kv_cache = torch.zeros((4, 2, 4, 2, 8), dtype=torch.float16)
+    output = torch.empty_like(query)
+
+    impl.forward(layer, query, None, None, kv_cache, metadata, output=output)
+    counters = module.get_elastic_triton_debug_counters()
+    assert calls == ["elastic"]
+    assert counters["base_ready_non_decode_batches"] == 1
+    assert counters["base_ready_chunked_prefill_reqs"] == 1
+    assert counters["base_ready_mixed_decode_prefill_batches"] == 1
+
+
+def test_elastic_triton_non_decode_base_path_unsupported_reason_is_specific():
+    _install_backend_stubs()
+    module = _load_module(
+        "vllm.v1.attention.backends.elastic_triton_attn_test_nondecode_unsupported",
         ROOT / "vllm/v1/attention/backends/elastic_triton_attn.py",
     )
     module.reset_elastic_triton_debug_counters()
@@ -456,21 +613,27 @@ def test_elastic_triton_prefill_with_base_rejected():
         sliding_window=None,
         kv_cache_dtype="auto",
         kv_sharing_target_layer_name=1,
+        attn_type=module.AttentionType.ENCODER_DECODER,
     )
-    metadata = _make_metadata(module, batch_has_base=True, max_query_len=2)
+    metadata = _make_metadata(
+        module,
+        batch_has_base=True,
+        max_query_len=2,
+        query_start_loc=torch.tensor([0, 1, 3], dtype=torch.int32),
+    )
     layer = types.SimpleNamespace(
         _k_scale=torch.ones((1,), dtype=torch.float32),
         _v_scale=torch.ones((1,), dtype=torch.float32),
         _q_scale_float=1.0,
     )
-    query = torch.zeros((2, 2, 8), dtype=torch.float16)
+    query = torch.zeros((3, 2, 8), dtype=torch.float16)
     kv_cache = torch.zeros((4, 2, 4, 2, 8), dtype=torch.float16)
     output = torch.empty_like(query)
 
-    with pytest.raises(NotImplementedError, match="decode-only"):
+    with pytest.raises(NotImplementedError, match="decoder self-attention"):
         impl.forward(layer, query, None, None, kv_cache, metadata, output=output)
     counters = module.get_elastic_triton_debug_counters()
-    assert counters["elastic_triton_unsupported_prefill_with_base"] == 1
+    assert counters["base_ready_non_decode_unsupported_cases"] == 1
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
@@ -507,6 +670,7 @@ def test_elastic_triton_kernel_mixed_native_base_matches_reference():
     base_slot_table = torch.tensor(
         [[0, 1, 0, 0], [0, 0, 0, 0]], device=device, dtype=torch.int32
     )
+    has_base_seq = torch.tensor([True, False], device=device, dtype=torch.bool)
     seq_lens = torch.tensor([48, 32], device=device, dtype=torch.int32)
     packed_k = original_k.clone()
     packed_v = original_v.clone()
@@ -536,6 +700,7 @@ def test_elastic_triton_kernel_mixed_native_base_matches_reference():
         block_table=block_table,
         block_mode_table=block_mode_table,
         base_slot_table=base_slot_table,
+        has_base_seq=has_base_seq,
         softcap=0.0,
         q_descale=None,
         k_descale=torch.ones((batch, num_heads), device=device, dtype=torch.float32),
@@ -560,6 +725,101 @@ def test_elastic_triton_kernel_mixed_native_base_matches_reference():
         native_block_table=native_block_table,
         block_table=block_table,
         block_mode_table=block_mode_table,
+        seq_lens=seq_lens,
+        block_size=block_size,
+    )
+    torch.testing.assert_close(out, ref, atol=3e-2, rtol=3e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_elastic_triton_kernel_non_decode_base_matches_reference():
+    _install_kernel_stubs()
+    module = _load_module(
+        "vllm.v1.attention.ops.elastic_triton_unified_attention_test_nondecode",
+        ROOT / "vllm/v1/attention/ops/elastic_triton_unified_attention.py",
+    )
+
+    device = "cuda"
+    dtype = torch.float16
+    block_size = 16
+    num_heads = 2
+    head_size = 32
+    total_blocks = 8
+
+    # Mixed decode + chunked-prefill continuation:
+    # req0 has q_len=2 with one historical BASE pair and one current FULL block.
+    # req1 has q_len=1 and no BASE blocks.
+    q = torch.randn(3, num_heads, head_size, device=device, dtype=dtype)
+    packed_k = torch.randn(
+        total_blocks, block_size, num_heads, head_size, device=device, dtype=dtype
+    )
+    packed_v = torch.randn_like(packed_k)
+    original_k = packed_k.clone()
+    original_v = packed_v.clone()
+
+    block_table = torch.tensor(
+        [[6, 6, 2, -1], [3, 4, -1, -1]], device=device, dtype=torch.int32
+    )
+    block_mode_table = torch.tensor(
+        [[1, 1, 0, 0], [0, 0, 0, 0]], device=device, dtype=torch.int32
+    )
+    base_slot_table = torch.tensor(
+        [[0, 1, 0, 0], [0, 0, 0, 0]], device=device, dtype=torch.int32
+    )
+    has_base_seq = torch.tensor([True, False], device=device, dtype=torch.bool)
+    seq_lens = torch.tensor([48, 32], device=device, dtype=torch.int32)
+    cu_seqlens_q = torch.tensor([0, 2, 3], device=device, dtype=torch.int32)
+
+    page_elems = block_size * num_heads * head_size
+    packed_k_bytes = packed_k.view(torch.uint8).reshape(total_blocks, -1)
+    packed_v_bytes = packed_v.view(torch.uint8).reshape(total_blocks, -1)
+    packed_k_bytes[6, :page_elems] = _high_bytes(original_k[0]).reshape(-1)
+    packed_k_bytes[6, page_elems : 2 * page_elems] = _high_bytes(original_k[1]).reshape(-1)
+    packed_v_bytes[6, :page_elems] = _high_bytes(original_v[0]).reshape(-1)
+    packed_v_bytes[6, page_elems : 2 * page_elems] = _high_bytes(original_v[1]).reshape(-1)
+
+    out = torch.empty_like(q)
+    module.elastic_unified_attention(
+        q=q,
+        k=packed_k,
+        v=packed_v,
+        out=out,
+        cu_seqlens_q=cu_seqlens_q,
+        max_seqlen_q=2,
+        seqused_k=seq_lens,
+        max_seqlen_k=int(seq_lens.max().item()),
+        softmax_scale=head_size**-0.5,
+        causal=True,
+        window_size=(-1, -1),
+        block_table=block_table,
+        block_mode_table=block_mode_table,
+        base_slot_table=base_slot_table,
+        has_base_seq=has_base_seq,
+        softcap=0.0,
+        q_descale=None,
+        k_descale=torch.ones((2, num_heads), device=device, dtype=torch.float32),
+        v_descale=torch.ones((2, num_heads), device=device, dtype=torch.float32),
+        seq_threshold_3D=4,
+        num_par_softmax_segments=2,
+        softmax_segm_output=torch.empty((4, num_heads, 2, 32), device=device, dtype=torch.float32),
+        softmax_segm_max=torch.empty((4, num_heads, 2), device=device, dtype=torch.float32),
+        softmax_segm_expsum=torch.empty((4, num_heads, 2), device=device, dtype=torch.float32),
+        alibi_slopes=None,
+        output_scale=None,
+        qq_bias=None,
+        sinks=None,
+        mm_prefix_range=None,
+        use_alibi_sqrt=False,
+    )
+
+    ref = _batched_reference(
+        q=q,
+        packed_k=packed_k,
+        packed_v=packed_v,
+        block_table=block_table,
+        block_mode_table=block_mode_table,
+        base_slot_table=base_slot_table,
+        cu_seqlens_q=cu_seqlens_q,
         seq_lens=seq_lens,
         block_size=block_size,
     )

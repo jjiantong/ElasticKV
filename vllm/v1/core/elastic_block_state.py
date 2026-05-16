@@ -258,8 +258,38 @@ class LogicalBlockStateTable:
             self._complete_pair_ids_current.discard(pair_id)
 
     def _pair_is_complete(self, pair_id: int) -> bool:
+        # NOTE: "complete" here is intentionally a slot-presence notion only:
+        # both logical block slots of the pair exist in the request block list.
+        # This does NOT imply the pair's token range is fully inside the
+        # request's historical computed prefix.
         slot0_present, slot1_present = self._pair_slots_present(pair_id)
         return slot0_present and slot1_present
+
+    def _get_pair_token_range(
+        self, pair: ElasticPairEntry, *, block_size: int
+    ) -> tuple[int, int]:
+        logical_block0 = pair.pair_id_in_req * 2
+        pair_start_token = logical_block0 * block_size
+        pair_end_token = (logical_block0 + 2) * block_size
+        return pair_start_token, pair_end_token
+
+    def _is_pair_within_historical_prefix(
+        self,
+        pair: ElasticPairEntry | int,
+        *,
+        block_size: int,
+        historical_computed_frontier: int,
+    ) -> bool:
+        if isinstance(pair, int):
+            pair_entry = self.pairs_by_id.get(pair)
+            if pair_entry is None:
+                return False
+        else:
+            pair_entry = pair
+        _, pair_end_token = self._get_pair_token_range(
+            pair_entry, block_size=block_size
+        )
+        return pair_end_token <= max(0, historical_computed_frontier)
 
     def _is_pair_demotable(self, pair: ElasticPairEntry) -> bool:
         return (
@@ -529,7 +559,11 @@ class LogicalBlockStateTable:
         return ElasticRequestReadiness.EXACT_READY
 
     def get_elastic_attention_request_metadata(
-        self, request_id: str
+        self,
+        request_id: str,
+        *,
+        block_size: int,
+        historical_computed_frontier: int,
     ) -> ElasticAttentionRequestMetadata | None:
         request_entry = self.requests.get(request_id)
         if request_entry is None or request_entry.num_base_pairs == 0:
@@ -542,6 +576,12 @@ class LogicalBlockStateTable:
             if pair is None or not self._pair_is_complete(pair_id):
                 continue
             if pair.representation != ElasticBlockRepresentation.BASE:
+                continue
+            if not self._is_pair_within_historical_prefix(
+                pair,
+                block_size=block_size,
+                historical_computed_frontier=historical_computed_frontier,
+            ):
                 continue
             if pair.pair_gpu_block_id1 is None:
                 raise ValueError(

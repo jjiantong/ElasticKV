@@ -412,6 +412,22 @@ def _init_hotpath_demotion_debug_fields(scheduler) -> None:
     scheduler._hotpath_demotion_last_block_inner_contiguous = "unknown"
 
 
+def _make_hotpath_stale_counter_namespace():
+    return dict(
+        hotpath_demotion_skip_not_historical_prefix_pairs=0,
+        hotpath_demotion_skip_not_historical_prefix_reqs=0,
+        base_metadata_skip_not_historical_prefix_pairs=0,
+        base_metadata_unsafe_base_pairs_detected=0,
+        hotpath_demotion_stale_missing_request=0,
+        hotpath_demotion_stale_pair_not_found=0,
+        hotpath_demotion_stale_pair_not_native_full=0,
+        hotpath_demotion_stale_block_id_mismatch=0,
+        hotpath_demotion_stale_not_historical_prefix=0,
+        hotpath_demotion_stale_inflight_or_protected=0,
+        hotpath_demotion_stale_unknown=0,
+    )
+
+
 def test_incomplete_tail_readiness_and_metadata():
     elastic_metadata_mod, state_mod, _, _ = _load_state_modules()
     table = _make_table_with_three_blocks(state_mod)
@@ -454,7 +470,9 @@ def test_incomplete_tail_readiness_and_metadata():
     assert table.get_restore_candidate_pair_ids("req-1") == (pair0.pair_id,)
     assert table.mark_base_pair_executed(pair1.pair_id) is False
 
-    metadata = table.get_elastic_attention_request_metadata("req-1")
+    metadata = table.get_elastic_attention_request_metadata(
+        "req-1", block_size=16, historical_computed_frontier=32
+    )
     dense_block_table, block_mode_table, base_slot_table, has_base = (
         elastic_metadata_mod.build_block_mode_tables_for_request(
             native_block_table_row=[101, 102, 301],
@@ -470,6 +488,47 @@ def test_incomplete_tail_readiness_and_metadata():
         elastic_metadata_mod.NATIVE_FULL,
     ]
     assert base_slot_table == [0, 1, 0]
+
+
+def test_base_metadata_requires_historical_prefix_frontier():
+    _, state_mod, _, _ = _load_state_modules()
+    table = state_mod.LogicalBlockStateTable()
+    for block_id_in_req, gpu_block_id in enumerate((101, 102, 201, 202)):
+        table.register_native_block(
+            request_id="req-prefix",
+            block_id_in_req=block_id_in_req,
+            native_block_id=gpu_block_id,
+        )
+
+    pair0 = table.get_pair_by_request_pair_id_in_req("req-prefix", 0)
+    pair1 = table.get_pair_by_request_pair_id_in_req("req-prefix", 1)
+    assert pair0 is not None and pair1 is not None
+    pair0.representation = state_mod.ElasticBlockRepresentation.BASE
+    pair0.pair_gpu_block_id2 = None
+    pair1.representation = state_mod.ElasticBlockRepresentation.BASE
+    pair1.pair_gpu_block_id2 = None
+    table._refresh_request_entry("req-prefix")
+
+    assert (
+        table.get_elastic_attention_request_metadata(
+            "req-prefix", block_size=16, historical_computed_frontier=31
+        )
+        is None
+    )
+
+    metadata_eq = table.get_elastic_attention_request_metadata(
+        "req-prefix", block_size=16, historical_computed_frontier=32
+    )
+    assert metadata_eq is not None
+    assert metadata_eq.base_pair_ids_in_req == (0,)
+    assert metadata_eq.base_pair_block_ids == (101,)
+
+    metadata_lt = table.get_elastic_attention_request_metadata(
+        "req-prefix", block_size=16, historical_computed_frontier=64
+    )
+    assert metadata_lt is not None
+    assert metadata_lt.base_pair_ids_in_req == (0, 1)
+    assert metadata_lt.base_pair_block_ids == (101, 201)
 
 
 def test_gpu_prepare_eligibility_and_transition_completion():
@@ -702,6 +761,158 @@ def test_manager_free_demotion_and_restore_cow():
     assert pair.representation == state_mod.ElasticBlockRepresentation.BASE
     assert pair.pair_gpu_block_id1 == request_blocks[0].block_id
     assert manager.restore_failed_pairs == 1
+
+
+def test_hotpath_demotion_and_base_metadata_require_historical_prefix():
+    _, state_mod, _, _ = _load_state_modules()
+    kv_manager_mod, KVCacheBlock = _load_kv_cache_manager_module()
+
+    table = state_mod.LogicalBlockStateTable()
+    for block_id_in_req, gpu_block_id in enumerate((11, 12, 21, 22)):
+        table.register_native_block(
+            request_id="req-chunked",
+            block_id_in_req=block_id_in_req,
+            native_block_id=gpu_block_id,
+        )
+
+    class FakeBlockPool:
+        def __init__(self):
+            self.null_block = KVCacheBlock(-1, is_null=True)
+
+    class FakeCoordinator:
+        block_size = 16
+
+        def get_blocks(self, request_id: str):
+            assert request_id == "req-chunked"
+            return (
+                [
+                    KVCacheBlock(11, ref_cnt=1),
+                    KVCacheBlock(12, ref_cnt=1),
+                    KVCacheBlock(21, ref_cnt=1),
+                    KVCacheBlock(22, ref_cnt=1),
+                ],
+            )
+
+    manager = object.__new__(kv_manager_mod.KVCacheManager)
+    manager.logical_block_state_table = table
+    manager.block_pool = FakeBlockPool()
+    manager.coordinator = FakeCoordinator()
+    manager._canonical_block_size = 16
+    manager._closed_loop_debug_enabled = True
+    manager.hotpath_demotion_skip_not_historical_prefix_pairs = 0
+    manager.hotpath_demotion_skip_not_historical_prefix_reqs = 0
+    manager.base_metadata_skip_not_historical_prefix_pairs = 0
+    manager.base_metadata_unsafe_base_pairs_detected = 0
+    manager.hotpath_demotion_stale_missing_request = 0
+    manager.hotpath_demotion_stale_pair_not_found = 0
+    manager.hotpath_demotion_stale_pair_not_native_full = 0
+    manager.hotpath_demotion_stale_block_id_mismatch = 0
+    manager.hotpath_demotion_stale_not_historical_prefix = 0
+    manager.hotpath_demotion_stale_inflight_or_protected = 0
+    manager.hotpath_demotion_stale_unknown = 0
+    manager._logical_block_canonical_group_index = 0
+
+    pair0 = table.get_pair_by_request_pair_id_in_req("req-chunked", 0)
+    pair1 = table.get_pair_by_request_pair_id_in_req("req-chunked", 1)
+    assert pair0 is not None and pair1 is not None
+
+    candidates = manager.collect_hotpath_demotion_candidate_pairs(
+        ["req-chunked"],
+        target_pairs=4,
+        request_historical_frontiers={"req-chunked": 48},
+    )
+    assert [candidate.pair_id for candidate in candidates] == [pair0.pair_id]
+    assert manager.hotpath_demotion_skip_not_historical_prefix_pairs == 1
+    assert manager.hotpath_demotion_skip_not_historical_prefix_reqs == 1
+
+    pair0.representation = state_mod.ElasticBlockRepresentation.BASE
+    pair0.pair_gpu_block_id2 = None
+    pair1.representation = state_mod.ElasticBlockRepresentation.BASE
+    pair1.pair_gpu_block_id2 = None
+    table._refresh_request_entry("req-chunked")
+
+    metadata = manager.get_elastic_attention_request_metadata(
+        "req-chunked", historical_computed_frontier=48
+    )
+    assert metadata is not None
+    assert metadata.base_pair_ids_in_req == (0,)
+    assert metadata.base_pair_block_ids == (11,)
+    assert manager.base_metadata_skip_not_historical_prefix_pairs == 1
+    assert manager.base_metadata_unsafe_base_pairs_detected == 1
+
+    pair0.representation = state_mod.ElasticBlockRepresentation.NATIVE_FULL
+    pair0.pair_gpu_block_id2 = 12
+    table._refresh_request_entry("req-chunked")
+    assert (
+        manager.is_native_full_pair_demotable(
+            pair0.pair_id, historical_computed_frontier=31
+        )
+        is False
+    )
+    assert (
+        manager.is_native_full_pair_demotable(
+            pair0.pair_id, historical_computed_frontier=32
+        )
+        is True
+    )
+    assert (
+        manager.is_native_full_pair_demotable(
+            pair1.pair_id, historical_computed_frontier=48
+        )
+        is False
+    )
+
+
+def test_metadata_block_size_comes_from_single_type_manager_not_coordinator_attr():
+    _, state_mod, _, _ = _load_state_modules()
+    kv_manager_mod, KVCacheBlock = _load_kv_cache_manager_module()
+
+    table = state_mod.LogicalBlockStateTable()
+    for block_id_in_req, gpu_block_id in enumerate((31, 32, 41, 42)):
+        table.register_native_block(
+            request_id="req-noprefix",
+            block_id_in_req=block_id_in_req,
+            native_block_id=gpu_block_id,
+        )
+
+    pair0 = table.get_pair_by_request_pair_id_in_req("req-noprefix", 0)
+    pair1 = table.get_pair_by_request_pair_id_in_req("req-noprefix", 1)
+    assert pair0 is not None and pair1 is not None
+    pair0.representation = state_mod.ElasticBlockRepresentation.BASE
+    pair0.pair_gpu_block_id2 = None
+    pair1.representation = state_mod.ElasticBlockRepresentation.BASE
+    pair1.pair_gpu_block_id2 = None
+    table._refresh_request_entry("req-noprefix")
+
+    class FakeNoPrefixCoordinator:
+        def __init__(self):
+            self.single_type_managers = (SimpleNamespace(block_size=16),)
+
+    manager = object.__new__(kv_manager_mod.KVCacheManager)
+    manager.logical_block_state_table = table
+    manager.coordinator = FakeNoPrefixCoordinator()
+    manager._logical_block_canonical_group_index = 0
+    manager._closed_loop_debug_enabled = True
+    manager.base_metadata_skip_not_historical_prefix_pairs = 0
+    manager.base_metadata_unsafe_base_pairs_detected = 0
+    manager.hotpath_demotion_skip_not_historical_prefix_pairs = 0
+    manager.hotpath_demotion_skip_not_historical_prefix_reqs = 0
+    manager.hotpath_demotion_stale_missing_request = 0
+    manager.hotpath_demotion_stale_pair_not_found = 0
+    manager.hotpath_demotion_stale_pair_not_native_full = 0
+    manager.hotpath_demotion_stale_block_id_mismatch = 0
+    manager.hotpath_demotion_stale_not_historical_prefix = 0
+    manager.hotpath_demotion_stale_inflight_or_protected = 0
+    manager.hotpath_demotion_stale_unknown = 0
+
+    metadata = manager.get_elastic_attention_request_metadata(
+        "req-noprefix", historical_computed_frontier=32
+    )
+    assert metadata is not None
+    assert metadata.base_pair_ids_in_req == (0,)
+    assert metadata.base_pair_block_ids == (31,)
+    assert manager.base_metadata_skip_not_historical_prefix_pairs == 1
+    assert manager.base_metadata_unsafe_base_pairs_detected == 1
 
 
 def test_scheduler_needs_elastic_decision_demotes_to_base():
@@ -1296,13 +1507,27 @@ def test_hotpath_native_full_demotion_helper_controls_flow():
 
     class FakeManager:
         def __init__(self):
-            self.collected: list[tuple[list[str], int]] = []
+            self.collected: list[tuple[list[str], int, dict[str, int] | None]] = []
             self.committed: list[list[int]] = []
+            for key, value in _make_hotpath_stale_counter_namespace().items():
+                setattr(self, key, value)
 
         def collect_hotpath_demotion_candidate_pairs(
-            self, request_ids_in_victim_order, *, target_pairs
+            self,
+            request_ids_in_victim_order,
+            *,
+            target_pairs,
+            request_historical_frontiers=None,
         ):
-            self.collected.append((list(request_ids_in_victim_order), target_pairs))
+            self.collected.append(
+                (
+                    list(request_ids_in_victim_order),
+                    target_pairs,
+                    dict(request_historical_frontiers)
+                    if request_historical_frontiers is not None
+                    else None,
+                )
+            )
             return (
                 SimpleNamespace(
                     pair_id=11,
@@ -1316,9 +1541,16 @@ def test_hotpath_native_full_demotion_helper_controls_flow():
                 ),
             )
 
-        def commit_hotpath_native_full_pairs_to_base(self, pair_ids):
-            self.committed.append(list(pair_ids))
-            return len(pair_ids), len(pair_ids)
+        def filter_hotpath_demotion_candidates(
+            self, candidates, *, request_historical_frontiers=None
+        ):
+            return tuple(candidates)
+
+        def commit_hotpath_native_full_pairs_to_base(
+            self, candidates, *, request_historical_frontiers=None
+        ):
+            self.committed.append([candidate.pair_id for candidate in candidates])
+            return len(candidates), len(candidates)
 
     scheduler.kv_cache_manager = FakeManager()
     scheduler._get_prepare_scan_order_requests = lambda: [
@@ -1339,10 +1571,16 @@ def test_hotpath_native_full_demotion_helper_controls_flow():
     assert scheduler._maybe_run_hotpath_native_full_demotion(0) is False
     assert callback_calls == []
 
-    assert scheduler._maybe_run_hotpath_native_full_demotion(5) is True
+    assert (
+        scheduler._maybe_run_hotpath_native_full_demotion(
+            5,
+            request_historical_frontiers={"req-tail": 32, "req-head": 64},
+        )
+        is True
+    )
     assert callback_calls == [([101, 103], [102, 104])]
     assert scheduler.kv_cache_manager.collected == [
-        (["req-tail", "req-head"], 5)
+        (["req-tail", "req-head"], 5, {"req-tail": 32, "req-head": 64})
     ]
     assert scheduler.kv_cache_manager.committed == [[11, 12]]
     assert scheduler._hotpath_demotion_attempt_steps == 1
@@ -1366,7 +1604,9 @@ def test_hotpath_native_full_demotion_helper_zero_candidates_and_waiting_skip_ga
     scheduler._closed_loop_debug_enabled = True
     _init_hotpath_demotion_debug_fields(scheduler)
     scheduler.kv_cache_manager = SimpleNamespace(
-        collect_hotpath_demotion_candidate_pairs=lambda request_ids_in_victim_order, *, target_pairs: ()
+        collect_hotpath_demotion_candidate_pairs=lambda request_ids_in_victim_order, *, target_pairs, request_historical_frontiers=None: (),
+        filter_hotpath_demotion_candidates=lambda candidates, *, request_historical_frontiers=None: (),
+        **_make_hotpath_stale_counter_namespace(),
     )
     scheduler._get_prepare_scan_order_requests = lambda: [
         SimpleNamespace(request_id="req-tail")
@@ -1398,8 +1638,16 @@ def test_hotpath_native_full_demotion_helper_gracefully_handles_layout_failure()
     committed: list[list[int]] = []
 
     class FakeManager:
+        def __init__(self):
+            for key, value in _make_hotpath_stale_counter_namespace().items():
+                setattr(self, key, value)
+
         def collect_hotpath_demotion_candidate_pairs(
-            self, request_ids_in_victim_order, *, target_pairs
+            self,
+            request_ids_in_victim_order,
+            *,
+            target_pairs,
+            request_historical_frontiers=None,
         ):
             return (
                 SimpleNamespace(
@@ -1409,8 +1657,15 @@ def test_hotpath_native_full_demotion_helper_gracefully_handles_layout_failure()
                 ),
             )
 
-        def commit_hotpath_native_full_pairs_to_base(self, pair_ids):
-            committed.append(list(pair_ids))
+        def filter_hotpath_demotion_candidates(
+            self, candidates, *, request_historical_frontiers=None
+        ):
+            return tuple(candidates)
+
+        def commit_hotpath_native_full_pairs_to_base(
+            self, candidates, *, request_historical_frontiers=None
+        ):
+            committed.append([candidate.pair_id for candidate in candidates])
             return 1, 1
 
     scheduler.kv_cache_manager = FakeManager()
@@ -1441,6 +1696,137 @@ def test_hotpath_native_full_demotion_helper_gracefully_handles_layout_failure()
     assert scheduler._hotpath_demotion_last_tensor_stride == "(8192, 1, 128)"
     assert scheduler._hotpath_demotion_last_block_stride_elems == 8192
     assert scheduler._hotpath_demotion_last_block_numel == 512
+
+
+def test_hotpath_native_full_demotion_prefilters_stale_candidates_and_keeps_valid_ones():
+    scheduler_mod = _load_scheduler_module()
+    scheduler = object.__new__(scheduler_mod.Scheduler)
+    scheduler._closed_loop_debug_enabled = True
+    _init_hotpath_demotion_debug_fields(scheduler)
+
+    callback_calls: list[tuple[list[int], list[int]]] = []
+    committed: list[list[int]] = []
+
+    stale_candidate = SimpleNamespace(
+        request_id="req-stale",
+        pair_id=31,
+        pair_gpu_block_id1=301,
+        pair_gpu_block_id2=302,
+    )
+    valid_candidate = SimpleNamespace(
+        request_id="req-valid",
+        pair_id=41,
+        pair_gpu_block_id1=401,
+        pair_gpu_block_id2=402,
+    )
+
+    class FakeManager:
+        def __init__(self):
+            for key, value in _make_hotpath_stale_counter_namespace().items():
+                setattr(self, key, value)
+
+        def collect_hotpath_demotion_candidate_pairs(
+            self,
+            request_ids_in_victim_order,
+            *,
+            target_pairs,
+            request_historical_frontiers=None,
+        ):
+            return (stale_candidate, valid_candidate)
+
+        def filter_hotpath_demotion_candidates(
+            self, candidates, *, request_historical_frontiers=None
+        ):
+            self.hotpath_demotion_stale_block_id_mismatch += 1
+            return (valid_candidate,)
+
+        def commit_hotpath_native_full_pairs_to_base(
+            self, candidates, *, request_historical_frontiers=None
+        ):
+            committed.append([candidate.pair_id for candidate in candidates])
+            return 1, 1
+
+    scheduler.kv_cache_manager = FakeManager()
+    scheduler._get_prepare_scan_order_requests = lambda: [
+        SimpleNamespace(request_id="req-stale"),
+        SimpleNamespace(request_id="req-valid"),
+    ]
+    scheduler._hotpath_native_full_demoter = (
+        lambda block_ids_a, block_ids_b: callback_calls.append(
+            (list(block_ids_a), list(block_ids_b))
+        )
+        or {"kernel1_time_ms": 1.0, "kernel2_time_ms": 1.0, "total_time_ms": 2.0}
+    )
+
+    assert (
+        scheduler._maybe_run_hotpath_native_full_demotion(
+            2,
+            request_historical_frontiers={"req-stale": 32, "req-valid": 32},
+        )
+        is True
+    )
+    assert callback_calls == [([401], [402])]
+    assert committed == [[41]]
+    assert scheduler._hotpath_demotion_last_failure_reason == "none"
+    assert scheduler._hotpath_demotion_last_demoted_pairs == 1
+
+
+def test_hotpath_native_full_demotion_all_stale_skips_worker_and_records_reason():
+    scheduler_mod = _load_scheduler_module()
+    scheduler = object.__new__(scheduler_mod.Scheduler)
+    scheduler._closed_loop_debug_enabled = True
+    _init_hotpath_demotion_debug_fields(scheduler)
+
+    callback_calls: list[tuple[list[int], list[int]]] = []
+
+    class FakeManager:
+        def __init__(self):
+            for key, value in _make_hotpath_stale_counter_namespace().items():
+                setattr(self, key, value)
+
+        def collect_hotpath_demotion_candidate_pairs(
+            self,
+            request_ids_in_victim_order,
+            *,
+            target_pairs,
+            request_historical_frontiers=None,
+        ):
+            return (
+                SimpleNamespace(
+                    request_id="req-stale",
+                    pair_id=51,
+                    pair_gpu_block_id1=501,
+                    pair_gpu_block_id2=502,
+                ),
+            )
+
+        def filter_hotpath_demotion_candidates(
+            self, candidates, *, request_historical_frontiers=None
+        ):
+            self.hotpath_demotion_stale_not_historical_prefix += 1
+            return ()
+
+    scheduler.kv_cache_manager = FakeManager()
+    scheduler._get_prepare_scan_order_requests = lambda: [
+        SimpleNamespace(request_id="req-stale")
+    ]
+    scheduler._hotpath_native_full_demoter = (
+        lambda block_ids_a, block_ids_b: callback_calls.append(
+            (list(block_ids_a), list(block_ids_b))
+        )
+        or {"kernel1_time_ms": 1.0, "kernel2_time_ms": 1.0, "total_time_ms": 2.0}
+    )
+
+    assert (
+        scheduler._maybe_run_hotpath_native_full_demotion(
+            2,
+            request_historical_frontiers={"req-stale": 16},
+        )
+        is True
+    )
+    assert callback_calls == []
+    assert scheduler._hotpath_demotion_last_failure_reason == "stale_candidates"
+    assert scheduler._hotpath_demotion_last_demoted_pairs == 0
 
 
 def test_cow_restore_inflight_base_pair_remains_base_ready():
@@ -1722,6 +2108,17 @@ def test_closed_loop_debug_summary_string_and_env(monkeypatch):
         free_demotion_victim_candidates_checked=37,
         free_demotion_retry_allocate_successes=38,
         free_demotion_retry_allocate_failures=39,
+        hotpath_demotion_skip_not_historical_prefix_pairs=59,
+        hotpath_demotion_skip_not_historical_prefix_reqs=60,
+        base_metadata_skip_not_historical_prefix_pairs=61,
+        base_metadata_unsafe_base_pairs_detected=62,
+        hotpath_demotion_stale_missing_request=63,
+        hotpath_demotion_stale_pair_not_found=64,
+        hotpath_demotion_stale_pair_not_native_full=65,
+        hotpath_demotion_stale_block_id_mismatch=66,
+        hotpath_demotion_stale_not_historical_prefix=67,
+        hotpath_demotion_stale_inflight_or_protected=68,
+        hotpath_demotion_stale_unknown=69,
     )
 
     summary = scheduler._format_closed_loop_debug_summary(
@@ -1786,6 +2183,17 @@ def test_closed_loop_debug_summary_string_and_env(monkeypatch):
     assert "hotpath_demotion_last_block_stride_elems=32" in summary
     assert "hotpath_demotion_last_block_numel=24" in summary
     assert "hotpath_demotion_last_block_inner_contiguous=True" in summary
+    assert "hotpath_demotion_skip_not_historical_prefix_pairs=59" in summary
+    assert "hotpath_demotion_skip_not_historical_prefix_reqs=60" in summary
+    assert "base_metadata_skip_not_historical_prefix_pairs=61" in summary
+    assert "base_metadata_unsafe_base_pairs_detected=62" in summary
+    assert "hotpath_demotion_stale_missing_request=63" in summary
+    assert "hotpath_demotion_stale_pair_not_found=64" in summary
+    assert "hotpath_demotion_stale_pair_not_native_full=65" in summary
+    assert "hotpath_demotion_stale_block_id_mismatch=66" in summary
+    assert "hotpath_demotion_stale_not_historical_prefix=67" in summary
+    assert "hotpath_demotion_stale_inflight_or_protected=68" in summary
+    assert "hotpath_demotion_stale_unknown=69" in summary
 
 
 def test_backup_store_debug_not_replaced_and_both_envs_can_enable(monkeypatch):
@@ -1869,6 +2277,17 @@ def test_backup_store_debug_not_replaced_and_both_envs_can_enable(monkeypatch):
         free_demotion_victim_candidates_checked=0,
         free_demotion_retry_allocate_successes=0,
         free_demotion_retry_allocate_failures=0,
+        hotpath_demotion_skip_not_historical_prefix_pairs=0,
+        hotpath_demotion_skip_not_historical_prefix_reqs=0,
+        base_metadata_skip_not_historical_prefix_pairs=0,
+        base_metadata_unsafe_base_pairs_detected=0,
+        hotpath_demotion_stale_missing_request=0,
+        hotpath_demotion_stale_pair_not_found=0,
+        hotpath_demotion_stale_pair_not_native_full=0,
+        hotpath_demotion_stale_block_id_mismatch=0,
+        hotpath_demotion_stale_not_historical_prefix=0,
+        hotpath_demotion_stale_inflight_or_protected=0,
+        hotpath_demotion_stale_unknown=0,
     )
     closed_loop_summary = scheduler._format_closed_loop_debug_summary(
         scheduled_requests_this_step=0,

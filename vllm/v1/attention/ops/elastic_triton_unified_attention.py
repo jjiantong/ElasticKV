@@ -66,6 +66,7 @@ def kernel_unified_attention_2d(
     block_tables_ptr,  # [num_seqs, max_num_blocks_per_seq]
     block_mode_table_ptr,  # [num_seqs, max_num_blocks_per_seq]
     base_slot_table_ptr,  # [num_seqs, max_num_blocks_per_seq]
+    has_base_seq_ptr,  # [num_seqs]
     seq_lens_ptr,  # [num_seqs]
     alibi_slopes_ptr,  # [num_query_heads]
     qq_bias_ptr,  # [num_query_tokens, num_query_tokens]
@@ -159,6 +160,7 @@ def kernel_unified_attention_2d(
     )
 
     block_table_offset = seq_idx * block_table_stride
+    seq_has_base = tl.load(has_base_seq_ptr + seq_idx).to(tl.int1)
 
     if not USE_SINKS:
         M = tl.full([BLOCK_M], float("-inf"), dtype=tl.float32)
@@ -247,12 +249,12 @@ def kernel_unified_attention_2d(
         ).to(tl.int64)
         block_mode = tl.load(
             block_mode_table_ptr + block_table_offset + logical_block_idx,
-            mask=tile_mask,
+            mask=tile_mask & seq_has_base,
             other=0,
         ).to(tl.int32)
         base_slot = tl.load(
             base_slot_table_ptr + block_table_offset + logical_block_idx,
-            mask=tile_mask,
+            mask=tile_mask & seq_has_base,
             other=0,
         ).to(tl.int64)
 
@@ -298,6 +300,7 @@ def kernel_unified_attention_2d(
             key_cache_byte_ptr + k_byte_offset,
             mask=dim_mask[:, None]
             & tile_mask[None, :]
+            & seq_has_base
             & (block_mode[None, :] == BASE_MODE),
             other=0,
         ).to(tl.uint16)
@@ -329,6 +332,7 @@ def kernel_unified_attention_2d(
             value_cache_byte_ptr + v_byte_offset,
             mask=dim_mask[None, :]
             & tile_mask[:, None]
+            & seq_has_base
             & (block_mode[:, None] == BASE_MODE),
             other=0,
         ).to(tl.uint16)
@@ -471,6 +475,7 @@ def kernel_unified_attention_3d(
     block_tables_ptr,  # [num_seqs, max_num_blocks_per_seq]
     block_mode_table_ptr,  # [num_seqs, max_num_blocks_per_seq]
     base_slot_table_ptr,  # [num_seqs, max_num_blocks_per_seq]
+    has_base_seq_ptr,  # [num_seqs]
     seq_lens_ptr,  # [num_seqs]
     alibi_slopes_ptr,  # [num_query_heads]
     qq_bias_ptr,  # [num_query_tokens, num_query_tokens]
@@ -570,6 +575,7 @@ def kernel_unified_attention_3d(
     )
 
     block_table_offset = seq_idx * block_table_stride
+    seq_has_base = tl.load(has_base_seq_ptr + seq_idx).to(tl.int1)
 
     if USE_SINKS:
         if segm_idx == 0:
@@ -656,12 +662,12 @@ def kernel_unified_attention_3d(
         ).to(tl.int64)
         block_mode = tl.load(
             block_mode_table_ptr + block_table_offset + logical_block_idx,
-            mask=tile_mask,
+            mask=tile_mask & seq_has_base,
             other=0,
         ).to(tl.int32)
         base_slot = tl.load(
             base_slot_table_ptr + block_table_offset + logical_block_idx,
-            mask=tile_mask,
+            mask=tile_mask & seq_has_base,
             other=0,
         ).to(tl.int64)
 
@@ -707,6 +713,7 @@ def kernel_unified_attention_3d(
             key_cache_byte_ptr + k_byte_offset,
             mask=dim_mask[:, None]
             & tile_mask[None, :]
+            & seq_has_base
             & (block_mode[None, :] == BASE_MODE),
             other=0,
         ).to(tl.uint16)
@@ -738,6 +745,7 @@ def kernel_unified_attention_3d(
             value_cache_byte_ptr + v_byte_offset,
             mask=dim_mask[None, :]
             & tile_mask[:, None]
+            & seq_has_base
             & (block_mode[:, None] == BASE_MODE),
             other=0,
         ).to(tl.uint16)
@@ -1003,6 +1011,7 @@ def elastic_unified_attention(
     block_table,
     block_mode_table,
     base_slot_table,
+    has_base_seq,
     softcap,
     q_descale,
     k_descale,
@@ -1025,6 +1034,7 @@ def elastic_unified_attention(
     assert q_descale is None, "Q scales not supported"
     assert block_mode_table is not None
     assert base_slot_table is not None
+    assert has_base_seq is not None
     if k.dtype not in (torch.float16, torch.bfloat16):
         raise NotImplementedError(
             "elastic_unified_attention only supports fp16/bf16 KV caches"
@@ -1117,6 +1127,7 @@ def elastic_unified_attention(
             block_tables_ptr=block_table,
             block_mode_table_ptr=block_mode_table,
             base_slot_table_ptr=base_slot_table,
+            has_base_seq_ptr=has_base_seq,
             seq_lens_ptr=seqused_k,
             alibi_slopes_ptr=alibi_slopes,
             qq_bias_ptr=qq_bias,
@@ -1180,6 +1191,7 @@ def elastic_unified_attention(
             block_tables_ptr=block_table,
             block_mode_table_ptr=block_mode_table,
             base_slot_table_ptr=base_slot_table,
+            has_base_seq_ptr=has_base_seq,
             seq_lens_ptr=seqused_k,
             alibi_slopes_ptr=alibi_slopes,
             qq_bias_ptr=qq_bias,

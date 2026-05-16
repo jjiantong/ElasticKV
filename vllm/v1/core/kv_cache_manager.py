@@ -4,7 +4,7 @@
 import itertools
 import os
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal, overload
 
@@ -49,6 +49,17 @@ def _elastic_backup_debug_interval_sec_from_env() -> float:
         return max(1.0, float(raw_value))
     except ValueError:
         return 60.0
+
+
+def _elastic_closed_loop_debug_enabled_from_env() -> bool:
+    return os.environ.get("ELASTICKV_CLOSED_LOOP_DEBUG", "") in {
+        "1",
+        "true",
+        "True",
+        "TRUE",
+        "yes",
+        "on",
+    }
 
 
 @dataclass
@@ -177,6 +188,9 @@ class KVCacheManager:
         self._elastic_transition_failed_event_count = 0
         self._backup_debug_enabled = _elastic_backup_debug_enabled_from_env()
         self._backup_debug_interval_sec = _elastic_backup_debug_interval_sec_from_env()
+        self._closed_loop_debug_enabled = (
+            _elastic_closed_loop_debug_enabled_from_env()
+        )
         self._last_backup_debug_log_at: float | None = None
         self._cpu_full_backup_block_events_total = 0
         self._cpu_full_backup_duplicate_events_total = 0
@@ -205,6 +219,17 @@ class KVCacheManager:
         self.restore_old_base_blocks_freed = 0
         self.restore_skipped_cpu_not_native_full = 0
         self.restore_skipped_no_gpu_blocks = 0
+        self.hotpath_demotion_skip_not_historical_prefix_pairs = 0
+        self.hotpath_demotion_skip_not_historical_prefix_reqs = 0
+        self.base_metadata_skip_not_historical_prefix_pairs = 0
+        self.base_metadata_unsafe_base_pairs_detected = 0
+        self.hotpath_demotion_stale_missing_request = 0
+        self.hotpath_demotion_stale_pair_not_found = 0
+        self.hotpath_demotion_stale_pair_not_native_full = 0
+        self.hotpath_demotion_stale_block_id_mismatch = 0
+        self.hotpath_demotion_stale_not_historical_prefix = 0
+        self.hotpath_demotion_stale_inflight_or_protected = 0
+        self.hotpath_demotion_stale_unknown = 0
         self._logical_block_canonical_group_index = next(
             (
                 i
@@ -213,6 +238,7 @@ class KVCacheManager:
             ),
             None,
         )
+        self._canonical_block_size = self._resolve_canonical_block_size()
         self.sync_existing_logical_blocks_calls = 0
         self.sync_scanned_blocks = 0
 
@@ -224,6 +250,32 @@ class KVCacheManager:
         self.empty_kv_cache_blocks = KVCacheBlocks(
             tuple(() for _ in range(self.num_kv_cache_groups))
         )
+
+    def _resolve_canonical_block_size(self) -> int:
+        canonical_group_index = self._logical_block_canonical_group_index
+        if canonical_group_index is None:
+            raise RuntimeError("ElasticKV requires a canonical KV cache group")
+
+        single_type_managers = getattr(self.coordinator, "single_type_managers", None)
+        if (
+            single_type_managers is not None
+            and canonical_group_index < len(single_type_managers)
+        ):
+            block_size = getattr(
+                single_type_managers[canonical_group_index], "block_size", None
+            )
+            if block_size is not None:
+                return int(block_size)
+
+        kv_cache_group = self.kv_cache_config.kv_cache_groups[canonical_group_index]
+        return int(kv_cache_group.kv_cache_spec.block_size)
+
+    def _get_canonical_block_size(self) -> int:
+        block_size = getattr(self, "_canonical_block_size", None)
+        if block_size is None:
+            block_size = self._resolve_canonical_block_size()
+            self._canonical_block_size = block_size
+        return int(block_size)
 
     def _safe_ratio(self, numerator: int, denominator: int) -> float:
         if denominator <= 0:
@@ -646,11 +698,54 @@ class KVCacheManager:
         self.logical_block_state_table.remove_request(request.request_id)
 
     def get_elastic_attention_request_metadata(
-        self, request_id: str
+        self,
+        request_id: str,
+        *,
+        historical_computed_frontier: int | None,
     ) -> ElasticAttentionRequestMetadata | None:
-        return self.logical_block_state_table.get_elastic_attention_request_metadata(
-            request_id
+        if historical_computed_frontier is None:
+            return None
+        block_size = self._get_canonical_block_size()
+        metadata = self.logical_block_state_table.get_elastic_attention_request_metadata(
+            request_id,
+            block_size=block_size,
+            historical_computed_frontier=historical_computed_frontier,
         )
+        request_entry = self.logical_block_state_table.get_request_entry(request_id)
+        if request_entry is None or request_entry.num_base_pairs == 0:
+            return metadata
+
+        base_pairs_in_metadata = (
+            set(metadata.base_pair_ids_in_req) if metadata is not None else set()
+        )
+        for pair_id in request_entry.pair_ids:
+            pair = self.logical_block_state_table.get_pair_by_id(pair_id)
+            if (
+                pair is None
+                or pair.representation != ElasticBlockRepresentation.BASE
+                or not self.logical_block_state_table._pair_is_complete(pair_id)
+            ):
+                continue
+            if pair.pair_id_in_req in base_pairs_in_metadata:
+                continue
+            if not self.logical_block_state_table._is_pair_within_historical_prefix(
+                pair,
+                block_size=block_size,
+                historical_computed_frontier=historical_computed_frontier,
+            ):
+                if self._closed_loop_debug_enabled:
+                    self.base_metadata_skip_not_historical_prefix_pairs += 1
+                    self.base_metadata_unsafe_base_pairs_detected += 1
+                logger.warning_once(
+                    "Skipping BASE attention metadata outside historical prefix: "
+                    "request_id=%s pair_id=%d pair_id_in_req=%d "
+                    "historical_computed_frontier=%d",
+                    request_id,
+                    pair.pair_id,
+                    pair.pair_id_in_req,
+                    historical_computed_frontier,
+                )
+        return metadata
 
     def get_request_readiness(self, request_id: str) -> ElasticRequestReadiness:
         return self.logical_block_state_table.get_request_readiness(request_id)
@@ -720,11 +815,22 @@ class KVCacheManager:
             num_tokens_main_model=num_tokens_main_model,
         )
 
-    def is_native_full_pair_demotable(self, pair_id: int) -> bool:
+    def is_native_full_pair_demotable(
+        self, pair_id: int, *, historical_computed_frontier: int | None = None
+    ) -> bool:
         pair = self.logical_block_state_table.get_pair_by_id(pair_id)
         if (
             pair is None
             or not self.logical_block_state_table._is_pair_native_full_demotable(pair)
+        ):
+            return False
+        block_size = self._get_canonical_block_size()
+        if historical_computed_frontier is None:
+            return False
+        if not self.logical_block_state_table._is_pair_within_historical_prefix(
+            pair,
+            block_size=block_size,
+            historical_computed_frontier=historical_computed_frontier,
         ):
             return False
         request_blocks = self._get_request_block_list(pair.request_id)
@@ -750,20 +856,50 @@ class KVCacheManager:
         request_ids_in_victim_order: Sequence[str],
         *,
         target_pairs: int,
+        request_historical_frontiers: Mapping[str, int] | None = None,
     ) -> tuple[HotpathNativeFullDemotionCandidate, ...]:
         if target_pairs <= 0:
             return ()
+        block_size = self._get_canonical_block_size()
         candidates: list[HotpathNativeFullDemotionCandidate] = []
         for request_id in request_ids_in_victim_order:
             request_entry = self.logical_block_state_table.get_request_entry(request_id)
             if request_entry is None:
                 continue
+            historical_computed_frontier = None
+            if request_historical_frontiers is not None:
+                historical_computed_frontier = request_historical_frontiers.get(
+                    request_id
+                )
+            if historical_computed_frontier is None:
+                if self._closed_loop_debug_enabled:
+                    self.hotpath_demotion_skip_not_historical_prefix_reqs += 1
+                continue
+            request_skipped_for_frontier = False
             for pair_id in request_entry.pair_ids:
                 if len(candidates) >= target_pairs:
                     return tuple(candidates)
-                if not self.is_native_full_pair_demotable(pair_id):
-                    continue
                 pair = self.logical_block_state_table.get_pair_by_id(pair_id)
+                if (
+                    pair is not None
+                    and self.logical_block_state_table._is_pair_native_full_demotable(pair)
+                    and not self.logical_block_state_table._is_pair_within_historical_prefix(
+                        pair,
+                        block_size=block_size,
+                        historical_computed_frontier=historical_computed_frontier,
+                    )
+                ):
+                    if self._closed_loop_debug_enabled:
+                        self.hotpath_demotion_skip_not_historical_prefix_pairs += 1
+                        if not request_skipped_for_frontier:
+                            self.hotpath_demotion_skip_not_historical_prefix_reqs += 1
+                            request_skipped_for_frontier = True
+                    continue
+                if not self.is_native_full_pair_demotable(
+                    pair_id,
+                    historical_computed_frontier=historical_computed_frontier,
+                ):
+                    continue
                 assert (
                     pair is not None
                     and pair.pair_gpu_block_id1 is not None
@@ -780,15 +916,119 @@ class KVCacheManager:
                 )
         return tuple(candidates)
 
+    def _record_hotpath_demotion_stale_reason(self, reason: str) -> None:
+        if not self._closed_loop_debug_enabled:
+            return
+        if reason == "missing_request":
+            self.hotpath_demotion_stale_missing_request += 1
+        elif reason == "pair_not_found":
+            self.hotpath_demotion_stale_pair_not_found += 1
+        elif reason == "pair_not_native_full":
+            self.hotpath_demotion_stale_pair_not_native_full += 1
+        elif reason == "block_id_mismatch":
+            self.hotpath_demotion_stale_block_id_mismatch += 1
+        elif reason == "not_historical_prefix":
+            self.hotpath_demotion_stale_not_historical_prefix += 1
+        elif reason == "inflight_or_protected":
+            self.hotpath_demotion_stale_inflight_or_protected += 1
+        else:
+            self.hotpath_demotion_stale_unknown += 1
+
+    def classify_hotpath_demotion_candidate_staleness(
+        self,
+        candidate: HotpathNativeFullDemotionCandidate,
+        *,
+        historical_computed_frontier: int | None,
+    ) -> str | None:
+        request_entry = self.logical_block_state_table.get_request_entry(
+            candidate.request_id
+        )
+        if request_entry is None:
+            return "missing_request"
+
+        pair = self.logical_block_state_table.get_pair_by_id(candidate.pair_id)
+        if pair is None or pair.request_id != candidate.request_id:
+            return "pair_not_found"
+        if pair.representation != ElasticBlockRepresentation.NATIVE_FULL:
+            return "pair_not_native_full"
+        if pair.in_flight or pair.keep_full:
+            return "inflight_or_protected"
+        if historical_computed_frontier is None:
+            return "not_historical_prefix"
+
+        block_size = self._get_canonical_block_size()
+        if not self.logical_block_state_table._is_pair_within_historical_prefix(
+            pair,
+            block_size=block_size,
+            historical_computed_frontier=historical_computed_frontier,
+        ):
+            return "not_historical_prefix"
+
+        request_blocks = self._get_request_block_list(candidate.request_id)
+        slot_idx_a = pair.pair_id_in_req * 2
+        slot_idx_b = slot_idx_a + 1
+        if slot_idx_b >= len(request_blocks):
+            return "block_id_mismatch"
+        block_a = request_blocks[slot_idx_a]
+        block_b = request_blocks[slot_idx_b]
+        if block_a.is_null or block_b.is_null:
+            return "block_id_mismatch"
+        if (
+            pair.pair_gpu_block_id1 != candidate.pair_gpu_block_id1
+            or pair.pair_gpu_block_id2 != candidate.pair_gpu_block_id2
+            or block_a.block_id != candidate.pair_gpu_block_id1
+            or block_b.block_id != candidate.pair_gpu_block_id2
+        ):
+            return "block_id_mismatch"
+        if block_a.ref_cnt != 1 or block_b.ref_cnt != 1:
+            return "inflight_or_protected"
+        return None
+
+    def filter_hotpath_demotion_candidates(
+        self,
+        candidates: Sequence[HotpathNativeFullDemotionCandidate],
+        *,
+        request_historical_frontiers: Mapping[str, int] | None = None,
+    ) -> tuple[HotpathNativeFullDemotionCandidate, ...]:
+        valid_candidates: list[HotpathNativeFullDemotionCandidate] = []
+        for candidate in candidates:
+            reason = self.classify_hotpath_demotion_candidate_staleness(
+                candidate,
+                historical_computed_frontier=(
+                    None
+                    if request_historical_frontiers is None
+                    else request_historical_frontiers.get(candidate.request_id)
+                ),
+            )
+            if reason is not None:
+                self._record_hotpath_demotion_stale_reason(reason)
+                continue
+            valid_candidates.append(candidate)
+        return tuple(valid_candidates)
+
     def commit_hotpath_native_full_pairs_to_base(
-        self, pair_ids: Sequence[int]
+        self,
+        candidates: Sequence[HotpathNativeFullDemotionCandidate],
+        *,
+        request_historical_frontiers: Mapping[str, int] | None = None,
     ) -> tuple[int, int]:
         demoted_pairs = 0
         freed_blocks = 0
-        for pair_id in pair_ids:
-            if not self.is_native_full_pair_demotable(pair_id):
-                continue
-            pair = self.logical_block_state_table.get_pair_by_id(pair_id)
+        for candidate in candidates:
+            reason = self.classify_hotpath_demotion_candidate_staleness(
+                candidate,
+                historical_computed_frontier=(
+                    None
+                    if request_historical_frontiers is None
+                    else request_historical_frontiers.get(candidate.request_id)
+                ),
+            )
+            if reason is not None:
+                raise RuntimeError(
+                    "Hotpath demotion candidate became stale after kernel "
+                    f"execution: pair_id={candidate.pair_id} reason={reason}"
+                )
+            pair = self.logical_block_state_table.get_pair_by_id(candidate.pair_id)
             assert pair is not None and pair.pair_gpu_block_id1 is not None
             request_blocks = self._get_request_block_list(pair.request_id)
             slot_idx_a = pair.pair_id_in_req * 2

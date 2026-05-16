@@ -635,7 +635,12 @@ class Scheduler(SchedulerInterface):
 
         return shortage_blocks
 
-    def _maybe_run_hotpath_native_full_demotion(self, shortage_blocks: int) -> bool:
+    def _maybe_run_hotpath_native_full_demotion(
+        self,
+        shortage_blocks: int,
+        *,
+        request_historical_frontiers: dict[str, int] | None = None,
+    ) -> bool:
         self._hotpath_demotion_last_shortage_blocks = shortage_blocks
         self._hotpath_demotion_last_target_pairs = 0
         self._hotpath_demotion_last_candidate_pairs = 0
@@ -661,6 +666,7 @@ class Scheduler(SchedulerInterface):
         candidates = self.kv_cache_manager.collect_hotpath_demotion_candidate_pairs(
             [request.request_id for request in candidate_requests],
             target_pairs=target_pairs,
+            request_historical_frontiers=request_historical_frontiers,
         )
         self._hotpath_demotion_last_candidate_pairs = len(candidates)
         if self._closed_loop_debug_enabled:
@@ -672,6 +678,14 @@ class Scheduler(SchedulerInterface):
                 self._hotpath_demotion_zero_candidate_steps += 1
             return True
 
+        valid_candidates = self.kv_cache_manager.filter_hotpath_demotion_candidates(
+            candidates,
+            request_historical_frontiers=request_historical_frontiers,
+        )
+        if not valid_candidates:
+            self._hotpath_demotion_last_failure_reason = "stale_candidates"
+            return True
+
         if self._hotpath_native_full_demoter is None:
             self._hotpath_demotion_last_failure_reason = "callback_unavailable"
             if self._closed_loop_debug_enabled:
@@ -680,8 +694,8 @@ class Scheduler(SchedulerInterface):
 
         try:
             metrics = self._hotpath_native_full_demoter(
-                [candidate.pair_gpu_block_id1 for candidate in candidates],
-                [candidate.pair_gpu_block_id2 for candidate in candidates],
+                [candidate.pair_gpu_block_id1 for candidate in valid_candidates],
+                [candidate.pair_gpu_block_id2 for candidate in valid_candidates],
             )
         except Exception as exc:
             self._hotpath_demotion_last_failure_reason = (
@@ -725,7 +739,8 @@ class Scheduler(SchedulerInterface):
 
         demoted_pairs, freed_blocks = (
             self.kv_cache_manager.commit_hotpath_native_full_pairs_to_base(
-                [candidate.pair_id for candidate in candidates]
+                valid_candidates,
+                request_historical_frontiers=request_historical_frontiers,
             )
         )
         self._hotpath_demotion_last_demoted_pairs = demoted_pairs
@@ -891,7 +906,18 @@ class Scheduler(SchedulerInterface):
             "hotpath_demotion_last_tensor_stride=%s "
             "hotpath_demotion_last_block_stride_elems=%d "
             "hotpath_demotion_last_block_numel=%d "
-            "hotpath_demotion_last_block_inner_contiguous=%s"
+            "hotpath_demotion_last_block_inner_contiguous=%s "
+            "hotpath_demotion_skip_not_historical_prefix_pairs=%d "
+            "hotpath_demotion_skip_not_historical_prefix_reqs=%d "
+            "base_metadata_skip_not_historical_prefix_pairs=%d "
+            "base_metadata_unsafe_base_pairs_detected=%d "
+            "hotpath_demotion_stale_missing_request=%d "
+            "hotpath_demotion_stale_pair_not_found=%d "
+            "hotpath_demotion_stale_pair_not_native_full=%d "
+            "hotpath_demotion_stale_block_id_mismatch=%d "
+            "hotpath_demotion_stale_not_historical_prefix=%d "
+            "hotpath_demotion_stale_inflight_or_protected=%d "
+            "hotpath_demotion_stale_unknown=%d"
         ) % (
             self._scheduler_steps,
             len(self.waiting),
@@ -968,6 +994,17 @@ class Scheduler(SchedulerInterface):
             self._hotpath_demotion_last_block_stride_elems,
             self._hotpath_demotion_last_block_numel,
             self._hotpath_demotion_last_block_inner_contiguous,
+            self.kv_cache_manager.hotpath_demotion_skip_not_historical_prefix_pairs,
+            self.kv_cache_manager.hotpath_demotion_skip_not_historical_prefix_reqs,
+            self.kv_cache_manager.base_metadata_skip_not_historical_prefix_pairs,
+            self.kv_cache_manager.base_metadata_unsafe_base_pairs_detected,
+            self.kv_cache_manager.hotpath_demotion_stale_missing_request,
+            self.kv_cache_manager.hotpath_demotion_stale_pair_not_found,
+            self.kv_cache_manager.hotpath_demotion_stale_pair_not_native_full,
+            self.kv_cache_manager.hotpath_demotion_stale_block_id_mismatch,
+            self.kv_cache_manager.hotpath_demotion_stale_not_historical_prefix,
+            self.kv_cache_manager.hotpath_demotion_stale_inflight_or_protected,
+            self.kv_cache_manager.hotpath_demotion_stale_unknown,
         )
 
     def _resolve_request_readiness(
@@ -1151,6 +1188,10 @@ class Scheduler(SchedulerInterface):
         elastic_transition_tasks: list[ElasticTransitionTaskIntent] = []
         elastic_restore_tasks: list[ElasticKVRestoreTaskIntent] = []
         scheduled_req_readiness: dict[str, ElasticRequestReadiness] = {}
+        historical_computed_frontiers = {
+            request.request_id: min(request.num_computed_tokens, self.max_model_len)
+            for request in self.running
+        }
         running_allocate_failures_this_step = 0
         waiting_allocate_failures_this_step = 0
 
@@ -1164,13 +1205,18 @@ class Scheduler(SchedulerInterface):
         native_preempt_count_before_schedule = self._native_preempt_count
         shortage_blocks = self._run_running_block_shortage_estimator()
         skip_waiting_admission = self._maybe_run_hotpath_native_full_demotion(
-            shortage_blocks
+            shortage_blocks,
+            request_historical_frontiers=historical_computed_frontiers,
         )
 
         # First, schedule the RUNNING requests.
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
             request = self.running[req_index]
+            historical_computed_frontiers.setdefault(
+                request.request_id,
+                min(request.num_computed_tokens, self.max_model_len),
+            )
 
             # do not schedule another step for the same request while it still has
             # output placeholders for PP.
@@ -1388,6 +1434,10 @@ class Scheduler(SchedulerInterface):
                     break
 
                 request = self.waiting.peek_request()
+                historical_computed_frontiers.setdefault(
+                    request.request_id,
+                    min(request.num_computed_tokens, self.max_model_len),
+                )
 
                 # KVTransfer: skip request if still waiting for remote kvs.
                 if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
@@ -1480,6 +1530,10 @@ class Scheduler(SchedulerInterface):
                     new_computed_blocks = self.kv_cache_manager.empty_kv_cache_blocks
                     num_new_local_computed_tokens = 0
                     num_computed_tokens = request.num_computed_tokens
+
+                historical_computed_frontiers[request.request_id] = min(
+                    num_computed_tokens, self.max_model_len
+                )
 
                 encoder_inputs_to_schedule = None
                 external_load_encoder_input = []
@@ -1732,7 +1786,10 @@ class Scheduler(SchedulerInterface):
             for req_id in num_scheduled_tokens
             if (
                 metadata := self.kv_cache_manager.get_elastic_attention_request_metadata(
-                    req_id
+                    req_id,
+                    historical_computed_frontier=historical_computed_frontiers.get(
+                        req_id, 0
+                    ),
                 )
             )
             is not None

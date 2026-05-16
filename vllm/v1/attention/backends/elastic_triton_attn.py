@@ -51,6 +51,12 @@ _DEBUG_COUNTER_NAMES = (
     "elastic_triton_base_ready_native_blocks",
     "elastic_triton_base_ready_base_blocks",
     "elastic_triton_unsupported_prefill_with_base",
+    "base_ready_non_decode_batches",
+    "base_ready_chunked_prefill_reqs",
+    "base_ready_mixed_decode_prefill_batches",
+    "base_ready_non_decode_kernel_calls",
+    "base_ready_non_decode_unsupported_cases",
+    "base_ready_non_decode_backend_violations",
     "elastic_triton_fallback_failures",
 )
 _DEBUG_COUNTERS = {name: 0 for name in _DEBUG_COUNTER_NAMES}
@@ -73,6 +79,20 @@ def get_elastic_triton_debug_counters() -> dict[str, int]:
 def reset_elastic_triton_debug_counters() -> None:
     for name in _DEBUG_COUNTER_NAMES:
         _DEBUG_COUNTERS[name] = 0
+
+
+def _classify_query_lens(
+    query_start_loc: torch.Tensor,
+) -> tuple[int, int, bool]:
+    """Return (num_decode_reqs, num_non_decode_reqs, is_mixed_batch)."""
+
+    if query_start_loc.numel() <= 1:
+        return 0, 0, False
+
+    query_lens = query_start_loc[1:] - query_start_loc[:-1]
+    decode_reqs = int(torch.count_nonzero(query_lens == 1).item())
+    non_decode_reqs = int(torch.count_nonzero(query_lens > 1).item())
+    return decode_reqs, non_decode_reqs, decode_reqs > 0 and non_decode_reqs > 0
 
 
 # constants
@@ -558,6 +578,7 @@ class ElasticTritonAttentionImpl(AttentionImpl):
         block_table = attn_metadata.block_table
         block_mode_table = attn_metadata.block_mode_table
         base_slot_table = attn_metadata.base_slot_table
+        has_base_seq = attn_metadata.has_base_seq
 
         seq_threshold_3D = attn_metadata.seq_threshold_3D
         num_par_softmax_segments = attn_metadata.num_par_softmax_segments
@@ -600,24 +621,43 @@ class ElasticTritonAttentionImpl(AttentionImpl):
             )
             return output
 
-        if max_seqlen_q != 1:
-            _bump_debug_counter("elastic_triton_unsupported_prefill_with_base")
+        if self.attn_type != AttentionType.DECODER:
+            _bump_debug_counter("base_ready_non_decode_unsupported_cases")
+            _bump_debug_counter("base_ready_non_decode_backend_violations")
+            _bump_debug_counter("elastic_triton_fallback_failures")
             raise NotImplementedError(
-                "ELASTIC_TRITON_ATTN base-ready path currently supports "
-                "decode-only."
+                "ELASTIC_TRITON_ATTN base-ready path currently supports only "
+                "decoder self-attention batches."
             )
         if self.kv_cache_dtype.startswith("fp8"):
+            if max_seqlen_q != 1:
+                _bump_debug_counter("base_ready_non_decode_unsupported_cases")
             _bump_debug_counter("elastic_triton_fallback_failures")
             raise NotImplementedError(
                 "ELASTIC_TRITON_ATTN base-ready path does not support fp8 "
                 "KV cache."
             )
-        if block_mode_table is None or base_slot_table is None:
+        if (
+            block_mode_table is None
+            or base_slot_table is None
+            or has_base_seq is None
+        ):
+            if max_seqlen_q != 1:
+                _bump_debug_counter("base_ready_non_decode_backend_violations")
             _bump_debug_counter("elastic_triton_fallback_failures")
             raise ValueError(
                 "ELASTIC_TRITON_ATTN base-ready path requires "
-                "block_mode_table/base_slot_table metadata."
+                "block_mode_table/base_slot_table/has_base_seq metadata."
             )
+
+        if max_seqlen_q != 1:
+            decode_reqs, non_decode_reqs, is_mixed_batch = _classify_query_lens(
+                cu_seqlens_q
+            )
+            _bump_debug_counter("base_ready_non_decode_batches")
+            _bump_debug_counter("base_ready_chunked_prefill_reqs", non_decode_reqs)
+            if is_mixed_batch:
+                _bump_debug_counter("base_ready_mixed_decode_prefill_batches")
 
         valid_blocks = int(torch.count_nonzero(block_table >= 0).item())
         base_blocks = int(torch.count_nonzero(block_mode_table == BASE).item())
@@ -629,6 +669,8 @@ class ElasticTritonAttentionImpl(AttentionImpl):
         )
 
         try:
+            if max_seqlen_q != 1:
+                _bump_debug_counter("base_ready_non_decode_kernel_calls")
             elastic_unified_attention(
                 q=query[:num_actual_tokens],
                 k=key_cache,
@@ -646,6 +688,7 @@ class ElasticTritonAttentionImpl(AttentionImpl):
                 block_table=block_table,
                 block_mode_table=block_mode_table,
                 base_slot_table=base_slot_table,
+                has_base_seq=has_base_seq,
                 softcap=self.logits_soft_cap,
                 q_descale=None,  # Not supported
                 k_descale=layer._k_scale.expand(descale_shape),
