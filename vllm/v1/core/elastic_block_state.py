@@ -127,11 +127,9 @@ class LogicalBlockStateTable:
         self.register_native_block_calls = 0
         self.registered_blocks = 0
         self.remove_request_calls = 0
-        self.pairs_created_total = 0
         self.complete_pairs_total = 0
         self.cpu_full_backup_blocks_recorded_total = 0
         self.cpu_native_full_pairs_total = 0
-        self.restore_candidates_added_total = 0
         self._complete_pair_ids_current: set[int] = set()
         self._complete_pair_ids_ever: set[int] = set()
 
@@ -163,7 +161,6 @@ class LogicalBlockStateTable:
             pair_id_in_req=pair_id_in_req,
         )
         self.next_pair_id += 1
-        self.pairs_created_total += 1
         self.pairs_by_id[pair_entry.pair_id] = pair_entry
         self.request_pair_to_id[pair_key] = pair_entry.pair_id
         request_entry = self._get_or_create_request_entry(request_id)
@@ -355,9 +352,6 @@ class LogicalBlockStateTable:
         request_entry = self.requests.get(request_id)
         if request_entry is None:
             return
-        previous_restore_candidate_pair_ids = set(
-            request_entry.restore_candidate_pair_ids
-        )
         request_entry.num_native_full_pairs = 0
         request_entry.num_elastic_full_pairs = 0
         request_entry.num_base_pairs = 0
@@ -400,10 +394,6 @@ class LogicalBlockStateTable:
             self.restore_candidate_request_ids.add(request_id)
         else:
             self.restore_candidate_request_ids.discard(request_id)
-        self.restore_candidates_added_total += len(
-            request_entry.restore_candidate_pair_ids
-            - previous_restore_candidate_pair_ids
-        )
 
     def register_native_block(
         self,
@@ -921,14 +911,11 @@ class LogicalBlockStateTable:
         stats = self.stats()
         return {
             "logical_blocks_registered_total": self.registered_blocks,
-            "pairs_created_total": self.pairs_created_total,
             "complete_pairs_total": self.complete_pairs_total,
             "cpu_full_backup_blocks_recorded_total": (
                 self.cpu_full_backup_blocks_recorded_total
             ),
             "cpu_native_full_pairs_total": self.cpu_native_full_pairs_total,
-            "restore_candidates_added_total": self.restore_candidates_added_total,
-            "restore_candidate_requests": len(self.restore_candidate_request_ids),
         }
 
     def stats(self) -> LogicalBlockStateTableStats:

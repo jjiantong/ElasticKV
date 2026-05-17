@@ -72,14 +72,7 @@ class ElasticHotpathDemotionMetrics:
     demoted_pairs: int
     kernel1_time_ms: float
     kernel2_time_ms: float
-    total_time_ms: float
     success: bool = True
-    failure_reason: str | None = None
-    tensor_shape: str | None = None
-    tensor_stride: str | None = None
-    block_stride_elems: int | None = None
-    block_numel: int | None = None
-    block_inner_contiguous: bool | None = None
 
 
 @dataclass
@@ -488,23 +481,11 @@ class ElasticTransitionEngine:
         block_numel: int | None = None,
         block_inner_contiguous: bool | None = None,
     ) -> ElasticHotpathDemotionMetrics:
-        tensor_shape = None
-        tensor_stride = None
-        if tensor is not None:
-            tensor_shape = str(tuple(tensor.shape))
-            tensor_stride = str(tuple(tensor.stride()))
         metrics = ElasticHotpathDemotionMetrics(
             demoted_pairs=0,
             kernel1_time_ms=0.0,
             kernel2_time_ms=0.0,
-            total_time_ms=0.0,
             success=False,
-            failure_reason=failure_reason,
-            tensor_shape=tensor_shape,
-            tensor_stride=tensor_stride,
-            block_stride_elems=block_stride_elems,
-            block_numel=block_numel,
-            block_inner_contiguous=block_inner_contiguous,
         )
         if not self._hotpath_layout_warning_emitted and tensor is not None:
             block0 = tensor[0] if tensor.ndim > 0 else None
@@ -620,7 +601,6 @@ class ElasticTransitionEngine:
                 demoted_pairs=0,
                 kernel1_time_ms=0.0,
                 kernel2_time_ms=0.0,
-                total_time_ms=0.0,
             )
         if not block_tensors:
             return self._make_hotpath_failure_metrics(
@@ -707,7 +687,6 @@ class ElasticTransitionEngine:
             demoted_pairs=num_pairs,
             kernel1_time_ms=float(kernel1_start.elapsed_time(kernel1_end)),
             kernel2_time_ms=float(kernel2_start.elapsed_time(kernel2_end)),
-            total_time_ms=float(total_start.elapsed_time(total_end)),
             success=True,
         )
 

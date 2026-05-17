@@ -192,22 +192,12 @@ class KVCacheManager:
             _elastic_closed_loop_debug_enabled_from_env()
         )
         self._last_backup_debug_log_at: float | None = None
-        self._cpu_full_backup_block_events_total = 0
-        self._cpu_full_backup_duplicate_events_total = 0
         self._cpu_full_backup_mismatch_events_total = 0
-        self._elastic_transition_events_applied_total = 0
         self._pending_restore_targets: dict[tuple[str, int], tuple[KVCacheBlock, KVCacheBlock]] = {}
-        self.free_demotion_attempts = 0
         self.free_demotion_successes = 0
         self.free_demoted_pairs = 0
         self.free_demoted_blocks = 0
         self.allocate_slots_failures_total = 0
-        self.elastic_demotion_hook_calls = 0
-        self.free_demotion_no_demotable_victim = 0
-        self.free_demotion_no_elastic_full_pairs = 0
-        self.free_demotion_victim_candidates_checked = 0
-        self.free_demotion_retry_allocate_successes = 0
-        self.free_demotion_retry_allocate_failures = 0
         self.restore_candidates_checked = 0
         self.restore_intents_emitted = 0
         self.restore_load_tasks_submitted = 0
@@ -219,17 +209,7 @@ class KVCacheManager:
         self.restore_old_base_blocks_freed = 0
         self.restore_skipped_cpu_not_native_full = 0
         self.restore_skipped_no_gpu_blocks = 0
-        self.hotpath_demotion_skip_not_historical_prefix_pairs = 0
-        self.hotpath_demotion_skip_not_historical_prefix_reqs = 0
-        self.base_metadata_skip_not_historical_prefix_pairs = 0
         self.base_metadata_unsafe_base_pairs_detected = 0
-        self.hotpath_demotion_stale_missing_request = 0
-        self.hotpath_demotion_stale_pair_not_found = 0
-        self.hotpath_demotion_stale_pair_not_native_full = 0
-        self.hotpath_demotion_stale_block_id_mismatch = 0
-        self.hotpath_demotion_stale_not_historical_prefix = 0
-        self.hotpath_demotion_stale_inflight_or_protected = 0
-        self.hotpath_demotion_stale_unknown = 0
         self._logical_block_canonical_group_index = next(
             (
                 i
@@ -288,17 +268,12 @@ class KVCacheManager:
         complete_pairs_total = snapshot["complete_pairs_total"]
         cpu_native_full_pairs_total = snapshot["cpu_native_full_pairs_total"]
         return (
-            "[ElasticKV][BackupStoreDebug][control] "
+            "[ElasticKV][BackupStoreDebug] "
             f"logical_blocks_registered={logical_blocks_registered_total} "
-            f"pairs_created={snapshot['pairs_created_total']} "
             f"complete_pairs={complete_pairs_total} "
-            f"cpu_full_backup_block_events={self._cpu_full_backup_block_events_total} "
             f"cpu_full_backup_blocks_recorded={snapshot['cpu_full_backup_blocks_recorded_total']} "
-            f"cpu_full_backup_duplicate_events={self._cpu_full_backup_duplicate_events_total} "
             f"cpu_full_backup_mismatch_events={self._cpu_full_backup_mismatch_events_total} "
             f"cpu_native_full_pairs={cpu_native_full_pairs_total} "
-            f"transition_events_applied={self._elastic_transition_events_applied_total} "
-            f"restore_candidates_added={snapshot['restore_candidates_added_total']} "
             f"cpu_backup_block_ratio={self._safe_ratio(snapshot['cpu_full_backup_blocks_recorded_total'], logical_blocks_registered_total):.3f} "
             f"cpu_native_pair_ratio={self._safe_ratio(cpu_native_full_pairs_total, complete_pairs_total):.3f}"
         )
@@ -734,7 +709,6 @@ class KVCacheManager:
                 historical_computed_frontier=historical_computed_frontier,
             ):
                 if self._closed_loop_debug_enabled:
-                    self.base_metadata_skip_not_historical_prefix_pairs += 1
                     self.base_metadata_unsafe_base_pairs_detected += 1
                 logger.warning_once(
                     "Skipping BASE attention metadata outside historical prefix: "
@@ -872,10 +846,7 @@ class KVCacheManager:
                     request_id
                 )
             if historical_computed_frontier is None:
-                if self._closed_loop_debug_enabled:
-                    self.hotpath_demotion_skip_not_historical_prefix_reqs += 1
                 continue
-            request_skipped_for_frontier = False
             for pair_id in request_entry.pair_ids:
                 if len(candidates) >= target_pairs:
                     return tuple(candidates)
@@ -889,11 +860,6 @@ class KVCacheManager:
                         historical_computed_frontier=historical_computed_frontier,
                     )
                 ):
-                    if self._closed_loop_debug_enabled:
-                        self.hotpath_demotion_skip_not_historical_prefix_pairs += 1
-                        if not request_skipped_for_frontier:
-                            self.hotpath_demotion_skip_not_historical_prefix_reqs += 1
-                            request_skipped_for_frontier = True
                     continue
                 if not self.is_native_full_pair_demotable(
                     pair_id,
@@ -915,24 +881,6 @@ class KVCacheManager:
                     )
                 )
         return tuple(candidates)
-
-    def _record_hotpath_demotion_stale_reason(self, reason: str) -> None:
-        if not self._closed_loop_debug_enabled:
-            return
-        if reason == "missing_request":
-            self.hotpath_demotion_stale_missing_request += 1
-        elif reason == "pair_not_found":
-            self.hotpath_demotion_stale_pair_not_found += 1
-        elif reason == "pair_not_native_full":
-            self.hotpath_demotion_stale_pair_not_native_full += 1
-        elif reason == "block_id_mismatch":
-            self.hotpath_demotion_stale_block_id_mismatch += 1
-        elif reason == "not_historical_prefix":
-            self.hotpath_demotion_stale_not_historical_prefix += 1
-        elif reason == "inflight_or_protected":
-            self.hotpath_demotion_stale_inflight_or_protected += 1
-        else:
-            self.hotpath_demotion_stale_unknown += 1
 
     def classify_hotpath_demotion_candidate_staleness(
         self,
@@ -1001,7 +949,6 @@ class KVCacheManager:
                 ),
             )
             if reason is not None:
-                self._record_hotpath_demotion_stale_reason(reason)
                 continue
             valid_candidates.append(candidate)
         return tuple(valid_candidates)
@@ -1049,7 +996,6 @@ class KVCacheManager:
         return demoted_pairs, freed_blocks
 
     def free_demote_pair(self, pair_id: int) -> int:
-        self.free_demotion_attempts += 1
         pair = self.logical_block_state_table.get_pair_by_id(pair_id)
         if pair is None or not self.logical_block_state_table._is_pair_demotable(pair):
             return 0
@@ -1128,7 +1074,6 @@ class KVCacheManager:
         self, events: Sequence[ElasticKVBackupCompletedEvent]
     ) -> None:
         for event in events:
-            self._cpu_full_backup_block_events_total += 1
             try:
                 status = self.logical_block_state_table.mark_cpu_full_backup_completed(
                     request_id=event.request_id,
@@ -1159,16 +1104,14 @@ class KVCacheManager:
                             event.request_id,
                             event.logical_block_id_in_req,
                             event.native_block_id,
-                        )
+                )
                 continue
             if status == "duplicate_idempotent":
-                self._cpu_full_backup_duplicate_events_total += 1
                 continue
         self._maybe_log_backup_debug_summary()
 
     def apply_elastic_transition_events(self, events: Sequence[object]) -> None:
         for event in events:
-            self._elastic_transition_events_applied_total += 1
             try:
                 status = self.logical_block_state_table.apply_transition_completion(event)
             except ValueError as exc:

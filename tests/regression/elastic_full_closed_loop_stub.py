@@ -387,45 +387,40 @@ def _make_table_with_three_blocks(state_mod):
 
 def _init_hotpath_demotion_debug_fields(scheduler) -> None:
     scheduler._hotpath_demotion_attempt_steps = 0
-    scheduler._hotpath_demotion_shortage_blocks_sum = 0
-    scheduler._hotpath_demotion_target_pairs_sum = 0
-    scheduler._hotpath_demotion_candidate_pairs_sum = 0
     scheduler._hotpath_demotion_demoted_pairs_sum = 0
     scheduler._hotpath_demotion_freed_blocks_sum = 0
-    scheduler._hotpath_demotion_full_cover_steps = 0
-    scheduler._hotpath_demotion_partial_cover_steps = 0
-    scheduler._hotpath_demotion_zero_candidate_steps = 0
     scheduler._hotpath_demotion_failed_steps = 0
     scheduler._hotpath_demotion_kernel1_time_ms = 0.0
     scheduler._hotpath_demotion_kernel2_time_ms = 0.0
-    scheduler._hotpath_demotion_total_time_ms = 0.0
-    scheduler._hotpath_demotion_last_shortage_blocks = 0
-    scheduler._hotpath_demotion_last_target_pairs = 0
-    scheduler._hotpath_demotion_last_candidate_pairs = 0
-    scheduler._hotpath_demotion_last_demoted_pairs = 0
-    scheduler._hotpath_demotion_last_freed_blocks = 0
-    scheduler._hotpath_demotion_last_failure_reason = "none"
-    scheduler._hotpath_demotion_last_tensor_shape = "none"
-    scheduler._hotpath_demotion_last_tensor_stride = "none"
-    scheduler._hotpath_demotion_last_block_stride_elems = -1
-    scheduler._hotpath_demotion_last_block_numel = -1
-    scheduler._hotpath_demotion_last_block_inner_contiguous = "unknown"
+
+
+def _init_run_summary_fields(scheduler) -> None:
+    scheduler._run_summary_prev_busy = False
+    scheduler._run_summary_seen_activity = False
+    scheduler._run_summary_scheduler_steps = 0
+    scheduler._run_summary_shortage_estimator_steps = 0
+    scheduler._run_summary_shortage_estimator_predicted_pressure_steps = 0
+    scheduler._run_summary_shortage_estimator_positive_shortage_blocks_sum = 0
+    scheduler._run_summary_shortage_estimator_total_time_ms = 0.0
+    scheduler._run_summary_hotpath_demotion_freed_blocks_sum = 0
+    scheduler._run_summary_hotpath_demotion_kernel1_time_ms = 0.0
+    scheduler._run_summary_hotpath_demotion_kernel2_time_ms = 0.0
+    scheduler._run_summary_exact_ready_steps = 0
+    scheduler._run_summary_base_ready_steps = 0
+
+
+def _parse_summary_fields(summary: str) -> dict[str, str]:
+    fields: dict[str, str] = {}
+    for token in summary.split():
+        if "=" not in token:
+            continue
+        key, value = token.split("=", 1)
+        fields[key] = value
+    return fields
 
 
 def _make_hotpath_stale_counter_namespace():
-    return dict(
-        hotpath_demotion_skip_not_historical_prefix_pairs=0,
-        hotpath_demotion_skip_not_historical_prefix_reqs=0,
-        base_metadata_skip_not_historical_prefix_pairs=0,
-        base_metadata_unsafe_base_pairs_detected=0,
-        hotpath_demotion_stale_missing_request=0,
-        hotpath_demotion_stale_pair_not_found=0,
-        hotpath_demotion_stale_pair_not_native_full=0,
-        hotpath_demotion_stale_block_id_mismatch=0,
-        hotpath_demotion_stale_not_historical_prefix=0,
-        hotpath_demotion_stale_inflight_or_protected=0,
-        hotpath_demotion_stale_unknown=0,
-    )
+    return dict(base_metadata_unsafe_base_pairs_detected=0)
 
 
 def test_incomplete_tail_readiness_and_metadata():
@@ -694,7 +689,6 @@ def test_manager_free_demotion_and_restore_cow():
     manager.coordinator = FakeCoordinator()
     manager._logical_block_canonical_group_index = 0
     manager._pending_restore_targets = {}
-    manager.free_demotion_attempts = 0
     manager.free_demotion_successes = 0
     manager.free_demoted_pairs = 0
     manager.free_demoted_blocks = 0
@@ -799,17 +793,7 @@ def test_hotpath_demotion_and_base_metadata_require_historical_prefix():
     manager.coordinator = FakeCoordinator()
     manager._canonical_block_size = 16
     manager._closed_loop_debug_enabled = True
-    manager.hotpath_demotion_skip_not_historical_prefix_pairs = 0
-    manager.hotpath_demotion_skip_not_historical_prefix_reqs = 0
-    manager.base_metadata_skip_not_historical_prefix_pairs = 0
     manager.base_metadata_unsafe_base_pairs_detected = 0
-    manager.hotpath_demotion_stale_missing_request = 0
-    manager.hotpath_demotion_stale_pair_not_found = 0
-    manager.hotpath_demotion_stale_pair_not_native_full = 0
-    manager.hotpath_demotion_stale_block_id_mismatch = 0
-    manager.hotpath_demotion_stale_not_historical_prefix = 0
-    manager.hotpath_demotion_stale_inflight_or_protected = 0
-    manager.hotpath_demotion_stale_unknown = 0
     manager._logical_block_canonical_group_index = 0
 
     pair0 = table.get_pair_by_request_pair_id_in_req("req-chunked", 0)
@@ -822,8 +806,6 @@ def test_hotpath_demotion_and_base_metadata_require_historical_prefix():
         request_historical_frontiers={"req-chunked": 48},
     )
     assert [candidate.pair_id for candidate in candidates] == [pair0.pair_id]
-    assert manager.hotpath_demotion_skip_not_historical_prefix_pairs == 1
-    assert manager.hotpath_demotion_skip_not_historical_prefix_reqs == 1
 
     pair0.representation = state_mod.ElasticBlockRepresentation.BASE
     pair0.pair_gpu_block_id2 = None
@@ -837,7 +819,6 @@ def test_hotpath_demotion_and_base_metadata_require_historical_prefix():
     assert metadata is not None
     assert metadata.base_pair_ids_in_req == (0,)
     assert metadata.base_pair_block_ids == (11,)
-    assert manager.base_metadata_skip_not_historical_prefix_pairs == 1
     assert manager.base_metadata_unsafe_base_pairs_detected == 1
 
     pair0.representation = state_mod.ElasticBlockRepresentation.NATIVE_FULL
@@ -893,17 +874,7 @@ def test_metadata_block_size_comes_from_single_type_manager_not_coordinator_attr
     manager.coordinator = FakeNoPrefixCoordinator()
     manager._logical_block_canonical_group_index = 0
     manager._closed_loop_debug_enabled = True
-    manager.base_metadata_skip_not_historical_prefix_pairs = 0
     manager.base_metadata_unsafe_base_pairs_detected = 0
-    manager.hotpath_demotion_skip_not_historical_prefix_pairs = 0
-    manager.hotpath_demotion_skip_not_historical_prefix_reqs = 0
-    manager.hotpath_demotion_stale_missing_request = 0
-    manager.hotpath_demotion_stale_pair_not_found = 0
-    manager.hotpath_demotion_stale_pair_not_native_full = 0
-    manager.hotpath_demotion_stale_block_id_mismatch = 0
-    manager.hotpath_demotion_stale_not_historical_prefix = 0
-    manager.hotpath_demotion_stale_inflight_or_protected = 0
-    manager.hotpath_demotion_stale_unknown = 0
 
     metadata = manager.get_elastic_attention_request_metadata(
         "req-noprefix", historical_computed_frontier=32
@@ -911,7 +882,6 @@ def test_metadata_block_size_comes_from_single_type_manager_not_coordinator_attr
     assert metadata is not None
     assert metadata.base_pair_ids_in_req == (0,)
     assert metadata.base_pair_block_ids == (31,)
-    assert manager.base_metadata_skip_not_historical_prefix_pairs == 1
     assert manager.base_metadata_unsafe_base_pairs_detected == 1
 
 
@@ -974,8 +944,6 @@ def test_scheduler_needs_elastic_decision_demotes_to_base():
     scheduler.kv_cache_manager = FakeManager()
     scheduler._elastic_backend_enabled = True
     scheduler._base_ready_requests_detected = 0
-    scheduler._needs_elastic_decision_requests = 0
-    scheduler._unavailable_requests = 0
 
     readiness = scheduler._resolve_request_readiness(
         SimpleNamespace(request_id="req-sched"),
@@ -983,7 +951,6 @@ def test_scheduler_needs_elastic_decision_demotes_to_base():
     )
     assert readiness == state_mod.ElasticRequestReadiness.BASE_READY
     assert table.get_request_readiness("req-sched") == state_mod.ElasticRequestReadiness.BASE_READY
-    assert scheduler._needs_elastic_decision_requests == 1
     assert scheduler._base_ready_requests_detected == 1
 
 
@@ -1038,18 +1005,13 @@ def test_scheduler_bypasses_readiness_for_request_without_metadata():
     scheduler.kv_cache_manager = FakeManager()
     scheduler._elastic_backend_enabled = True
     scheduler._base_ready_requests_detected = 0
-    scheduler._needs_elastic_decision_requests = 0
-    scheduler._unavailable_requests = 0
-    scheduler._skipped_due_to_readiness = 0
-    scheduler._skipped_due_to_backend_guard = 0
-    scheduler._skipped_due_to_inflight = 0
 
     readiness = scheduler._resolve_request_readiness(
         SimpleNamespace(request_id="req-new"),
         [],
     )
     assert readiness == state_mod.ElasticRequestReadiness.EXACT_READY
-    assert scheduler._skipped_due_to_readiness == 0
+    assert scheduler._base_ready_requests_detected == 0
 
 
 def test_scheduler_allocate_fail_tries_demotion_before_preempt():
@@ -1087,12 +1049,6 @@ def test_scheduler_allocate_fail_tries_demotion_before_preempt():
         def __init__(self):
             self.logical_block_state_table = table
             self.allocate_calls = 1
-            self.elastic_demotion_hook_calls = 0
-            self.free_demotion_victim_candidates_checked = 0
-            self.free_demotion_retry_allocate_successes = 0
-            self.free_demotion_retry_allocate_failures = 0
-            self.free_demotion_no_demotable_victim = 0
-            self.free_demotion_no_elastic_full_pairs = 0
 
         def free_demote_pair(self, pair_id: int) -> int:
             pair = table.get_pair_by_id(pair_id)
@@ -1131,7 +1087,6 @@ def test_scheduler_allocate_fail_tries_demotion_before_preempt():
     assert retry_blocks is not None
     assert scheduler._elastic_preempt_avoided_count == 1
     assert scheduler._free_demotion_before_preempt_success_count == 1
-    assert scheduler.kv_cache_manager.free_demotion_no_elastic_full_pairs == 0
     assert table.get_request_readiness("victim") == state_mod.ElasticRequestReadiness.BASE_READY
 
 
@@ -1184,33 +1139,9 @@ def test_running_shortage_estimator_fast_guard_is_side_effect_free():
     scheduler.num_lookahead_tokens = 0
     scheduler.kv_cache_manager = FakeManager()
     scheduler._shortage_estimator_steps = 0
-    scheduler._shortage_estimator_guard_skipped = 0
-    scheduler._shortage_estimator_detailed_steps = 0
     scheduler._shortage_estimator_predicted_pressure_steps = 0
     scheduler._shortage_estimator_positive_shortage_blocks_sum = 0
-    scheduler._shortage_estimator_positive_shortage_blocks_max = 0
-    scheduler._shortage_estimator_shortage_hist_1 = 0
-    scheduler._shortage_estimator_shortage_hist_2_4 = 0
-    scheduler._shortage_estimator_shortage_hist_5_8 = 0
-    scheduler._shortage_estimator_shortage_hist_9_16 = 0
-    scheduler._shortage_estimator_shortage_hist_17_32 = 0
-    scheduler._shortage_estimator_shortage_hist_gt_32 = 0
     scheduler._shortage_estimator_total_time_ms = 0.0
-    scheduler._shortage_estimator_last_free_blocks_before = 0
-    scheduler._shortage_estimator_last_safe_upper_bound = 0
-    scheduler._shortage_estimator_last_candidate_running_reqs = 0
-    scheduler._shortage_estimator_last_candidate_running_tokens = 0
-    scheduler._shortage_estimator_last_required_new_blocks = 0
-    scheduler._shortage_estimator_last_shortage_blocks = 0
-    scheduler._shortage_estimator_last_guard_skipped = False
-    scheduler._shortage_estimator_last_actual_running_allocate_failures_this_step = 0
-    scheduler._shortage_estimator_last_actual_waiting_allocate_failures_this_step = 0
-    scheduler._shortage_estimator_eval_steps = 0
-    scheduler._shortage_estimator_actual_running_pressure_steps = 0
-    scheduler._shortage_estimator_true_positive_steps = 0
-    scheduler._shortage_estimator_false_positive_steps = 0
-    scheduler._shortage_estimator_false_negative_steps = 0
-    scheduler._shortage_estimator_guard_skipped_but_running_pressure_steps = 0
 
     shortage = scheduler._run_running_block_shortage_estimator()
 
@@ -1218,19 +1149,12 @@ def test_running_shortage_estimator_fast_guard_is_side_effect_free():
     assert scheduler.kv_cache_manager.calls == []
     assert request.num_computed_tokens == 8
     assert scheduler.running == [request]
-    assert scheduler._shortage_estimator_last_free_blocks_before == 32
-    assert scheduler._shortage_estimator_last_safe_upper_bound == 4
-    assert scheduler._shortage_estimator_last_candidate_running_reqs == 0
-    assert scheduler._shortage_estimator_last_required_new_blocks == 0
-    assert scheduler._shortage_estimator_last_shortage_blocks == 0
     assert scheduler._shortage_estimator_steps == 0
     assert scheduler._shortage_estimator_total_time_ms == 0.0
     assert scheduler._shortage_estimator_positive_shortage_blocks_sum == 0
-    assert scheduler._shortage_estimator_positive_shortage_blocks_max == 0
-    assert scheduler._shortage_estimator_shortage_hist_1 == 0
 
 
-def test_running_shortage_estimator_detailed_path_tracks_shortage_without_side_effects():
+def test_running_shortage_estimator_tracks_run_summary_counters_without_side_effects():
     scheduler_mod = _load_scheduler_module()
 
     req_a = SimpleNamespace(
@@ -1282,33 +1206,13 @@ def test_running_shortage_estimator_detailed_path_tracks_shortage_without_side_e
     scheduler.num_lookahead_tokens = 0
     scheduler.kv_cache_manager = FakeManager()
     scheduler._shortage_estimator_steps = 0
-    scheduler._shortage_estimator_guard_skipped = 0
-    scheduler._shortage_estimator_detailed_steps = 0
     scheduler._shortage_estimator_predicted_pressure_steps = 0
     scheduler._shortage_estimator_positive_shortage_blocks_sum = 0
-    scheduler._shortage_estimator_positive_shortage_blocks_max = 0
-    scheduler._shortage_estimator_shortage_hist_1 = 0
-    scheduler._shortage_estimator_shortage_hist_2_4 = 0
-    scheduler._shortage_estimator_shortage_hist_5_8 = 0
-    scheduler._shortage_estimator_shortage_hist_9_16 = 0
-    scheduler._shortage_estimator_shortage_hist_17_32 = 0
-    scheduler._shortage_estimator_shortage_hist_gt_32 = 0
     scheduler._shortage_estimator_total_time_ms = 0.0
-    scheduler._shortage_estimator_last_free_blocks_before = 0
-    scheduler._shortage_estimator_last_safe_upper_bound = 0
-    scheduler._shortage_estimator_last_candidate_running_reqs = 0
-    scheduler._shortage_estimator_last_candidate_running_tokens = 0
-    scheduler._shortage_estimator_last_required_new_blocks = 0
-    scheduler._shortage_estimator_last_shortage_blocks = 0
-    scheduler._shortage_estimator_last_guard_skipped = False
-    scheduler._shortage_estimator_last_actual_running_allocate_failures_this_step = 0
-    scheduler._shortage_estimator_last_actual_waiting_allocate_failures_this_step = 0
-    scheduler._shortage_estimator_eval_steps = 0
-    scheduler._shortage_estimator_actual_running_pressure_steps = 0
-    scheduler._shortage_estimator_true_positive_steps = 0
-    scheduler._shortage_estimator_false_positive_steps = 0
-    scheduler._shortage_estimator_false_negative_steps = 0
-    scheduler._shortage_estimator_guard_skipped_but_running_pressure_steps = 0
+    scheduler._run_summary_shortage_estimator_steps = 0
+    scheduler._run_summary_shortage_estimator_predicted_pressure_steps = 0
+    scheduler._run_summary_shortage_estimator_positive_shortage_blocks_sum = 0
+    scheduler._run_summary_shortage_estimator_total_time_ms = 0.0
 
     free_blocks_before = scheduler.kv_cache_manager.get_num_free_blocks()
     running_len_before = len(scheduler.running)
@@ -1328,173 +1232,13 @@ def test_running_shortage_estimator_detailed_path_tracks_shortage_without_side_e
     assert len(scheduler.running) == running_len_before
     assert len(scheduler.waiting) == waiting_len_before
     assert scheduler._shortage_estimator_steps == 1
-    assert scheduler._shortage_estimator_guard_skipped == 0
-    assert scheduler._shortage_estimator_detailed_steps == 1
     assert scheduler._shortage_estimator_predicted_pressure_steps == 1
-    assert scheduler._shortage_estimator_last_free_blocks_before == 1
-    assert scheduler._shortage_estimator_last_safe_upper_bound == 2
-    assert scheduler._shortage_estimator_last_candidate_running_reqs == 2
-    assert scheduler._shortage_estimator_last_candidate_running_tokens == 24
-    assert scheduler._shortage_estimator_last_required_new_blocks == 3
-    assert scheduler._shortage_estimator_last_shortage_blocks == 2
     assert scheduler._shortage_estimator_total_time_ms >= 0.0
     assert scheduler._shortage_estimator_positive_shortage_blocks_sum == 2
-    assert scheduler._shortage_estimator_positive_shortage_blocks_max == 2
-    assert scheduler._shortage_estimator_shortage_hist_1 == 0
-    assert scheduler._shortage_estimator_shortage_hist_2_4 == 1
-    assert scheduler._shortage_estimator_shortage_hist_5_8 == 0
-    assert scheduler._shortage_estimator_shortage_hist_9_16 == 0
-    assert scheduler._shortage_estimator_shortage_hist_17_32 == 0
-    assert scheduler._shortage_estimator_shortage_hist_gt_32 == 0
-
-
-@pytest.mark.parametrize(
-    ("shortage_blocks", "expected_bin"),
-    [
-        (1, "hist_1"),
-        (3, "hist_2_4"),
-        (8, "hist_5_8"),
-        (16, "hist_9_16"),
-        (32, "hist_17_32"),
-        (33, "hist_gt_32"),
-    ],
-)
-def test_shortage_estimator_histogram_bins(shortage_blocks, expected_bin):
-    scheduler_mod = _load_scheduler_module()
-
-    scheduler = object.__new__(scheduler_mod.Scheduler)
-    scheduler._closed_loop_debug_enabled = True
-    scheduler.max_num_scheduled_tokens = 24
-    scheduler.max_num_running_reqs = 2
-    scheduler.block_size = 16
-    scheduler.running = []
-    scheduler.use_pp = False
-    scheduler.max_model_len = 512
-    scheduler.scheduler_config = SimpleNamespace(long_prefill_token_threshold=0)
-    scheduler.need_mamba_block_aligned_split = False
-    scheduler.num_lookahead_tokens = 0
-    scheduler.kv_cache_manager = SimpleNamespace(get_num_free_blocks=lambda: 0)
-    scheduler._shortage_estimator_steps = 0
-    scheduler._shortage_estimator_guard_skipped = 0
-    scheduler._shortage_estimator_detailed_steps = 0
-    scheduler._shortage_estimator_predicted_pressure_steps = 0
-    scheduler._shortage_estimator_positive_shortage_blocks_sum = 0
-    scheduler._shortage_estimator_positive_shortage_blocks_max = 0
-    scheduler._shortage_estimator_shortage_hist_1 = 0
-    scheduler._shortage_estimator_shortage_hist_2_4 = 0
-    scheduler._shortage_estimator_shortage_hist_5_8 = 0
-    scheduler._shortage_estimator_shortage_hist_9_16 = 0
-    scheduler._shortage_estimator_shortage_hist_17_32 = 0
-    scheduler._shortage_estimator_shortage_hist_gt_32 = 0
-    scheduler._shortage_estimator_total_time_ms = 0.0
-    scheduler._shortage_estimator_last_free_blocks_before = 0
-    scheduler._shortage_estimator_last_safe_upper_bound = 0
-    scheduler._shortage_estimator_last_candidate_running_reqs = 0
-    scheduler._shortage_estimator_last_candidate_running_tokens = 0
-    scheduler._shortage_estimator_last_required_new_blocks = 0
-    scheduler._shortage_estimator_last_shortage_blocks = 0
-    scheduler._shortage_estimator_last_guard_skipped = False
-
-    # Drive the histogram path by making required_new_blocks == shortage_blocks.
-    scheduler._shortage_estimator_last_required_new_blocks = 0
-    scheduler.running = [
-        SimpleNamespace(
-            request_id="req",
-            num_output_placeholders=0,
-            num_computed_tokens=0,
-            num_prompt_tokens=0,
-            max_tokens=1024,
-            num_tokens_with_spec=shortage_blocks,
-            has_encoder_inputs=False,
-        )
-    ]
-
-    class FakeManager:
-        def get_num_free_blocks(self):
-            return 0
-
-        def estimate_num_blocks_to_allocate_for_running_request(
-            self, request, *, num_new_tokens: int, num_lookahead_tokens: int
-        ) -> int:
-            return shortage_blocks
-
-    scheduler.kv_cache_manager = FakeManager()
-    shortage = scheduler._run_running_block_shortage_estimator()
-
-    assert shortage == shortage_blocks
-    assert scheduler._shortage_estimator_positive_shortage_blocks_sum == shortage_blocks
-    assert scheduler._shortage_estimator_positive_shortage_blocks_max == shortage_blocks
-    assert scheduler._shortage_estimator_shortage_hist_1 == int(expected_bin == "hist_1")
-    assert scheduler._shortage_estimator_shortage_hist_2_4 == int(expected_bin == "hist_2_4")
-    assert scheduler._shortage_estimator_shortage_hist_5_8 == int(expected_bin == "hist_5_8")
-    assert scheduler._shortage_estimator_shortage_hist_9_16 == int(expected_bin == "hist_9_16")
-    assert scheduler._shortage_estimator_shortage_hist_17_32 == int(expected_bin == "hist_17_32")
-    assert scheduler._shortage_estimator_shortage_hist_gt_32 == int(expected_bin == "hist_gt_32")
-
-
-def test_shortage_estimator_prediction_vs_actual_counters():
-    scheduler_mod = _load_scheduler_module()
-
-    scheduler = object.__new__(scheduler_mod.Scheduler)
-    scheduler._closed_loop_debug_enabled = True
-    scheduler._shortage_estimator_last_shortage_blocks = 0
-    scheduler._shortage_estimator_last_guard_skipped = False
-    scheduler._shortage_estimator_last_actual_allocate_failures_this_step = 0
-    scheduler._shortage_estimator_last_actual_running_allocate_failures_this_step = 0
-    scheduler._shortage_estimator_last_actual_waiting_allocate_failures_this_step = 0
-    scheduler._shortage_estimator_last_actual_preempts_this_step = 0
-    scheduler._shortage_estimator_eval_steps = 0
-    scheduler._shortage_estimator_predicted_pressure_steps = 0
-    scheduler._shortage_estimator_actual_running_pressure_steps = 0
-    scheduler._shortage_estimator_true_positive_steps = 0
-    scheduler._shortage_estimator_false_positive_steps = 0
-    scheduler._shortage_estimator_false_negative_steps = 0
-    scheduler._shortage_estimator_guard_skipped_but_running_pressure_steps = 0
-
-    scheduler._shortage_estimator_last_shortage_blocks = 2
-    scheduler._update_shortage_estimator_eval_counters(
-        running_allocate_failures_this_step=1,
-        waiting_allocate_failures_this_step=0,
-        actual_preempts_this_step=0,
-    )
-    scheduler._shortage_estimator_predicted_pressure_steps += 1
-
-    scheduler._shortage_estimator_last_shortage_blocks = 3
-    scheduler._update_shortage_estimator_eval_counters(
-        running_allocate_failures_this_step=0,
-        waiting_allocate_failures_this_step=1,
-        actual_preempts_this_step=0,
-    )
-    scheduler._shortage_estimator_predicted_pressure_steps += 1
-
-    scheduler._shortage_estimator_last_shortage_blocks = 0
-    scheduler._shortage_estimator_last_guard_skipped = True
-    scheduler._update_shortage_estimator_eval_counters(
-        running_allocate_failures_this_step=0,
-        waiting_allocate_failures_this_step=0,
-        actual_preempts_this_step=1,
-    )
-
-    assert scheduler._shortage_estimator_eval_steps == 3
-    assert scheduler._shortage_estimator_actual_running_pressure_steps == 2
-    assert scheduler._shortage_estimator_true_positive_steps == 1
-    assert scheduler._shortage_estimator_false_positive_steps == 1
-    assert scheduler._shortage_estimator_false_negative_steps == 1
-    assert (
-        scheduler._shortage_estimator_guard_skipped_but_running_pressure_steps == 1
-    )
-    assert (
-        scheduler._shortage_estimator_last_actual_allocate_failures_this_step == 0
-    )
-    assert (
-        scheduler._shortage_estimator_last_actual_running_allocate_failures_this_step
-        == 0
-    )
-    assert (
-        scheduler._shortage_estimator_last_actual_waiting_allocate_failures_this_step
-        == 0
-    )
-    assert scheduler._shortage_estimator_last_actual_preempts_this_step == 1
+    assert scheduler._run_summary_shortage_estimator_steps == 1
+    assert scheduler._run_summary_shortage_estimator_predicted_pressure_steps == 1
+    assert scheduler._run_summary_shortage_estimator_positive_shortage_blocks_sum == 2
+    assert scheduler._run_summary_shortage_estimator_total_time_ms >= 0.0
 
 
 def test_hotpath_native_full_demotion_helper_controls_flow():
@@ -1564,7 +1308,6 @@ def test_hotpath_native_full_demotion_helper_controls_flow():
         or {
             "kernel1_time_ms": 1.5,
             "kernel2_time_ms": 2.5,
-            "total_time_ms": 4.0,
         }
     )
 
@@ -1584,18 +1327,11 @@ def test_hotpath_native_full_demotion_helper_controls_flow():
     ]
     assert scheduler.kv_cache_manager.committed == [[11, 12]]
     assert scheduler._hotpath_demotion_attempt_steps == 1
-    assert scheduler._hotpath_demotion_shortage_blocks_sum == 5
-    assert scheduler._hotpath_demotion_target_pairs_sum == 5
-    assert scheduler._hotpath_demotion_candidate_pairs_sum == 2
     assert scheduler._hotpath_demotion_demoted_pairs_sum == 2
     assert scheduler._hotpath_demotion_freed_blocks_sum == 2
-    assert scheduler._hotpath_demotion_partial_cover_steps == 1
-    assert scheduler._hotpath_demotion_last_shortage_blocks == 5
-    assert scheduler._hotpath_demotion_last_target_pairs == 5
-    assert scheduler._hotpath_demotion_last_candidate_pairs == 2
-    assert scheduler._hotpath_demotion_last_demoted_pairs == 2
-    assert scheduler._hotpath_demotion_last_freed_blocks == 2
-    assert scheduler._hotpath_demotion_last_failure_reason == "none"
+    assert scheduler._hotpath_demotion_failed_steps == 0
+    assert scheduler._hotpath_demotion_kernel1_time_ms == 1.5
+    assert scheduler._hotpath_demotion_kernel2_time_ms == 2.5
 
 
 def test_hotpath_native_full_demotion_helper_zero_candidates_and_waiting_skip_gate():
@@ -1614,13 +1350,12 @@ def test_hotpath_native_full_demotion_helper_zero_candidates_and_waiting_skip_ga
     scheduler._hotpath_native_full_demoter = lambda block_ids_a, block_ids_b: {
         "kernel1_time_ms": 0.0,
         "kernel2_time_ms": 0.0,
-        "total_time_ms": 0.0,
     }
 
     assert scheduler._maybe_run_hotpath_native_full_demotion(3) is True
     assert scheduler._hotpath_demotion_attempt_steps == 1
-    assert scheduler._hotpath_demotion_zero_candidate_steps == 1
-    assert scheduler._hotpath_demotion_last_failure_reason == "no_candidates"
+    assert scheduler._hotpath_demotion_demoted_pairs_sum == 0
+    assert scheduler._hotpath_demotion_failed_steps == 0
 
     scheduler_source = (
         ROOT / "vllm/v1/core/sched/scheduler.py"
@@ -1674,28 +1409,14 @@ def test_hotpath_native_full_demotion_helper_gracefully_handles_layout_failure()
     ]
     scheduler._hotpath_native_full_demoter = lambda block_ids_a, block_ids_b: {
         "success": False,
-        "failure_reason": "unsupported_noncontiguous_inner_block",
-        "tensor_shape": "(4, 8, 64)",
-        "tensor_stride": "(8192, 1, 128)",
-        "block_stride_elems": 8192,
-        "block_numel": 512,
-        "block_inner_contiguous": "False",
         "kernel1_time_ms": 0.0,
         "kernel2_time_ms": 0.0,
-        "total_time_ms": 0.0,
     }
 
     assert scheduler._maybe_run_hotpath_native_full_demotion(2) is True
     assert committed == []
     assert scheduler._hotpath_demotion_failed_steps == 1
-    assert (
-        scheduler._hotpath_demotion_last_failure_reason
-        == "unsupported_noncontiguous_inner_block"
-    )
-    assert scheduler._hotpath_demotion_last_tensor_shape == "(4, 8, 64)"
-    assert scheduler._hotpath_demotion_last_tensor_stride == "(8192, 1, 128)"
-    assert scheduler._hotpath_demotion_last_block_stride_elems == 8192
-    assert scheduler._hotpath_demotion_last_block_numel == 512
+    assert scheduler._hotpath_demotion_demoted_pairs_sum == 0
 
 
 def test_hotpath_native_full_demotion_prefilters_stale_candidates_and_keeps_valid_ones():
@@ -1737,7 +1458,6 @@ def test_hotpath_native_full_demotion_prefilters_stale_candidates_and_keeps_vali
         def filter_hotpath_demotion_candidates(
             self, candidates, *, request_historical_frontiers=None
         ):
-            self.hotpath_demotion_stale_block_id_mismatch += 1
             return (valid_candidate,)
 
         def commit_hotpath_native_full_pairs_to_base(
@@ -1755,7 +1475,7 @@ def test_hotpath_native_full_demotion_prefilters_stale_candidates_and_keeps_vali
         lambda block_ids_a, block_ids_b: callback_calls.append(
             (list(block_ids_a), list(block_ids_b))
         )
-        or {"kernel1_time_ms": 1.0, "kernel2_time_ms": 1.0, "total_time_ms": 2.0}
+        or {"kernel1_time_ms": 1.0, "kernel2_time_ms": 1.0}
     )
 
     assert (
@@ -1767,8 +1487,8 @@ def test_hotpath_native_full_demotion_prefilters_stale_candidates_and_keeps_vali
     )
     assert callback_calls == [([401], [402])]
     assert committed == [[41]]
-    assert scheduler._hotpath_demotion_last_failure_reason == "none"
-    assert scheduler._hotpath_demotion_last_demoted_pairs == 1
+    assert scheduler._hotpath_demotion_demoted_pairs_sum == 1
+    assert scheduler._hotpath_demotion_failed_steps == 0
 
 
 def test_hotpath_native_full_demotion_all_stale_skips_worker_and_records_reason():
@@ -1803,7 +1523,6 @@ def test_hotpath_native_full_demotion_all_stale_skips_worker_and_records_reason(
         def filter_hotpath_demotion_candidates(
             self, candidates, *, request_historical_frontiers=None
         ):
-            self.hotpath_demotion_stale_not_historical_prefix += 1
             return ()
 
     scheduler.kv_cache_manager = FakeManager()
@@ -1814,7 +1533,7 @@ def test_hotpath_native_full_demotion_all_stale_skips_worker_and_records_reason(
         lambda block_ids_a, block_ids_b: callback_calls.append(
             (list(block_ids_a), list(block_ids_b))
         )
-        or {"kernel1_time_ms": 1.0, "kernel2_time_ms": 1.0, "total_time_ms": 2.0}
+        or {"kernel1_time_ms": 1.0, "kernel2_time_ms": 1.0}
     )
 
     assert (
@@ -1825,8 +1544,8 @@ def test_hotpath_native_full_demotion_all_stale_skips_worker_and_records_reason(
         is True
     )
     assert callback_calls == []
-    assert scheduler._hotpath_demotion_last_failure_reason == "stale_candidates"
-    assert scheduler._hotpath_demotion_last_demoted_pairs == 0
+    assert scheduler._hotpath_demotion_demoted_pairs_sum == 0
+    assert scheduler._hotpath_demotion_failed_steps == 0
 
 
 def test_cow_restore_inflight_base_pair_remains_base_ready():
@@ -1907,11 +1626,6 @@ def test_scheduler_backend_guard_and_source_hooks():
     scheduler.kv_cache_manager = FakeManager()
     scheduler._elastic_backend_enabled = False
     scheduler._base_ready_requests_detected = 0
-    scheduler._needs_elastic_decision_requests = 0
-    scheduler._unavailable_requests = 0
-    scheduler._skipped_due_to_readiness = 0
-    scheduler._skipped_due_to_backend_guard = 0
-    scheduler._skipped_due_to_inflight = 0
     with pytest.raises(RuntimeError, match="ELASTIC_TRITON_ATTN"):
         scheduler._resolve_request_readiness(
             SimpleNamespace(request_id="req-guard"),
@@ -1958,54 +1672,9 @@ def test_debug_env_defaults_off_and_do_not_log(monkeypatch):
         scheduler._scheduler_steps = 1
         scheduler.waiting = []
         scheduler.running = []
-        scheduler._needs_elastic_decision_requests = 0
-        scheduler._unavailable_requests = 0
-        scheduler._skipped_due_to_readiness = 0
-        scheduler._skipped_due_to_backend_guard = 0
-        scheduler._skipped_due_to_inflight = 0
-        scheduler._skipped_due_to_allocation_failure = 0
-        scheduler._base_ready_requests_scheduled = 0
-        scheduler._shortage_estimator_steps = 0
-        scheduler._shortage_estimator_guard_skipped = 0
-        scheduler._shortage_estimator_detailed_steps = 0
-        scheduler._shortage_estimator_predicted_pressure_steps = 0
-        scheduler._shortage_estimator_positive_shortage_blocks_sum = 0
-        scheduler._shortage_estimator_positive_shortage_blocks_max = 0
-        scheduler._shortage_estimator_shortage_hist_1 = 0
-        scheduler._shortage_estimator_shortage_hist_2_4 = 0
-        scheduler._shortage_estimator_shortage_hist_5_8 = 0
-        scheduler._shortage_estimator_shortage_hist_9_16 = 0
-        scheduler._shortage_estimator_shortage_hist_17_32 = 0
-        scheduler._shortage_estimator_shortage_hist_gt_32 = 0
-        scheduler._shortage_estimator_total_time_ms = 0.0
-        scheduler._shortage_estimator_last_free_blocks_before = 0
-        scheduler._shortage_estimator_last_safe_upper_bound = 0
-        scheduler._shortage_estimator_last_candidate_running_reqs = 0
-        scheduler._shortage_estimator_last_candidate_running_tokens = 0
-        scheduler._shortage_estimator_last_required_new_blocks = 0
-        scheduler._shortage_estimator_last_shortage_blocks = 0
-        scheduler._shortage_estimator_last_guard_skipped = False
-        scheduler._shortage_estimator_last_actual_allocate_failures_this_step = 0
-        scheduler._shortage_estimator_last_actual_running_allocate_failures_this_step = 0
-        scheduler._shortage_estimator_last_actual_waiting_allocate_failures_this_step = 0
-        scheduler._shortage_estimator_last_actual_preempts_this_step = 0
-        scheduler._shortage_estimator_eval_steps = 0
-        scheduler._shortage_estimator_actual_running_pressure_steps = 0
-        scheduler._shortage_estimator_true_positive_steps = 0
-        scheduler._shortage_estimator_false_positive_steps = 0
-        scheduler._shortage_estimator_false_negative_steps = 0
-        scheduler._shortage_estimator_guard_skipped_but_running_pressure_steps = 0
         _init_hotpath_demotion_debug_fields(scheduler)
         scheduler.kv_cache_manager = SimpleNamespace(
-            free_demotion_attempts=0,
-            restore_intents_emitted=0,
-            allocate_slots_failures_total=0,
-            elastic_demotion_hook_calls=0,
-            free_demotion_no_demotable_victim=0,
-            free_demotion_no_elastic_full_pairs=0,
-            free_demotion_victim_candidates_checked=0,
-            free_demotion_retry_allocate_successes=0,
-            free_demotion_retry_allocate_failures=0,
+            base_metadata_unsafe_base_pairs_detected=0
         )
         scheduler._maybe_log_closed_loop_debug_summary(
             scheduled_requests_this_step=0,
@@ -2037,88 +1706,22 @@ def test_closed_loop_debug_summary_string_and_env(monkeypatch):
     scheduler._scheduler_steps = 7
     scheduler.waiting = [1, 2]
     scheduler.running = [1]
-    scheduler._needs_elastic_decision_requests = 3
-    scheduler._unavailable_requests = 4
-    scheduler._skipped_due_to_readiness = 5
-    scheduler._skipped_due_to_backend_guard = 6
-    scheduler._skipped_due_to_inflight = 7
-    scheduler._skipped_due_to_allocation_failure = 8
-    scheduler._base_ready_requests_scheduled = 9
-    scheduler._shortage_estimator_steps = 10
-    scheduler._shortage_estimator_guard_skipped = 11
-    scheduler._shortage_estimator_detailed_steps = 12
-    scheduler._shortage_estimator_predicted_pressure_steps = 13
-    scheduler._shortage_estimator_positive_shortage_blocks_sum = 40
-    scheduler._shortage_estimator_positive_shortage_blocks_max = 17
-    scheduler._shortage_estimator_shortage_hist_1 = 1
-    scheduler._shortage_estimator_shortage_hist_2_4 = 2
-    scheduler._shortage_estimator_shortage_hist_5_8 = 3
-    scheduler._shortage_estimator_shortage_hist_9_16 = 4
-    scheduler._shortage_estimator_shortage_hist_17_32 = 5
-    scheduler._shortage_estimator_shortage_hist_gt_32 = 6
-    scheduler._shortage_estimator_total_time_ms = 14.5
-    scheduler._shortage_estimator_last_free_blocks_before = 15
-    scheduler._shortage_estimator_last_safe_upper_bound = 16
-    scheduler._shortage_estimator_last_candidate_running_reqs = 17
-    scheduler._shortage_estimator_last_candidate_running_tokens = 18
-    scheduler._shortage_estimator_last_required_new_blocks = 19
-    scheduler._shortage_estimator_last_shortage_blocks = 20
-    scheduler._shortage_estimator_last_actual_allocate_failures_this_step = 21
-    scheduler._shortage_estimator_last_guard_skipped = False
-    scheduler._shortage_estimator_last_actual_running_allocate_failures_this_step = 9
-    scheduler._shortage_estimator_last_actual_waiting_allocate_failures_this_step = 12
-    scheduler._shortage_estimator_last_actual_preempts_this_step = 24
-    scheduler._shortage_estimator_eval_steps = 25
-    scheduler._shortage_estimator_actual_running_pressure_steps = 26
-    scheduler._shortage_estimator_true_positive_steps = 27
-    scheduler._shortage_estimator_false_positive_steps = 28
-    scheduler._shortage_estimator_false_negative_steps = 29
-    scheduler._shortage_estimator_guard_skipped_but_running_pressure_steps = 30
     scheduler._hotpath_demotion_attempt_steps = 41
-    scheduler._hotpath_demotion_shortage_blocks_sum = 42
-    scheduler._hotpath_demotion_target_pairs_sum = 43
-    scheduler._hotpath_demotion_candidate_pairs_sum = 44
     scheduler._hotpath_demotion_demoted_pairs_sum = 45
-    scheduler._hotpath_demotion_freed_blocks_sum = 46
-    scheduler._hotpath_demotion_full_cover_steps = 47
-    scheduler._hotpath_demotion_partial_cover_steps = 48
-    scheduler._hotpath_demotion_zero_candidate_steps = 49
     scheduler._hotpath_demotion_failed_steps = 50
-    scheduler._hotpath_demotion_kernel1_time_ms = 51.5
-    scheduler._hotpath_demotion_kernel2_time_ms = 52.5
-    scheduler._hotpath_demotion_total_time_ms = 53.5
-    scheduler._hotpath_demotion_last_shortage_blocks = 54
-    scheduler._hotpath_demotion_last_target_pairs = 55
-    scheduler._hotpath_demotion_last_candidate_pairs = 56
-    scheduler._hotpath_demotion_last_demoted_pairs = 57
-    scheduler._hotpath_demotion_last_freed_blocks = 58
-    scheduler._hotpath_demotion_last_failure_reason = "none"
-    scheduler._hotpath_demotion_last_tensor_shape = "(4, 3, 8)"
-    scheduler._hotpath_demotion_last_tensor_stride = "(32, 8, 1)"
-    scheduler._hotpath_demotion_last_block_stride_elems = 32
-    scheduler._hotpath_demotion_last_block_numel = 24
-    scheduler._hotpath_demotion_last_block_inner_contiguous = "True"
+    _init_run_summary_fields(scheduler)
+    scheduler._run_summary_scheduler_steps = 7
+    scheduler._run_summary_shortage_estimator_steps = 10
+    scheduler._run_summary_shortage_estimator_predicted_pressure_steps = 13
+    scheduler._run_summary_shortage_estimator_positive_shortage_blocks_sum = 40
+    scheduler._run_summary_shortage_estimator_total_time_ms = 14.5
+    scheduler._run_summary_hotpath_demotion_freed_blocks_sum = 46
+    scheduler._run_summary_hotpath_demotion_kernel1_time_ms = 51.5
+    scheduler._run_summary_hotpath_demotion_kernel2_time_ms = 52.5
+    scheduler._run_summary_exact_ready_steps = 3
+    scheduler._run_summary_base_ready_steps = 4
     scheduler.kv_cache_manager = SimpleNamespace(
-        free_demotion_attempts=31,
-        restore_intents_emitted=32,
-        allocate_slots_failures_total=33,
-        elastic_demotion_hook_calls=34,
-        free_demotion_no_demotable_victim=35,
-        free_demotion_no_elastic_full_pairs=36,
-        free_demotion_victim_candidates_checked=37,
-        free_demotion_retry_allocate_successes=38,
-        free_demotion_retry_allocate_failures=39,
-        hotpath_demotion_skip_not_historical_prefix_pairs=59,
-        hotpath_demotion_skip_not_historical_prefix_reqs=60,
-        base_metadata_skip_not_historical_prefix_pairs=61,
         base_metadata_unsafe_base_pairs_detected=62,
-        hotpath_demotion_stale_missing_request=63,
-        hotpath_demotion_stale_pair_not_found=64,
-        hotpath_demotion_stale_pair_not_native_full=65,
-        hotpath_demotion_stale_block_id_mismatch=66,
-        hotpath_demotion_stale_not_historical_prefix=67,
-        hotpath_demotion_stale_inflight_or_protected=68,
-        hotpath_demotion_stale_unknown=69,
     )
 
     summary = scheduler._format_closed_loop_debug_summary(
@@ -2126,74 +1729,248 @@ def test_closed_loop_debug_summary_string_and_env(monkeypatch):
         step_exact_ready_requests=14,
         step_base_ready_requests=15,
     )
-    assert "[ElasticKV][ClosedLoopDebug]" in summary
-    assert "scheduler_steps=7" in summary
-    assert "scheduled_requests_this_step=13" in summary
-    assert "allocate_slots_failures_total=33" in summary
-    assert "shortage_estimator_steps=10" in summary
-    assert "shortage_estimator_guard_skipped=11" in summary
-    assert "shortage_estimator_detailed_steps=12" in summary
-    assert "shortage_estimator_free_blocks_before=15" in summary
-    assert "shortage_estimator_safe_upper_bound=16" in summary
-    assert "shortage_estimator_candidate_running_reqs=17" in summary
-    assert "shortage_estimator_candidate_running_tokens=18" in summary
-    assert "shortage_estimator_required_new_blocks=19" in summary
-    assert "shortage_estimator_shortage_blocks=20" in summary
-    assert "shortage_estimator_predicted_pressure_steps=13" in summary
-    assert "shortage_estimator_positive_shortage_blocks_sum=40" in summary
-    assert "shortage_estimator_positive_shortage_blocks_max=17" in summary
-    assert "shortage_estimator_shortage_hist_1=1" in summary
-    assert "shortage_estimator_shortage_hist_2_4=2" in summary
-    assert "shortage_estimator_shortage_hist_5_8=3" in summary
-    assert "shortage_estimator_shortage_hist_9_16=4" in summary
-    assert "shortage_estimator_shortage_hist_17_32=5" in summary
-    assert "shortage_estimator_shortage_hist_gt_32=6" in summary
-    assert "shortage_estimator_eval_steps=25" in summary
-    assert "shortage_estimator_actual_running_pressure_steps=26" in summary
-    assert "shortage_estimator_true_positive_steps=27" in summary
-    assert "shortage_estimator_false_positive_steps=28" in summary
-    assert "shortage_estimator_false_negative_steps=29" in summary
-    assert "shortage_estimator_guard_skipped_but_running_pressure_steps=30" in summary
-    assert "shortage_estimator_actual_allocate_failures_this_step=21" in summary
-    assert "shortage_estimator_actual_running_allocate_failures_this_step=9" in summary
-    assert "shortage_estimator_actual_waiting_allocate_failures_this_step=12" in summary
-    assert "shortage_estimator_actual_preempts_this_step=24" in summary
-    assert "shortage_estimator_total_time_ms=14.500" in summary
-    assert "hotpath_demotion_attempt_steps=41" in summary
-    assert "hotpath_demotion_shortage_blocks_sum=42" in summary
-    assert "hotpath_demotion_target_pairs_sum=43" in summary
-    assert "hotpath_demotion_candidate_pairs_sum=44" in summary
-    assert "hotpath_demotion_demoted_pairs_sum=45" in summary
-    assert "hotpath_demotion_freed_blocks_sum=46" in summary
-    assert "hotpath_demotion_full_cover_steps=47" in summary
-    assert "hotpath_demotion_partial_cover_steps=48" in summary
-    assert "hotpath_demotion_zero_candidate_steps=49" in summary
-    assert "hotpath_demotion_failed_steps=50" in summary
-    assert "hotpath_demotion_kernel1_time_ms=51.500" in summary
-    assert "hotpath_demotion_kernel2_time_ms=52.500" in summary
-    assert "hotpath_demotion_total_time_ms=53.500" in summary
-    assert "hotpath_demotion_last_shortage_blocks=54" in summary
-    assert "hotpath_demotion_last_target_pairs=55" in summary
-    assert "hotpath_demotion_last_candidate_pairs=56" in summary
-    assert "hotpath_demotion_last_demoted_pairs=57" in summary
-    assert "hotpath_demotion_last_freed_blocks=58" in summary
-    assert "hotpath_demotion_last_failure_reason=none" in summary
-    assert "hotpath_demotion_last_tensor_shape=(4, 3, 8)" in summary
-    assert "hotpath_demotion_last_tensor_stride=(32, 8, 1)" in summary
-    assert "hotpath_demotion_last_block_stride_elems=32" in summary
-    assert "hotpath_demotion_last_block_numel=24" in summary
-    assert "hotpath_demotion_last_block_inner_contiguous=True" in summary
-    assert "hotpath_demotion_skip_not_historical_prefix_pairs=59" in summary
-    assert "hotpath_demotion_skip_not_historical_prefix_reqs=60" in summary
-    assert "base_metadata_skip_not_historical_prefix_pairs=61" in summary
-    assert "base_metadata_unsafe_base_pairs_detected=62" in summary
-    assert "hotpath_demotion_stale_missing_request=63" in summary
-    assert "hotpath_demotion_stale_pair_not_found=64" in summary
-    assert "hotpath_demotion_stale_pair_not_native_full=65" in summary
-    assert "hotpath_demotion_stale_block_id_mismatch=66" in summary
-    assert "hotpath_demotion_stale_not_historical_prefix=67" in summary
-    assert "hotpath_demotion_stale_inflight_or_protected=68" in summary
-    assert "hotpath_demotion_stale_unknown=69" in summary
+    fields = _parse_summary_fields(summary)
+    assert summary.startswith("[ElasticKV][ClosedLoopDebug] ")
+    assert fields == {
+        "scheduler_steps": "7",
+        "num_waiting": "2",
+        "num_running": "1",
+        "scheduled_requests_this_step": "13",
+        "exact_ready_requests": "14",
+        "base_ready_requests": "15",
+        "hotpath_demotion_attempt_steps": "41",
+        "hotpath_demotion_demoted_pairs_sum": "45",
+        "hotpath_demotion_failed_steps": "50",
+        "base_metadata_unsafe_base_pairs_detected": "62",
+    }
+
+    run_summary = scheduler._format_run_summary()
+    assert run_summary == (
+        "[ElasticKV][RunSummary] scheduler_steps=7 "
+        "shortage_estimator_steps=10 "
+        "shortage_estimator_predicted_pressure_steps=13 "
+        "shortage_estimator_positive_shortage_blocks_sum=40 "
+        "shortage_estimator_total_time_ms=14.500 "
+        "hotpath_demotion_freed_blocks_sum=46 "
+        "hotpath_demotion_kernel1_time_ms=51.500 "
+        "hotpath_demotion_kernel2_time_ms=52.500 "
+        "exact_ready_steps=3 "
+        "base_ready_steps=4"
+    )
+
+
+def test_run_summary_logs_once_on_busy_to_idle_and_resets(monkeypatch):
+    monkeypatch.setenv("ELASTICKV_CLOSED_LOOP_DEBUG", "1")
+    scheduler_mod = _load_scheduler_module()
+
+    assert scheduler_mod._elastic_closed_loop_debug_enabled_from_env() is True
+
+    logged: list[str] = []
+
+    class FakeLogger:
+        def info(self, msg, *args):
+            logged.append(msg % args if args else msg)
+
+    scheduler_logger = scheduler_mod.logger
+    scheduler_mod.logger = FakeLogger()
+    try:
+        scheduler = object.__new__(scheduler_mod.Scheduler)
+        scheduler._closed_loop_debug_enabled = True
+        scheduler.running = []
+        scheduler.waiting = []
+        _init_run_summary_fields(scheduler)
+
+        scheduler._observe_run_summary_queue_state()
+        assert logged == []
+
+        scheduler.waiting = [object()]
+        scheduler._mark_run_summary_busy()
+        scheduler._record_run_summary_scheduler_step()
+        scheduler._run_summary_shortage_estimator_steps = 2
+        scheduler._run_summary_shortage_estimator_predicted_pressure_steps = 3
+        scheduler._run_summary_shortage_estimator_positive_shortage_blocks_sum = 4
+        scheduler._run_summary_shortage_estimator_total_time_ms = 5.5
+        scheduler._run_summary_hotpath_demotion_freed_blocks_sum = 6
+        scheduler._run_summary_hotpath_demotion_kernel1_time_ms = 7.5
+        scheduler._run_summary_hotpath_demotion_kernel2_time_ms = 8.5
+        scheduler._record_run_summary_step_readiness(
+            scheduled_requests_this_step=1,
+            step_base_ready_requests=0,
+        )
+        scheduler._record_run_summary_step_readiness(
+            scheduled_requests_this_step=0,
+            step_base_ready_requests=0,
+        )
+
+        scheduler._observe_run_summary_queue_state()
+        assert logged == []
+
+        scheduler.waiting = []
+        scheduler._observe_run_summary_queue_state()
+
+        assert len(logged) == 1
+        summary = logged[0]
+        assert summary.startswith("[ElasticKV][RunSummary] ")
+        fields = _parse_summary_fields(summary)
+        assert set(fields) == {
+            "scheduler_steps",
+            "shortage_estimator_steps",
+            "shortage_estimator_predicted_pressure_steps",
+            "shortage_estimator_positive_shortage_blocks_sum",
+            "shortage_estimator_total_time_ms",
+            "hotpath_demotion_freed_blocks_sum",
+            "hotpath_demotion_kernel1_time_ms",
+            "hotpath_demotion_kernel2_time_ms",
+            "exact_ready_steps",
+            "base_ready_steps",
+        }
+        assert fields["scheduler_steps"] == "1"
+        assert fields["shortage_estimator_steps"] == "2"
+        assert fields["shortage_estimator_predicted_pressure_steps"] == "3"
+        assert fields["shortage_estimator_positive_shortage_blocks_sum"] == "4"
+        assert fields["shortage_estimator_total_time_ms"] == "5.500"
+        assert fields["hotpath_demotion_freed_blocks_sum"] == "6"
+        assert fields["hotpath_demotion_kernel1_time_ms"] == "7.500"
+        assert fields["hotpath_demotion_kernel2_time_ms"] == "8.500"
+        assert fields["exact_ready_steps"] == "1"
+        assert fields["base_ready_steps"] == "0"
+        assert scheduler._run_summary_scheduler_steps == 0
+        assert scheduler._run_summary_shortage_estimator_steps == 0
+        assert scheduler._run_summary_shortage_estimator_predicted_pressure_steps == 0
+        assert (
+            scheduler._run_summary_shortage_estimator_positive_shortage_blocks_sum
+            == 0
+        )
+        assert scheduler._run_summary_shortage_estimator_total_time_ms == 0.0
+        assert scheduler._run_summary_hotpath_demotion_freed_blocks_sum == 0
+        assert scheduler._run_summary_hotpath_demotion_kernel1_time_ms == 0.0
+        assert scheduler._run_summary_hotpath_demotion_kernel2_time_ms == 0.0
+        assert scheduler._run_summary_exact_ready_steps == 0
+        assert scheduler._run_summary_base_ready_steps == 0
+
+        scheduler._observe_run_summary_queue_state()
+        assert len(logged) == 1
+    finally:
+        scheduler_mod.logger = scheduler_logger
+
+
+def test_run_summary_emits_independent_lines_for_consecutive_runs(monkeypatch):
+    monkeypatch.setenv("ELASTICKV_CLOSED_LOOP_DEBUG", "1")
+    scheduler_mod = _load_scheduler_module()
+
+    logged: list[str] = []
+
+    class FakeLogger:
+        def info(self, msg, *args):
+            logged.append(msg % args if args else msg)
+
+    scheduler_logger = scheduler_mod.logger
+    scheduler_mod.logger = FakeLogger()
+    try:
+        scheduler = object.__new__(scheduler_mod.Scheduler)
+        scheduler._closed_loop_debug_enabled = True
+        scheduler.running = []
+        scheduler.waiting = []
+        _init_run_summary_fields(scheduler)
+
+        scheduler.waiting = [object()]
+        scheduler._mark_run_summary_busy()
+        scheduler._record_run_summary_scheduler_step()
+        scheduler._record_run_summary_scheduler_step()
+        scheduler._run_summary_shortage_estimator_steps = 1
+        scheduler._record_run_summary_step_readiness(
+            scheduled_requests_this_step=1,
+            step_base_ready_requests=1,
+        )
+        scheduler.waiting = []
+        scheduler._observe_run_summary_queue_state()
+
+        scheduler.running = [object()]
+        scheduler._mark_run_summary_busy()
+        scheduler._record_run_summary_scheduler_step()
+        scheduler._run_summary_shortage_estimator_steps = 4
+        scheduler._run_summary_hotpath_demotion_freed_blocks_sum = 9
+        scheduler._record_run_summary_step_readiness(
+            scheduled_requests_this_step=1,
+            step_base_ready_requests=0,
+        )
+        scheduler.running = []
+        scheduler._observe_run_summary_queue_state()
+
+        assert len(logged) == 2
+        first_fields = _parse_summary_fields(logged[0])
+        second_fields = _parse_summary_fields(logged[1])
+        assert first_fields["scheduler_steps"] == "2"
+        assert first_fields["base_ready_steps"] == "1"
+        assert first_fields["exact_ready_steps"] == "0"
+        assert second_fields["scheduler_steps"] == "1"
+        assert second_fields["base_ready_steps"] == "0"
+        assert second_fields["exact_ready_steps"] == "1"
+        assert second_fields["hotpath_demotion_freed_blocks_sum"] == "9"
+    finally:
+        scheduler_mod.logger = scheduler_logger
+
+
+def test_run_summary_does_not_log_without_activity(monkeypatch):
+    monkeypatch.setenv("ELASTICKV_CLOSED_LOOP_DEBUG", "1")
+    scheduler_mod = _load_scheduler_module()
+
+    logged: list[str] = []
+
+    class FakeLogger:
+        def info(self, msg, *args):
+            logged.append(msg % args if args else msg)
+
+    scheduler_logger = scheduler_mod.logger
+    scheduler_mod.logger = FakeLogger()
+    try:
+        scheduler = object.__new__(scheduler_mod.Scheduler)
+        scheduler._closed_loop_debug_enabled = True
+        scheduler.running = []
+        scheduler.waiting = []
+        _init_run_summary_fields(scheduler)
+
+        scheduler._observe_run_summary_queue_state()
+        scheduler._observe_run_summary_queue_state()
+
+        assert logged == []
+    finally:
+        scheduler_mod.logger = scheduler_logger
+
+
+def test_run_summary_disabled_with_debug_env_off(monkeypatch):
+    monkeypatch.setenv("ELASTICKV_CLOSED_LOOP_DEBUG", "0")
+    scheduler_mod = _load_scheduler_module()
+
+    assert scheduler_mod._elastic_closed_loop_debug_enabled_from_env() is False
+
+    logged: list[str] = []
+
+    class FakeLogger:
+        def info(self, msg, *args):
+            logged.append(msg % args if args else msg)
+
+    scheduler_logger = scheduler_mod.logger
+    scheduler_mod.logger = FakeLogger()
+    try:
+        scheduler = object.__new__(scheduler_mod.Scheduler)
+        scheduler._closed_loop_debug_enabled = False
+        scheduler.running = []
+        scheduler.waiting = [object()]
+        _init_run_summary_fields(scheduler)
+
+        scheduler._mark_run_summary_busy()
+        scheduler._record_run_summary_scheduler_step()
+        scheduler._record_run_summary_step_readiness(
+            scheduled_requests_this_step=1,
+            step_base_ready_requests=1,
+        )
+        scheduler.waiting = []
+        scheduler._observe_run_summary_queue_state()
+
+        assert logged == []
+    finally:
+        scheduler_mod.logger = scheduler_logger
 
 
 def test_backup_store_debug_not_replaced_and_both_envs_can_enable(monkeypatch):
@@ -2210,84 +1987,34 @@ def test_backup_store_debug_not_replaced_and_both_envs_can_enable(monkeypatch):
     manager.logical_block_state_table = SimpleNamespace(
         get_backup_debug_snapshot=lambda: {
             "logical_blocks_registered_total": 4,
-            "pairs_created_total": 2,
             "complete_pairs_total": 2,
             "cpu_full_backup_blocks_recorded_total": 2,
             "cpu_native_full_pairs_total": 1,
-            "restore_candidates_added_total": 0,
         }
     )
-    manager._cpu_full_backup_block_events_total = 3
-    manager._cpu_full_backup_duplicate_events_total = 0
     manager._cpu_full_backup_mismatch_events_total = 0
-    manager._elastic_transition_events_applied_total = 0
     backup_summary = manager._format_backup_debug_summary()
-    assert "[ElasticKV][BackupStoreDebug][control]" in backup_summary
+    assert "[ElasticKV][BackupStoreDebug]" in backup_summary
+    assert "[ElasticKV][BackupStoreDebug][control]" not in backup_summary
+    backup_fields = _parse_summary_fields(backup_summary)
+    assert backup_fields == {
+        "logical_blocks_registered": "4",
+        "complete_pairs": "2",
+        "cpu_full_backup_blocks_recorded": "2",
+        "cpu_full_backup_mismatch_events": "0",
+        "cpu_native_full_pairs": "1",
+        "cpu_backup_block_ratio": "0.500",
+        "cpu_native_pair_ratio": "0.500",
+    }
     assert "[ElasticKV][ClosedLoopDebug]" not in backup_summary
 
     scheduler = object.__new__(scheduler_mod.Scheduler)
     scheduler._scheduler_steps = 1
     scheduler.waiting = []
     scheduler.running = []
-    scheduler._needs_elastic_decision_requests = 0
-    scheduler._unavailable_requests = 0
-    scheduler._skipped_due_to_readiness = 0
-    scheduler._skipped_due_to_backend_guard = 0
-    scheduler._skipped_due_to_inflight = 0
-    scheduler._skipped_due_to_allocation_failure = 0
-    scheduler._base_ready_requests_scheduled = 0
-    scheduler._shortage_estimator_steps = 0
-    scheduler._shortage_estimator_guard_skipped = 0
-    scheduler._shortage_estimator_detailed_steps = 0
-    scheduler._shortage_estimator_predicted_pressure_steps = 0
-    scheduler._shortage_estimator_positive_shortage_blocks_sum = 0
-    scheduler._shortage_estimator_positive_shortage_blocks_max = 0
-    scheduler._shortage_estimator_shortage_hist_1 = 0
-    scheduler._shortage_estimator_shortage_hist_2_4 = 0
-    scheduler._shortage_estimator_shortage_hist_5_8 = 0
-    scheduler._shortage_estimator_shortage_hist_9_16 = 0
-    scheduler._shortage_estimator_shortage_hist_17_32 = 0
-    scheduler._shortage_estimator_shortage_hist_gt_32 = 0
-    scheduler._shortage_estimator_total_time_ms = 0.0
-    scheduler._shortage_estimator_last_free_blocks_before = 0
-    scheduler._shortage_estimator_last_safe_upper_bound = 0
-    scheduler._shortage_estimator_last_candidate_running_reqs = 0
-    scheduler._shortage_estimator_last_candidate_running_tokens = 0
-    scheduler._shortage_estimator_last_required_new_blocks = 0
-    scheduler._shortage_estimator_last_shortage_blocks = 0
-    scheduler._shortage_estimator_last_guard_skipped = False
-    scheduler._shortage_estimator_last_actual_allocate_failures_this_step = 0
-    scheduler._shortage_estimator_last_actual_running_allocate_failures_this_step = 0
-    scheduler._shortage_estimator_last_actual_waiting_allocate_failures_this_step = 0
-    scheduler._shortage_estimator_last_actual_preempts_this_step = 0
-    scheduler._shortage_estimator_eval_steps = 0
-    scheduler._shortage_estimator_actual_running_pressure_steps = 0
-    scheduler._shortage_estimator_true_positive_steps = 0
-    scheduler._shortage_estimator_false_positive_steps = 0
-    scheduler._shortage_estimator_false_negative_steps = 0
-    scheduler._shortage_estimator_guard_skipped_but_running_pressure_steps = 0
     _init_hotpath_demotion_debug_fields(scheduler)
     scheduler.kv_cache_manager = SimpleNamespace(
-        free_demotion_attempts=0,
-        restore_intents_emitted=0,
-        allocate_slots_failures_total=0,
-        elastic_demotion_hook_calls=0,
-        free_demotion_no_demotable_victim=0,
-        free_demotion_no_elastic_full_pairs=0,
-        free_demotion_victim_candidates_checked=0,
-        free_demotion_retry_allocate_successes=0,
-        free_demotion_retry_allocate_failures=0,
-        hotpath_demotion_skip_not_historical_prefix_pairs=0,
-        hotpath_demotion_skip_not_historical_prefix_reqs=0,
-        base_metadata_skip_not_historical_prefix_pairs=0,
         base_metadata_unsafe_base_pairs_detected=0,
-        hotpath_demotion_stale_missing_request=0,
-        hotpath_demotion_stale_pair_not_found=0,
-        hotpath_demotion_stale_pair_not_native_full=0,
-        hotpath_demotion_stale_block_id_mismatch=0,
-        hotpath_demotion_stale_not_historical_prefix=0,
-        hotpath_demotion_stale_inflight_or_protected=0,
-        hotpath_demotion_stale_unknown=0,
     )
     closed_loop_summary = scheduler._format_closed_loop_debug_summary(
         scheduled_requests_this_step=0,
@@ -2333,7 +2060,6 @@ def test_manager_transition_events_track_prepare_success_failure_and_stale():
 
     manager = object.__new__(kv_manager_mod.KVCacheManager)
     manager.logical_block_state_table = table
-    manager._elastic_transition_events_applied_total = 0
     manager._elastic_transition_failed_event_count = 0
     manager._backup_debug_enabled = False
     manager._elastic_cpu_backup_warning_counts = {}
@@ -2371,6 +2097,5 @@ def test_manager_transition_events_track_prepare_success_failure_and_stale():
         ]
     )
 
-    assert manager._elastic_transition_events_applied_total == 3
     assert manager._elastic_transition_failed_event_count == 1
     assert table.get_request_entry("req-transition").num_elastic_full_pairs == 1

@@ -231,8 +231,9 @@ def _hotpath_layout_analysis_tests(transition_mod) -> None:
         failure = engine._analyze_hotpath_block_tensor_layout(inner_noncontig)
         assert isinstance(failure, transition_mod.ElasticHotpathDemotionMetrics)
         assert failure.success is False
-        assert failure.failure_reason == "unsupported_noncontiguous_inner_block"
-        assert failure.block_inner_contiguous is False
+        assert failure.demoted_pairs == 0
+        assert failure.kernel1_time_ms == 0.0
+        assert failure.kernel2_time_ms == 0.0
     finally:
         engine.shutdown()
 
@@ -330,7 +331,6 @@ def main() -> None:
     table.register_native_block("req-2", 0, 201)
     snapshot = table.get_backup_debug_snapshot()
     assert snapshot["logical_blocks_registered_total"] == 3
-    assert snapshot["pairs_created_total"] == 2
     assert snapshot["complete_pairs_total"] == 1
     assert snapshot["cpu_native_full_pairs_total"] == 0
     assert "cpu_native_to_elastic_candidates_added" not in snapshot
@@ -426,7 +426,8 @@ def main() -> None:
     assert "def emit_cpu_native_to_elastic_intents" not in manager_source
     assert "BACKUP_STORE_DEBUG" in manager_source
     assert "ELASTICKV_BACKUP_DEBUG" not in manager_source
-    assert "[ElasticKV][BackupStoreDebug][control]" in manager_source
+    assert "[ElasticKV][BackupStoreDebug]" in manager_source
+    assert "[ElasticKV][BackupStoreDebug][control]" not in manager_source
     assert "_attach_transition_feedback" in worker_v1_source
     assert "_attach_transition_feedback" in worker_v2_source
     assert "_submit_elastic_transition_tasks" in worker_v1_source

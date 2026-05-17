@@ -232,14 +232,7 @@ class EngineCore:
         )
         kernel1_time_ms = 0.0
         kernel2_time_ms = 0.0
-        total_time_ms = 0.0
         success = True
-        failure_reason = "none"
-        tensor_shape = "none"
-        tensor_stride = "none"
-        block_stride_elems = -1
-        block_numel = -1
-        block_inner_contiguous = "unknown"
         for metrics in worker_metrics:
             kernel1_time_ms = max(
                 kernel1_time_ms, float(getattr(metrics, "kernel1_time_ms", 0.0))
@@ -247,34 +240,12 @@ class EngineCore:
             kernel2_time_ms = max(
                 kernel2_time_ms, float(getattr(metrics, "kernel2_time_ms", 0.0))
             )
-            total_time_ms = max(
-                total_time_ms, float(getattr(metrics, "total_time_ms", 0.0))
-            )
             if not bool(getattr(metrics, "success", True)) and success:
                 success = False
-                failure_reason = str(
-                    getattr(metrics, "failure_reason", "worker_reported_failure")
-                )
-                tensor_shape = str(getattr(metrics, "tensor_shape", "none"))
-                tensor_stride = str(getattr(metrics, "tensor_stride", "none"))
-                block_stride_elems = int(
-                    getattr(metrics, "block_stride_elems", -1) or -1
-                )
-                block_numel = int(getattr(metrics, "block_numel", -1) or -1)
-                block_inner_contiguous = str(
-                    getattr(metrics, "block_inner_contiguous", "unknown")
-                )
         return {
             "success": success,
-            "failure_reason": failure_reason,
-            "tensor_shape": tensor_shape,
-            "tensor_stride": tensor_stride,
-            "block_stride_elems": block_stride_elems,
-            "block_numel": block_numel,
-            "block_inner_contiguous": block_inner_contiguous,
             "kernel1_time_ms": kernel1_time_ms,
             "kernel2_time_ms": kernel2_time_ms,
-            "total_time_ms": total_time_ms,
         }
 
     def _initialize_kv_caches(

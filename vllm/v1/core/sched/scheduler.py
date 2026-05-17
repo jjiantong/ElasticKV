@@ -138,44 +138,12 @@ class Scheduler(SchedulerInterface):
         self._exact_ready_requests_scheduled = 0
         self._base_ready_pairs_executed = 0
         self._base_ready_blocks_executed = 0
-        self._needs_elastic_decision_requests = 0
-        self._unavailable_requests = 0
         self._incomplete_native_tail_blocks_executed = 0
         self._scheduler_steps = 0
-        self._skipped_due_to_readiness = 0
-        self._skipped_due_to_backend_guard = 0
-        self._skipped_due_to_inflight = 0
-        self._skipped_due_to_allocation_failure = 0
         self._shortage_estimator_steps = 0
-        self._shortage_estimator_guard_skipped = 0
-        self._shortage_estimator_detailed_steps = 0
         self._shortage_estimator_predicted_pressure_steps = 0
         self._shortage_estimator_positive_shortage_blocks_sum = 0
-        self._shortage_estimator_positive_shortage_blocks_max = 0
-        self._shortage_estimator_shortage_hist_1 = 0
-        self._shortage_estimator_shortage_hist_2_4 = 0
-        self._shortage_estimator_shortage_hist_5_8 = 0
-        self._shortage_estimator_shortage_hist_9_16 = 0
-        self._shortage_estimator_shortage_hist_17_32 = 0
-        self._shortage_estimator_shortage_hist_gt_32 = 0
         self._shortage_estimator_total_time_ms = 0.0
-        self._shortage_estimator_last_free_blocks_before = 0
-        self._shortage_estimator_last_safe_upper_bound = 0
-        self._shortage_estimator_last_candidate_running_reqs = 0
-        self._shortage_estimator_last_candidate_running_tokens = 0
-        self._shortage_estimator_last_required_new_blocks = 0
-        self._shortage_estimator_last_shortage_blocks = 0
-        self._shortage_estimator_last_guard_skipped = False
-        self._shortage_estimator_last_actual_allocate_failures_this_step = 0
-        self._shortage_estimator_last_actual_running_allocate_failures_this_step = 0
-        self._shortage_estimator_last_actual_waiting_allocate_failures_this_step = 0
-        self._shortage_estimator_last_actual_preempts_this_step = 0
-        self._shortage_estimator_eval_steps = 0
-        self._shortage_estimator_actual_running_pressure_steps = 0
-        self._shortage_estimator_true_positive_steps = 0
-        self._shortage_estimator_false_positive_steps = 0
-        self._shortage_estimator_false_negative_steps = 0
-        self._shortage_estimator_guard_skipped_but_running_pressure_steps = 0
         self._closed_loop_debug_enabled = (
             _elastic_closed_loop_debug_enabled_from_env()
         )
@@ -183,33 +151,27 @@ class Scheduler(SchedulerInterface):
             _elastic_closed_loop_debug_interval_sec_from_env()
         )
         self._last_closed_loop_debug_log_at: float | None = None
+        self._run_summary_prev_busy = False
+        self._run_summary_seen_activity = False
+        self._run_summary_scheduler_steps = 0
+        self._run_summary_shortage_estimator_steps = 0
+        self._run_summary_shortage_estimator_predicted_pressure_steps = 0
+        self._run_summary_shortage_estimator_positive_shortage_blocks_sum = 0
+        self._run_summary_shortage_estimator_total_time_ms = 0.0
+        self._run_summary_hotpath_demotion_freed_blocks_sum = 0
+        self._run_summary_hotpath_demotion_kernel1_time_ms = 0.0
+        self._run_summary_hotpath_demotion_kernel2_time_ms = 0.0
+        self._run_summary_exact_ready_steps = 0
+        self._run_summary_base_ready_steps = 0
         self._hotpath_native_full_demoter: (
             Callable[[list[int], list[int]], dict[str, Any]] | None
         ) = None
         self._hotpath_demotion_attempt_steps = 0
-        self._hotpath_demotion_shortage_blocks_sum = 0
-        self._hotpath_demotion_target_pairs_sum = 0
-        self._hotpath_demotion_candidate_pairs_sum = 0
         self._hotpath_demotion_demoted_pairs_sum = 0
         self._hotpath_demotion_freed_blocks_sum = 0
-        self._hotpath_demotion_full_cover_steps = 0
-        self._hotpath_demotion_partial_cover_steps = 0
-        self._hotpath_demotion_zero_candidate_steps = 0
         self._hotpath_demotion_failed_steps = 0
         self._hotpath_demotion_kernel1_time_ms = 0.0
         self._hotpath_demotion_kernel2_time_ms = 0.0
-        self._hotpath_demotion_total_time_ms = 0.0
-        self._hotpath_demotion_last_shortage_blocks = 0
-        self._hotpath_demotion_last_target_pairs = 0
-        self._hotpath_demotion_last_candidate_pairs = 0
-        self._hotpath_demotion_last_demoted_pairs = 0
-        self._hotpath_demotion_last_freed_blocks = 0
-        self._hotpath_demotion_last_failure_reason = "none"
-        self._hotpath_demotion_last_tensor_shape = "none"
-        self._hotpath_demotion_last_tensor_stride = "none"
-        self._hotpath_demotion_last_block_stride_elems = -1
-        self._hotpath_demotion_last_block_numel = -1
-        self._hotpath_demotion_last_block_inner_contiguous = "unknown"
 
         # Scheduling constraints.
         self.max_num_running_reqs = self.scheduler_config.max_num_seqs
@@ -495,22 +457,6 @@ class Scheduler(SchedulerInterface):
             count += int(pair.pair_gpu_block_id2 is not None)
         return count
 
-    def _request_has_unsafe_inflight_transition(self, request_id: str) -> bool:
-        request_entry = self.kv_cache_manager.logical_block_state_table.get_request_entry(
-            request_id
-        )
-        if request_entry is None:
-            return False
-        for pair_id in request_entry.pair_ids:
-            pair = self.kv_cache_manager.logical_block_state_table.get_pair_by_id(pair_id)
-            if pair is None or not pair.in_flight:
-                continue
-            if not self.kv_cache_manager.logical_block_state_table._is_safe_cow_restore_in_flight(
-                pair
-            ):
-                return True
-        return False
-
     def _get_shortage_estimator_safe_upper_bound(self) -> int:
         tokens_upper_bound = (
             (self.max_num_scheduled_tokens + self.block_size - 1) // self.block_size
@@ -562,8 +508,6 @@ class Scheduler(SchedulerInterface):
 
         free_blocks_before_schedule = self.kv_cache_manager.get_num_free_blocks()
         safe_upper_bound = self._get_shortage_estimator_safe_upper_bound()
-        candidate_running_reqs = 0
-        candidate_running_tokens = 0
         required_new_blocks = 0
         shortage_blocks = 0
         guard_skipped = free_blocks_before_schedule >= safe_upper_bound
@@ -579,8 +523,6 @@ class Scheduler(SchedulerInterface):
                 )
                 if num_new_tokens == 0:
                     continue
-                candidate_running_reqs += 1
-                candidate_running_tokens += num_new_tokens
                 token_budget -= num_new_tokens
                 required_new_blocks += (
                     self.kv_cache_manager.estimate_num_blocks_to_allocate_for_running_request(
@@ -591,47 +533,23 @@ class Scheduler(SchedulerInterface):
                 )
             shortage_blocks = max(0, required_new_blocks - free_blocks_before_schedule)
 
-        self._shortage_estimator_last_free_blocks_before = free_blocks_before_schedule
-        self._shortage_estimator_last_safe_upper_bound = safe_upper_bound
-        self._shortage_estimator_last_candidate_running_reqs = candidate_running_reqs
-        self._shortage_estimator_last_candidate_running_tokens = (
-            candidate_running_tokens
-        )
-        self._shortage_estimator_last_required_new_blocks = required_new_blocks
-        self._shortage_estimator_last_shortage_blocks = shortage_blocks
-        self._shortage_estimator_last_guard_skipped = guard_skipped
-
         if self._closed_loop_debug_enabled:
+            self._ensure_run_summary_fields_initialized()
             self._shortage_estimator_steps += 1
-            if guard_skipped:
-                self._shortage_estimator_guard_skipped += 1
-            else:
-                self._shortage_estimator_detailed_steps += 1
+            self._run_summary_shortage_estimator_steps += 1
             if shortage_blocks > 0:
                 self._shortage_estimator_predicted_pressure_steps += 1
+                self._run_summary_shortage_estimator_predicted_pressure_steps += 1
                 self._shortage_estimator_positive_shortage_blocks_sum += (
                     shortage_blocks
                 )
-                self._shortage_estimator_positive_shortage_blocks_max = max(
-                    self._shortage_estimator_positive_shortage_blocks_max,
-                    shortage_blocks,
+                self._run_summary_shortage_estimator_positive_shortage_blocks_sum += (
+                    shortage_blocks
                 )
-                if shortage_blocks == 1:
-                    self._shortage_estimator_shortage_hist_1 += 1
-                elif shortage_blocks <= 4:
-                    self._shortage_estimator_shortage_hist_2_4 += 1
-                elif shortage_blocks <= 8:
-                    self._shortage_estimator_shortage_hist_5_8 += 1
-                elif shortage_blocks <= 16:
-                    self._shortage_estimator_shortage_hist_9_16 += 1
-                elif shortage_blocks <= 32:
-                    self._shortage_estimator_shortage_hist_17_32 += 1
-                else:
-                    self._shortage_estimator_shortage_hist_gt_32 += 1
             assert timer_start is not None
-            self._shortage_estimator_total_time_ms += (
-                time.perf_counter() - timer_start
-            ) * 1000.0
+            elapsed_ms = (time.perf_counter() - timer_start) * 1000.0
+            self._shortage_estimator_total_time_ms += elapsed_ms
+            self._run_summary_shortage_estimator_total_time_ms += elapsed_ms
 
         return shortage_blocks
 
@@ -641,26 +559,13 @@ class Scheduler(SchedulerInterface):
         *,
         request_historical_frontiers: dict[str, int] | None = None,
     ) -> bool:
-        self._hotpath_demotion_last_shortage_blocks = shortage_blocks
-        self._hotpath_demotion_last_target_pairs = 0
-        self._hotpath_demotion_last_candidate_pairs = 0
-        self._hotpath_demotion_last_demoted_pairs = 0
-        self._hotpath_demotion_last_freed_blocks = 0
-        self._hotpath_demotion_last_failure_reason = "none"
-        self._hotpath_demotion_last_tensor_shape = "none"
-        self._hotpath_demotion_last_tensor_stride = "none"
-        self._hotpath_demotion_last_block_stride_elems = -1
-        self._hotpath_demotion_last_block_numel = -1
-        self._hotpath_demotion_last_block_inner_contiguous = "unknown"
         if shortage_blocks <= 0:
             return False
 
         target_pairs = min(shortage_blocks, HOTPATH_DEMOTION_MAX_PAIRS)
-        self._hotpath_demotion_last_target_pairs = target_pairs
         if self._closed_loop_debug_enabled:
+            self._ensure_run_summary_fields_initialized()
             self._hotpath_demotion_attempt_steps += 1
-            self._hotpath_demotion_shortage_blocks_sum += shortage_blocks
-            self._hotpath_demotion_target_pairs_sum += target_pairs
 
         candidate_requests = self._get_prepare_scan_order_requests()
         candidates = self.kv_cache_manager.collect_hotpath_demotion_candidate_pairs(
@@ -668,14 +573,7 @@ class Scheduler(SchedulerInterface):
             target_pairs=target_pairs,
             request_historical_frontiers=request_historical_frontiers,
         )
-        self._hotpath_demotion_last_candidate_pairs = len(candidates)
-        if self._closed_loop_debug_enabled:
-            self._hotpath_demotion_candidate_pairs_sum += len(candidates)
-
         if not candidates:
-            self._hotpath_demotion_last_failure_reason = "no_candidates"
-            if self._closed_loop_debug_enabled:
-                self._hotpath_demotion_zero_candidate_steps += 1
             return True
 
         valid_candidates = self.kv_cache_manager.filter_hotpath_demotion_candidates(
@@ -683,11 +581,9 @@ class Scheduler(SchedulerInterface):
             request_historical_frontiers=request_historical_frontiers,
         )
         if not valid_candidates:
-            self._hotpath_demotion_last_failure_reason = "stale_candidates"
             return True
 
         if self._hotpath_native_full_demoter is None:
-            self._hotpath_demotion_last_failure_reason = "callback_unavailable"
             if self._closed_loop_debug_enabled:
                 self._hotpath_demotion_failed_steps += 1
             return True
@@ -698,42 +594,23 @@ class Scheduler(SchedulerInterface):
                 [candidate.pair_gpu_block_id2 for candidate in valid_candidates],
             )
         except Exception as exc:
-            self._hotpath_demotion_last_failure_reason = (
-                f"kernel_failure:{type(exc).__name__}"
-            )
             if self._closed_loop_debug_enabled:
                 self._hotpath_demotion_failed_steps += 1
             raise
 
         if not bool(metrics.get("success", True)):
-            self._hotpath_demotion_last_failure_reason = str(
-                metrics.get("failure_reason", "worker_reported_failure")
-            )
-            self._hotpath_demotion_last_tensor_shape = str(
-                metrics.get("tensor_shape", "none")
-            )
-            self._hotpath_demotion_last_tensor_stride = str(
-                metrics.get("tensor_stride", "none")
-            )
-            self._hotpath_demotion_last_block_stride_elems = int(
-                metrics.get("block_stride_elems", -1) or -1
-            )
-            self._hotpath_demotion_last_block_numel = int(
-                metrics.get("block_numel", -1) or -1
-            )
-            self._hotpath_demotion_last_block_inner_contiguous = str(
-                metrics.get("block_inner_contiguous", "unknown")
-            )
             if self._closed_loop_debug_enabled:
+                self._ensure_run_summary_fields_initialized()
                 self._hotpath_demotion_failed_steps += 1
-                self._hotpath_demotion_kernel1_time_ms += float(
-                    metrics.get("kernel1_time_ms", 0.0)
+                kernel1_time_ms = float(metrics.get("kernel1_time_ms", 0.0))
+                kernel2_time_ms = float(metrics.get("kernel2_time_ms", 0.0))
+                self._hotpath_demotion_kernel1_time_ms += kernel1_time_ms
+                self._hotpath_demotion_kernel2_time_ms += kernel2_time_ms
+                self._run_summary_hotpath_demotion_kernel1_time_ms += (
+                    kernel1_time_ms
                 )
-                self._hotpath_demotion_kernel2_time_ms += float(
-                    metrics.get("kernel2_time_ms", 0.0)
-                )
-                self._hotpath_demotion_total_time_ms += float(
-                    metrics.get("total_time_ms", 0.0)
+                self._run_summary_hotpath_demotion_kernel2_time_ms += (
+                    kernel2_time_ms
                 )
             return True
 
@@ -743,69 +620,19 @@ class Scheduler(SchedulerInterface):
                 request_historical_frontiers=request_historical_frontiers,
             )
         )
-        self._hotpath_demotion_last_demoted_pairs = demoted_pairs
-        self._hotpath_demotion_last_freed_blocks = freed_blocks
-        if demoted_pairs == 0:
-            self._hotpath_demotion_last_failure_reason = "stale_candidates"
 
         if self._closed_loop_debug_enabled:
+            self._ensure_run_summary_fields_initialized()
             self._hotpath_demotion_demoted_pairs_sum += demoted_pairs
             self._hotpath_demotion_freed_blocks_sum += freed_blocks
-            self._hotpath_demotion_kernel1_time_ms += float(
-                metrics.get("kernel1_time_ms", 0.0)
-            )
-            self._hotpath_demotion_kernel2_time_ms += float(
-                metrics.get("kernel2_time_ms", 0.0)
-            )
-            self._hotpath_demotion_total_time_ms += float(
-                metrics.get("total_time_ms", 0.0)
-            )
-            if freed_blocks >= shortage_blocks:
-                self._hotpath_demotion_full_cover_steps += 1
-            elif freed_blocks > 0:
-                self._hotpath_demotion_partial_cover_steps += 1
+            self._run_summary_hotpath_demotion_freed_blocks_sum += freed_blocks
+            kernel1_time_ms = float(metrics.get("kernel1_time_ms", 0.0))
+            kernel2_time_ms = float(metrics.get("kernel2_time_ms", 0.0))
+            self._hotpath_demotion_kernel1_time_ms += kernel1_time_ms
+            self._hotpath_demotion_kernel2_time_ms += kernel2_time_ms
+            self._run_summary_hotpath_demotion_kernel1_time_ms += kernel1_time_ms
+            self._run_summary_hotpath_demotion_kernel2_time_ms += kernel2_time_ms
         return True
-
-    def _update_shortage_estimator_eval_counters(
-        self,
-        *,
-        running_allocate_failures_this_step: int,
-        waiting_allocate_failures_this_step: int,
-        actual_preempts_this_step: int,
-    ) -> None:
-        self._shortage_estimator_last_actual_running_allocate_failures_this_step = (
-            running_allocate_failures_this_step
-        )
-        self._shortage_estimator_last_actual_waiting_allocate_failures_this_step = (
-            waiting_allocate_failures_this_step
-        )
-        self._shortage_estimator_last_actual_allocate_failures_this_step = (
-            running_allocate_failures_this_step
-            + waiting_allocate_failures_this_step
-        )
-        self._shortage_estimator_last_actual_preempts_this_step = (
-            actual_preempts_this_step
-        )
-
-        if not self._closed_loop_debug_enabled:
-            return
-
-        predicted_pressure = self._shortage_estimator_last_shortage_blocks > 0
-        actual_running_pressure = (
-            running_allocate_failures_this_step > 0
-            or actual_preempts_this_step > 0
-        )
-        self._shortage_estimator_eval_steps += 1
-        if actual_running_pressure:
-            self._shortage_estimator_actual_running_pressure_steps += 1
-        if predicted_pressure and actual_running_pressure:
-            self._shortage_estimator_true_positive_steps += 1
-        elif predicted_pressure and not actual_running_pressure:
-            self._shortage_estimator_false_positive_steps += 1
-        elif not predicted_pressure and actual_running_pressure:
-            self._shortage_estimator_false_negative_steps += 1
-        if self._shortage_estimator_last_guard_skipped and actual_running_pressure:
-            self._shortage_estimator_guard_skipped_but_running_pressure_steps += 1
 
     def _maybe_log_closed_loop_debug_summary(
         self,
@@ -833,6 +660,92 @@ class Scheduler(SchedulerInterface):
             ),
         )
 
+    def _mark_run_summary_busy(self) -> None:
+        if not self._closed_loop_debug_enabled:
+            return
+        self._ensure_run_summary_fields_initialized()
+        self._run_summary_seen_activity = True
+        self._run_summary_prev_busy = True
+
+    def _ensure_run_summary_fields_initialized(self) -> None:
+        if hasattr(self, "_run_summary_scheduler_steps"):
+            return
+        self._run_summary_prev_busy = False
+        self._run_summary_seen_activity = False
+        self._reset_run_summary_counters()
+
+    def _record_run_summary_scheduler_step(self) -> None:
+        if not self._closed_loop_debug_enabled:
+            return
+        self._ensure_run_summary_fields_initialized()
+        self._run_summary_scheduler_steps += 1
+
+    def _record_run_summary_step_readiness(
+        self,
+        *,
+        scheduled_requests_this_step: int,
+        step_base_ready_requests: int,
+    ) -> None:
+        if not self._closed_loop_debug_enabled or scheduled_requests_this_step == 0:
+            return
+        self._ensure_run_summary_fields_initialized()
+        if step_base_ready_requests > 0:
+            self._run_summary_base_ready_steps += 1
+        else:
+            self._run_summary_exact_ready_steps += 1
+
+    def _observe_run_summary_queue_state(self) -> None:
+        if not self._closed_loop_debug_enabled:
+            return
+        self._ensure_run_summary_fields_initialized()
+        busy = len(self.running) > 0 or len(self.waiting) > 0
+        if busy:
+            self._mark_run_summary_busy()
+            return
+        if self._run_summary_prev_busy and self._run_summary_seen_activity:
+            logger.info("%s", self._format_run_summary())
+            self._reset_run_summary_counters()
+            self._run_summary_seen_activity = False
+        self._run_summary_prev_busy = False
+
+    def _reset_run_summary_counters(self) -> None:
+        self._run_summary_scheduler_steps = 0
+        self._run_summary_shortage_estimator_steps = 0
+        self._run_summary_shortage_estimator_predicted_pressure_steps = 0
+        self._run_summary_shortage_estimator_positive_shortage_blocks_sum = 0
+        self._run_summary_shortage_estimator_total_time_ms = 0.0
+        self._run_summary_hotpath_demotion_freed_blocks_sum = 0
+        self._run_summary_hotpath_demotion_kernel1_time_ms = 0.0
+        self._run_summary_hotpath_demotion_kernel2_time_ms = 0.0
+        self._run_summary_exact_ready_steps = 0
+        self._run_summary_base_ready_steps = 0
+
+    def _format_run_summary(self) -> str:
+        self._ensure_run_summary_fields_initialized()
+        return (
+            "[ElasticKV][RunSummary] scheduler_steps=%d "
+            "shortage_estimator_steps=%d "
+            "shortage_estimator_predicted_pressure_steps=%d "
+            "shortage_estimator_positive_shortage_blocks_sum=%d "
+            "shortage_estimator_total_time_ms=%.3f "
+            "hotpath_demotion_freed_blocks_sum=%d "
+            "hotpath_demotion_kernel1_time_ms=%.3f "
+            "hotpath_demotion_kernel2_time_ms=%.3f "
+            "exact_ready_steps=%d "
+            "base_ready_steps=%d"
+        ) % (
+            self._run_summary_scheduler_steps,
+            self._run_summary_shortage_estimator_steps,
+            self._run_summary_shortage_estimator_predicted_pressure_steps,
+            self._run_summary_shortage_estimator_positive_shortage_blocks_sum,
+            self._run_summary_shortage_estimator_total_time_ms,
+            self._run_summary_hotpath_demotion_freed_blocks_sum,
+            self._run_summary_hotpath_demotion_kernel1_time_ms,
+            self._run_summary_hotpath_demotion_kernel2_time_ms,
+            self._run_summary_exact_ready_steps,
+            self._run_summary_base_ready_steps,
+        )
+
     def _format_closed_loop_debug_summary(
         self,
         *,
@@ -844,80 +757,10 @@ class Scheduler(SchedulerInterface):
             "[ElasticKV][ClosedLoopDebug] scheduler_steps=%d num_waiting=%d "
             "num_running=%d scheduled_requests_this_step=%d "
             "exact_ready_requests=%d base_ready_requests=%d "
-            "needs_elastic_decision_requests=%d unavailable_requests=%d "
-            "skipped_due_to_readiness=%d skipped_due_to_backend_guard=%d "
-            "skipped_due_to_inflight=%d skipped_due_to_allocation_failure=%d "
-            "free_demotion_attempts=%d base_ready_requests_scheduled=%d "
-            "restore_intents_emitted=%d allocate_slots_failures_total=%d "
-            "elastic_demotion_hook_calls=%d free_demotion_no_demotable_victim=%d "
-            "free_demotion_no_elastic_full_pairs=%d "
-            "free_demotion_victim_candidates_checked=%d "
-            "free_demotion_retry_allocate_successes=%d "
-            "free_demotion_retry_allocate_failures=%d "
-            "shortage_estimator_steps=%d "
-            "shortage_estimator_guard_skipped=%d "
-            "shortage_estimator_detailed_steps=%d "
-            "shortage_estimator_free_blocks_before=%d "
-            "shortage_estimator_safe_upper_bound=%d "
-            "shortage_estimator_candidate_running_reqs=%d "
-            "shortage_estimator_candidate_running_tokens=%d "
-            "shortage_estimator_required_new_blocks=%d "
-            "shortage_estimator_shortage_blocks=%d "
-            "shortage_estimator_predicted_pressure_steps=%d "
-            "shortage_estimator_positive_shortage_blocks_sum=%d "
-            "shortage_estimator_positive_shortage_blocks_max=%d "
-            "shortage_estimator_shortage_hist_1=%d "
-            "shortage_estimator_shortage_hist_2_4=%d "
-            "shortage_estimator_shortage_hist_5_8=%d "
-            "shortage_estimator_shortage_hist_9_16=%d "
-            "shortage_estimator_shortage_hist_17_32=%d "
-            "shortage_estimator_shortage_hist_gt_32=%d "
-            "shortage_estimator_eval_steps=%d "
-            "shortage_estimator_actual_running_pressure_steps=%d "
-            "shortage_estimator_true_positive_steps=%d "
-            "shortage_estimator_false_positive_steps=%d "
-            "shortage_estimator_false_negative_steps=%d "
-            "shortage_estimator_guard_skipped_but_running_pressure_steps=%d "
-            "shortage_estimator_actual_allocate_failures_this_step=%d "
-            "shortage_estimator_actual_running_allocate_failures_this_step=%d "
-            "shortage_estimator_actual_waiting_allocate_failures_this_step=%d "
-            "shortage_estimator_actual_preempts_this_step=%d "
-            "shortage_estimator_total_time_ms=%.3f "
             "hotpath_demotion_attempt_steps=%d "
-            "hotpath_demotion_shortage_blocks_sum=%d "
-            "hotpath_demotion_target_pairs_sum=%d "
-            "hotpath_demotion_candidate_pairs_sum=%d "
             "hotpath_demotion_demoted_pairs_sum=%d "
-            "hotpath_demotion_freed_blocks_sum=%d "
-            "hotpath_demotion_full_cover_steps=%d "
-            "hotpath_demotion_partial_cover_steps=%d "
-            "hotpath_demotion_zero_candidate_steps=%d "
             "hotpath_demotion_failed_steps=%d "
-            "hotpath_demotion_kernel1_time_ms=%.3f "
-            "hotpath_demotion_kernel2_time_ms=%.3f "
-            "hotpath_demotion_total_time_ms=%.3f "
-            "hotpath_demotion_last_shortage_blocks=%d "
-            "hotpath_demotion_last_target_pairs=%d "
-            "hotpath_demotion_last_candidate_pairs=%d "
-            "hotpath_demotion_last_demoted_pairs=%d "
-            "hotpath_demotion_last_freed_blocks=%d "
-            "hotpath_demotion_last_failure_reason=%s "
-            "hotpath_demotion_last_tensor_shape=%s "
-            "hotpath_demotion_last_tensor_stride=%s "
-            "hotpath_demotion_last_block_stride_elems=%d "
-            "hotpath_demotion_last_block_numel=%d "
-            "hotpath_demotion_last_block_inner_contiguous=%s "
-            "hotpath_demotion_skip_not_historical_prefix_pairs=%d "
-            "hotpath_demotion_skip_not_historical_prefix_reqs=%d "
-            "base_metadata_skip_not_historical_prefix_pairs=%d "
-            "base_metadata_unsafe_base_pairs_detected=%d "
-            "hotpath_demotion_stale_missing_request=%d "
-            "hotpath_demotion_stale_pair_not_found=%d "
-            "hotpath_demotion_stale_pair_not_native_full=%d "
-            "hotpath_demotion_stale_block_id_mismatch=%d "
-            "hotpath_demotion_stale_not_historical_prefix=%d "
-            "hotpath_demotion_stale_inflight_or_protected=%d "
-            "hotpath_demotion_stale_unknown=%d"
+            "base_metadata_unsafe_base_pairs_detected=%d"
         ) % (
             self._scheduler_steps,
             len(self.waiting),
@@ -925,86 +768,10 @@ class Scheduler(SchedulerInterface):
             scheduled_requests_this_step,
             step_exact_ready_requests,
             step_base_ready_requests,
-            self._needs_elastic_decision_requests,
-            self._unavailable_requests,
-            self._skipped_due_to_readiness,
-            self._skipped_due_to_backend_guard,
-            self._skipped_due_to_inflight,
-            self._skipped_due_to_allocation_failure,
-            self.kv_cache_manager.free_demotion_attempts,
-            self._base_ready_requests_scheduled,
-            self.kv_cache_manager.restore_intents_emitted,
-            self.kv_cache_manager.allocate_slots_failures_total,
-            self.kv_cache_manager.elastic_demotion_hook_calls,
-            self.kv_cache_manager.free_demotion_no_demotable_victim,
-            self.kv_cache_manager.free_demotion_no_elastic_full_pairs,
-            self.kv_cache_manager.free_demotion_victim_candidates_checked,
-            self.kv_cache_manager.free_demotion_retry_allocate_successes,
-            self.kv_cache_manager.free_demotion_retry_allocate_failures,
-            self._shortage_estimator_steps,
-            self._shortage_estimator_guard_skipped,
-            self._shortage_estimator_detailed_steps,
-            self._shortage_estimator_last_free_blocks_before,
-            self._shortage_estimator_last_safe_upper_bound,
-            self._shortage_estimator_last_candidate_running_reqs,
-            self._shortage_estimator_last_candidate_running_tokens,
-            self._shortage_estimator_last_required_new_blocks,
-            self._shortage_estimator_last_shortage_blocks,
-            self._shortage_estimator_predicted_pressure_steps,
-            self._shortage_estimator_positive_shortage_blocks_sum,
-            self._shortage_estimator_positive_shortage_blocks_max,
-            self._shortage_estimator_shortage_hist_1,
-            self._shortage_estimator_shortage_hist_2_4,
-            self._shortage_estimator_shortage_hist_5_8,
-            self._shortage_estimator_shortage_hist_9_16,
-            self._shortage_estimator_shortage_hist_17_32,
-            self._shortage_estimator_shortage_hist_gt_32,
-            self._shortage_estimator_eval_steps,
-            self._shortage_estimator_actual_running_pressure_steps,
-            self._shortage_estimator_true_positive_steps,
-            self._shortage_estimator_false_positive_steps,
-            self._shortage_estimator_false_negative_steps,
-            self._shortage_estimator_guard_skipped_but_running_pressure_steps,
-            self._shortage_estimator_last_actual_allocate_failures_this_step,
-            self._shortage_estimator_last_actual_running_allocate_failures_this_step,
-            self._shortage_estimator_last_actual_waiting_allocate_failures_this_step,
-            self._shortage_estimator_last_actual_preempts_this_step,
-            self._shortage_estimator_total_time_ms,
             self._hotpath_demotion_attempt_steps,
-            self._hotpath_demotion_shortage_blocks_sum,
-            self._hotpath_demotion_target_pairs_sum,
-            self._hotpath_demotion_candidate_pairs_sum,
             self._hotpath_demotion_demoted_pairs_sum,
-            self._hotpath_demotion_freed_blocks_sum,
-            self._hotpath_demotion_full_cover_steps,
-            self._hotpath_demotion_partial_cover_steps,
-            self._hotpath_demotion_zero_candidate_steps,
             self._hotpath_demotion_failed_steps,
-            self._hotpath_demotion_kernel1_time_ms,
-            self._hotpath_demotion_kernel2_time_ms,
-            self._hotpath_demotion_total_time_ms,
-            self._hotpath_demotion_last_shortage_blocks,
-            self._hotpath_demotion_last_target_pairs,
-            self._hotpath_demotion_last_candidate_pairs,
-            self._hotpath_demotion_last_demoted_pairs,
-            self._hotpath_demotion_last_freed_blocks,
-            self._hotpath_demotion_last_failure_reason,
-            self._hotpath_demotion_last_tensor_shape,
-            self._hotpath_demotion_last_tensor_stride,
-            self._hotpath_demotion_last_block_stride_elems,
-            self._hotpath_demotion_last_block_numel,
-            self._hotpath_demotion_last_block_inner_contiguous,
-            self.kv_cache_manager.hotpath_demotion_skip_not_historical_prefix_pairs,
-            self.kv_cache_manager.hotpath_demotion_skip_not_historical_prefix_reqs,
-            self.kv_cache_manager.base_metadata_skip_not_historical_prefix_pairs,
             self.kv_cache_manager.base_metadata_unsafe_base_pairs_detected,
-            self.kv_cache_manager.hotpath_demotion_stale_missing_request,
-            self.kv_cache_manager.hotpath_demotion_stale_pair_not_found,
-            self.kv_cache_manager.hotpath_demotion_stale_pair_not_native_full,
-            self.kv_cache_manager.hotpath_demotion_stale_block_id_mismatch,
-            self.kv_cache_manager.hotpath_demotion_stale_not_historical_prefix,
-            self.kv_cache_manager.hotpath_demotion_stale_inflight_or_protected,
-            self.kv_cache_manager.hotpath_demotion_stale_unknown,
         )
 
     def _resolve_request_readiness(
@@ -1023,20 +790,14 @@ class Scheduler(SchedulerInterface):
         if readiness == ElasticRequestReadiness.BASE_READY:
             self._base_ready_requests_detected += 1
             if not self._elastic_backend_enabled:
-                self._skipped_due_to_backend_guard += 1
                 raise RuntimeError(
                     "ElasticKV BASE_READY execution requires "
                     "--attention-backend ELASTIC_TRITON_ATTN"
                 )
             return readiness
         if readiness == ElasticRequestReadiness.UNAVAILABLE:
-            self._unavailable_requests += 1
-            self._skipped_due_to_readiness += 1
-            if self._request_has_unsafe_inflight_transition(request.request_id):
-                self._skipped_due_to_inflight += 1
             return None
 
-        self._needs_elastic_decision_requests += 1
         request_entry = self.kv_cache_manager.logical_block_state_table.get_request_entry(
             request.request_id
         )
@@ -1060,7 +821,6 @@ class Scheduler(SchedulerInterface):
         readiness = self.kv_cache_manager.get_request_readiness(request.request_id)
         if readiness == ElasticRequestReadiness.BASE_READY:
             if not self._elastic_backend_enabled:
-                self._skipped_due_to_backend_guard += 1
                 raise RuntimeError(
                     "ElasticKV BASE_READY execution requires "
                     "--attention-backend ELASTIC_TRITON_ATTN"
@@ -1078,7 +838,6 @@ class Scheduler(SchedulerInterface):
                     )
                 except ValueError:
                     continue
-        self._skipped_due_to_readiness += 1
         return None
 
     def _try_elastic_demotion_before_preempt(
@@ -1087,24 +846,19 @@ class Scheduler(SchedulerInterface):
         num_new_tokens: int,
         scheduled_req_ids: set[str],
     ) -> KVCacheBlocks | None:
-        self.kv_cache_manager.elastic_demotion_hook_calls += 1
         candidate_requests = list(self._iter_prepare_candidate_requests(scheduled_req_ids))
         if request.request_id not in scheduled_req_ids:
             candidate_requests.insert(0, request)
         seen_req_ids: set[str] = set()
-        saw_elastic_full_pairs = False
         for victim in candidate_requests:
             if victim.request_id in seen_req_ids:
                 continue
             seen_req_ids.add(victim.request_id)
-            self.kv_cache_manager.free_demotion_victim_candidates_checked += 1
             request_entry = self.kv_cache_manager.logical_block_state_table.get_request_entry(
                 victim.request_id
             )
             if request_entry is None:
                 continue
-            if request_entry.num_elastic_full_pairs > 0:
-                saw_elastic_full_pairs = True
             if not request_entry.demotable_pair_ids:
                 continue
             for pair_id in tuple(sorted(request_entry.demotable_pair_ids)):
@@ -1115,15 +869,9 @@ class Scheduler(SchedulerInterface):
                         num_lookahead_tokens=self.num_lookahead_tokens,
                     )
                     if retry_blocks is not None:
-                        self.kv_cache_manager.free_demotion_retry_allocate_successes += 1
                         self._elastic_preempt_avoided_count += 1
                         self._free_demotion_before_preempt_success_count += 1
                         return retry_blocks
-                    self.kv_cache_manager.free_demotion_retry_allocate_failures += 1
-        if saw_elastic_full_pairs:
-            self.kv_cache_manager.free_demotion_no_demotable_victim += 1
-        else:
-            self.kv_cache_manager.free_demotion_no_elastic_full_pairs += 1
         return None
 
     def _emit_gpu_prepare_intents(
@@ -1161,6 +909,11 @@ class Scheduler(SchedulerInterface):
 
     def schedule(self) -> SchedulerOutput:
         self._scheduler_steps += 1
+        if self._closed_loop_debug_enabled and (
+            len(self.running) > 0 or len(self.waiting) > 0
+        ):
+            self._mark_run_summary_busy()
+            self._record_run_summary_scheduler_step()
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
         # Each request just has the num_computed_tokens and
@@ -1192,17 +945,9 @@ class Scheduler(SchedulerInterface):
             request.request_id: min(request.num_computed_tokens, self.max_model_len)
             for request in self.running
         }
-        running_allocate_failures_this_step = 0
-        waiting_allocate_failures_this_step = 0
 
         # For logging.
         scheduled_timestamp = time.monotonic()
-        # Capture cumulative counters before this scheduler step starts so we can
-        # publish same-step actual outcomes after native scheduling finishes.
-        allocate_failures_before_schedule = (
-            self.kv_cache_manager.allocate_slots_failures_total
-        )
-        native_preempt_count_before_schedule = self._native_preempt_count
         shortage_blocks = self._run_running_block_shortage_estimator()
         skip_waiting_admission = self._maybe_run_hotpath_native_full_demotion(
             shortage_blocks,
@@ -1317,7 +1062,6 @@ class Scheduler(SchedulerInterface):
                         # The request can be scheduled.
                         break
                     self.kv_cache_manager.allocate_slots_failures_total += 1
-                    running_allocate_failures_this_step += 1
 
                     demoted_retry_blocks = self._try_elastic_demotion_before_preempt(
                         request,
@@ -1369,7 +1113,6 @@ class Scheduler(SchedulerInterface):
 
             if new_blocks is None:
                 # Cannot schedule this request.
-                self._skipped_due_to_allocation_failure += 1
                 break
 
             # Schedule the request.
@@ -1630,7 +1373,6 @@ class Scheduler(SchedulerInterface):
 
                 if new_blocks is None:
                     self.kv_cache_manager.allocate_slots_failures_total += 1
-                    waiting_allocate_failures_this_step += 1
                     demoted_retry_blocks = self._try_elastic_demotion_before_preempt(
                         request,
                         num_new_tokens,
@@ -1644,7 +1386,6 @@ class Scheduler(SchedulerInterface):
                         # cache manager.
                         if request.has_encoder_inputs:
                             self.encoder_cache_manager.free(request)
-                        self._skipped_due_to_allocation_failure += 1
                         break
 
                 # KVTransfer: the connector uses this info to determine
@@ -1811,39 +1552,22 @@ class Scheduler(SchedulerInterface):
 
         self._emit_restore_intents(scheduled_req_ids, elastic_restore_tasks)
         self.kv_cache_manager.maybe_log_backup_debug_summary()
-        # Overwrite the per-step actual outcome snapshot only after scheduling
-        # completes, so the debug summary for this step lines up prediction and
-        # actual outcomes from the same scheduler step.
-        actual_preempts_this_step = (
-            self._native_preempt_count - native_preempt_count_before_schedule
+        step_exact_ready_requests = sum(
+            readiness == ElasticRequestReadiness.EXACT_READY
+            for readiness in scheduled_req_readiness.values()
         )
-        actual_allocate_failures_this_step = (
-            self.kv_cache_manager.allocate_slots_failures_total
-            - allocate_failures_before_schedule
+        step_base_ready_requests = sum(
+            readiness == ElasticRequestReadiness.BASE_READY
+            for readiness in scheduled_req_readiness.values()
         )
-        assert actual_allocate_failures_this_step == (
-            running_allocate_failures_this_step
-            + waiting_allocate_failures_this_step
-        )
-        self._update_shortage_estimator_eval_counters(
-            running_allocate_failures_this_step=(
-                running_allocate_failures_this_step
-            ),
-            waiting_allocate_failures_this_step=(
-                waiting_allocate_failures_this_step
-            ),
-            actual_preempts_this_step=actual_preempts_this_step,
+        self._record_run_summary_step_readiness(
+            scheduled_requests_this_step=len(num_scheduled_tokens),
+            step_base_ready_requests=step_base_ready_requests,
         )
         self._maybe_log_closed_loop_debug_summary(
             scheduled_requests_this_step=len(num_scheduled_tokens),
-            step_exact_ready_requests=sum(
-                readiness == ElasticRequestReadiness.EXACT_READY
-                for readiness in scheduled_req_readiness.values()
-            ),
-            step_base_ready_requests=sum(
-                readiness == ElasticRequestReadiness.BASE_READY
-                for readiness in scheduled_req_readiness.values()
-            ),
+            step_exact_ready_requests=step_exact_ready_requests,
+            step_base_ready_requests=step_base_ready_requests,
         )
 
         scheduler_output = SchedulerOutput(
@@ -1885,6 +1609,7 @@ class Scheduler(SchedulerInterface):
 
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
+        self._observe_run_summary_queue_state()
         return scheduler_output
 
     def _preempt_request(self, request: Request, timestamp: float) -> None:
@@ -2471,6 +2196,7 @@ class Scheduler(SchedulerInterface):
                         finished_requests=finished_set
                     )
             finished_req_ids.clear()
+        self._observe_run_summary_queue_state()
 
         if (
             stats := self.make_stats(
@@ -2647,6 +2373,7 @@ class Scheduler(SchedulerInterface):
                 request.streaming_queue = deque()
             self.waiting.add_request(request)
             self.requests[request.request_id] = request
+            self._mark_run_summary_busy()
             if self.log_stats:
                 request.record_event(EngineCoreEventType.QUEUED)
 
@@ -2693,6 +2420,7 @@ class Scheduler(SchedulerInterface):
         for request in valid_requests:
             request.status = finished_status
             self._free_request(request)
+        self._observe_run_summary_queue_state()
 
     def _free_request(self, request: Request) -> dict[str, Any] | None:
         assert request.is_finished()
@@ -2802,9 +2530,6 @@ class Scheduler(SchedulerInterface):
         connector_stats_payload = (
             kv_connector_stats.data if kv_connector_stats else None
         )
-        logical_snapshot = (
-            self.kv_cache_manager.logical_block_state_table.get_backup_debug_snapshot()
-        )
         return SchedulerStats(
             num_running_reqs=len(self.running),
             num_waiting_reqs=len(self.waiting),
@@ -2830,21 +2555,11 @@ class Scheduler(SchedulerInterface):
             base_ready_requests_scheduled=self._base_ready_requests_scheduled,
             base_ready_pairs_executed=self._base_ready_pairs_executed,
             base_ready_blocks_executed=self._base_ready_blocks_executed,
-            needs_elastic_decision_requests=self._needs_elastic_decision_requests,
-            unavailable_requests=self._unavailable_requests,
             incomplete_native_tail_blocks_executed=self._incomplete_native_tail_blocks_executed,
-            free_demotion_attempts=self.kv_cache_manager.free_demotion_attempts,
             free_demotion_successes=self.kv_cache_manager.free_demotion_successes,
             free_demoted_pairs=self.kv_cache_manager.free_demoted_pairs,
             free_demoted_blocks=self.kv_cache_manager.free_demoted_blocks,
             allocate_slots_failures_total=self.kv_cache_manager.allocate_slots_failures_total,
-            elastic_demotion_hook_calls=self.kv_cache_manager.elastic_demotion_hook_calls,
-            free_demotion_no_demotable_victim=self.kv_cache_manager.free_demotion_no_demotable_victim,
-            free_demotion_no_elastic_full_pairs=self.kv_cache_manager.free_demotion_no_elastic_full_pairs,
-            free_demotion_victim_candidates_checked=self.kv_cache_manager.free_demotion_victim_candidates_checked,
-            free_demotion_retry_allocate_successes=self.kv_cache_manager.free_demotion_retry_allocate_successes,
-            free_demotion_retry_allocate_failures=self.kv_cache_manager.free_demotion_retry_allocate_failures,
-            restore_candidates_added=logical_snapshot["restore_candidates_added_total"],
             restore_candidates_checked=self.kv_cache_manager.restore_candidates_checked,
             restore_intents_emitted=self.kv_cache_manager.restore_intents_emitted,
             restore_load_tasks_submitted=self.kv_cache_manager.restore_load_tasks_submitted,
