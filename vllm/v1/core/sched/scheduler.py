@@ -158,7 +158,6 @@ class Scheduler(SchedulerInterface):
         self._run_summary_prev_busy = False
         self._run_summary_seen_activity = False
         self._run_summary_scheduler_steps = 0
-        self._run_summary_shortage_estimator_steps = 0
         self._run_summary_shortage_estimator_predicted_pressure_steps = 0
         self._run_summary_shortage_estimator_positive_shortage_blocks_sum = 0
         self._run_summary_shortage_estimator_total_time_ms = 0.0
@@ -167,6 +166,13 @@ class Scheduler(SchedulerInterface):
         self._run_summary_hotpath_demotion_kernel2_time_ms = 0.0
         self._run_summary_exact_ready_steps = 0
         self._run_summary_base_ready_steps = 0
+        self._run_summary_post_schedule_free_gpu_blocks_sum = 0
+        self._run_summary_post_schedule_free_gpu_blocks_steps = 0
+        self._run_summary_post_schedule_free_gpu_blocks_max = 0
+        self._run_summary_pressure_post_schedule_free_gpu_blocks_sum = 0
+        self._run_summary_pressure_post_schedule_free_gpu_blocks_steps = 0
+        self._run_summary_pressure_post_schedule_free_gpu_blocks_min = 0
+        self._run_summary_pressure_post_schedule_free_gpu_blocks_max = 0
         self._hotpath_native_full_demoter: (
             Callable[[list[int], list[int]], dict[str, Any]] | None
         ) = None
@@ -540,7 +546,6 @@ class Scheduler(SchedulerInterface):
         if self._closed_loop_debug_enabled:
             self._ensure_run_summary_fields_initialized()
             self._shortage_estimator_steps += 1
-            self._run_summary_shortage_estimator_steps += 1
             if shortage_blocks > 0:
                 self._shortage_estimator_predicted_pressure_steps += 1
                 self._run_summary_shortage_estimator_predicted_pressure_steps += 1
@@ -698,6 +703,40 @@ class Scheduler(SchedulerInterface):
         else:
             self._run_summary_exact_ready_steps += 1
 
+    def _record_run_summary_post_schedule_free_gpu_blocks(
+        self,
+        value: int,
+        *,
+        is_pressure_step: bool,
+    ) -> None:
+        if not self._closed_loop_debug_enabled:
+            return
+        self._ensure_run_summary_fields_initialized()
+        self._run_summary_post_schedule_free_gpu_blocks_sum += value
+        if self._run_summary_post_schedule_free_gpu_blocks_steps == 0:
+            self._run_summary_post_schedule_free_gpu_blocks_max = value
+        else:
+            self._run_summary_post_schedule_free_gpu_blocks_max = max(
+                self._run_summary_post_schedule_free_gpu_blocks_max,
+                value,
+            )
+        self._run_summary_post_schedule_free_gpu_blocks_steps += 1
+        if is_pressure_step:
+            self._run_summary_pressure_post_schedule_free_gpu_blocks_sum += value
+            if self._run_summary_pressure_post_schedule_free_gpu_blocks_steps == 0:
+                self._run_summary_pressure_post_schedule_free_gpu_blocks_min = value
+                self._run_summary_pressure_post_schedule_free_gpu_blocks_max = value
+            else:
+                self._run_summary_pressure_post_schedule_free_gpu_blocks_min = min(
+                    self._run_summary_pressure_post_schedule_free_gpu_blocks_min,
+                    value,
+                )
+                self._run_summary_pressure_post_schedule_free_gpu_blocks_max = max(
+                    self._run_summary_pressure_post_schedule_free_gpu_blocks_max,
+                    value,
+                )
+            self._run_summary_pressure_post_schedule_free_gpu_blocks_steps += 1
+
     def _observe_run_summary_queue_state(self) -> None:
         if not self._closed_loop_debug_enabled:
             return
@@ -714,7 +753,6 @@ class Scheduler(SchedulerInterface):
 
     def _reset_run_summary_counters(self) -> None:
         self._run_summary_scheduler_steps = 0
-        self._run_summary_shortage_estimator_steps = 0
         self._run_summary_shortage_estimator_predicted_pressure_steps = 0
         self._run_summary_shortage_estimator_positive_shortage_blocks_sum = 0
         self._run_summary_shortage_estimator_total_time_ms = 0.0
@@ -723,12 +761,36 @@ class Scheduler(SchedulerInterface):
         self._run_summary_hotpath_demotion_kernel2_time_ms = 0.0
         self._run_summary_exact_ready_steps = 0
         self._run_summary_base_ready_steps = 0
+        self._run_summary_post_schedule_free_gpu_blocks_sum = 0
+        self._run_summary_post_schedule_free_gpu_blocks_steps = 0
+        self._run_summary_post_schedule_free_gpu_blocks_max = 0
+        self._run_summary_pressure_post_schedule_free_gpu_blocks_sum = 0
+        self._run_summary_pressure_post_schedule_free_gpu_blocks_steps = 0
+        self._run_summary_pressure_post_schedule_free_gpu_blocks_min = 0
+        self._run_summary_pressure_post_schedule_free_gpu_blocks_max = 0
 
     def _format_run_summary(self) -> str:
         self._ensure_run_summary_fields_initialized()
+        post_schedule_free_gpu_blocks_steps = (
+            self._run_summary_post_schedule_free_gpu_blocks_steps
+        )
+        post_schedule_free_gpu_blocks_avg = (
+            self._run_summary_post_schedule_free_gpu_blocks_sum
+            / post_schedule_free_gpu_blocks_steps
+            if post_schedule_free_gpu_blocks_steps > 0
+            else 0.0
+        )
+        pressure_post_schedule_free_gpu_blocks_steps = (
+            self._run_summary_pressure_post_schedule_free_gpu_blocks_steps
+        )
+        pressure_post_schedule_free_gpu_blocks_avg = (
+            self._run_summary_pressure_post_schedule_free_gpu_blocks_sum
+            / pressure_post_schedule_free_gpu_blocks_steps
+            if pressure_post_schedule_free_gpu_blocks_steps > 0
+            else 0.0
+        )
         return (
             "[ElasticKV][RunSummary] scheduler_steps=%d "
-            "shortage_estimator_steps=%d "
             "shortage_estimator_predicted_pressure_steps=%d "
             "shortage_estimator_positive_shortage_blocks_sum=%d "
             "shortage_estimator_total_time_ms=%.3f "
@@ -736,10 +798,16 @@ class Scheduler(SchedulerInterface):
             "hotpath_demotion_kernel1_time_ms=%.3f "
             "hotpath_demotion_kernel2_time_ms=%.3f "
             "exact_ready_steps=%d "
-            "base_ready_steps=%d"
+            "base_ready_steps=%d "
+            "post_schedule_free_gpu_blocks_sum=%d "
+            "post_schedule_free_gpu_blocks_avg=%.3f "
+            "post_schedule_free_gpu_blocks_max=%d "
+            "pressure_post_schedule_free_gpu_blocks_steps=%d "
+            "pressure_post_schedule_free_gpu_blocks_avg=%.3f "
+            "pressure_post_schedule_free_gpu_blocks_min=%d "
+            "pressure_post_schedule_free_gpu_blocks_max=%d"
         ) % (
             self._run_summary_scheduler_steps,
-            self._run_summary_shortage_estimator_steps,
             self._run_summary_shortage_estimator_predicted_pressure_steps,
             self._run_summary_shortage_estimator_positive_shortage_blocks_sum,
             self._run_summary_shortage_estimator_total_time_ms,
@@ -748,6 +816,13 @@ class Scheduler(SchedulerInterface):
             self._run_summary_hotpath_demotion_kernel2_time_ms,
             self._run_summary_exact_ready_steps,
             self._run_summary_base_ready_steps,
+            self._run_summary_post_schedule_free_gpu_blocks_sum,
+            post_schedule_free_gpu_blocks_avg,
+            self._run_summary_post_schedule_free_gpu_blocks_max,
+            pressure_post_schedule_free_gpu_blocks_steps,
+            pressure_post_schedule_free_gpu_blocks_avg,
+            self._run_summary_pressure_post_schedule_free_gpu_blocks_min,
+            self._run_summary_pressure_post_schedule_free_gpu_blocks_max,
         )
 
     def _format_closed_loop_debug_summary(
@@ -953,6 +1028,7 @@ class Scheduler(SchedulerInterface):
         # For logging.
         scheduled_timestamp = time.monotonic()
         shortage_blocks = self._run_running_block_shortage_estimator()
+        is_pressure_step = shortage_blocks > 0
         skip_waiting_admission = self._maybe_run_hotpath_native_full_demotion(
             shortage_blocks,
             request_historical_frontiers=historical_computed_frontiers,
@@ -1610,6 +1686,14 @@ class Scheduler(SchedulerInterface):
                 scheduler_output
             )
             scheduler_output.ec_connector_metadata = ec_meta
+
+        if self._closed_loop_debug_enabled and (
+            len(self.running) > 0 or len(self.waiting) > 0
+        ):
+            self._record_run_summary_post_schedule_free_gpu_blocks(
+                self.kv_cache_manager.get_num_free_blocks(),
+                is_pressure_step=is_pressure_step,
+            )
 
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)

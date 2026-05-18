@@ -398,7 +398,6 @@ def _init_run_summary_fields(scheduler) -> None:
     scheduler._run_summary_prev_busy = False
     scheduler._run_summary_seen_activity = False
     scheduler._run_summary_scheduler_steps = 0
-    scheduler._run_summary_shortage_estimator_steps = 0
     scheduler._run_summary_shortage_estimator_predicted_pressure_steps = 0
     scheduler._run_summary_shortage_estimator_positive_shortage_blocks_sum = 0
     scheduler._run_summary_shortage_estimator_total_time_ms = 0.0
@@ -407,6 +406,13 @@ def _init_run_summary_fields(scheduler) -> None:
     scheduler._run_summary_hotpath_demotion_kernel2_time_ms = 0.0
     scheduler._run_summary_exact_ready_steps = 0
     scheduler._run_summary_base_ready_steps = 0
+    scheduler._run_summary_post_schedule_free_gpu_blocks_sum = 0
+    scheduler._run_summary_post_schedule_free_gpu_blocks_steps = 0
+    scheduler._run_summary_post_schedule_free_gpu_blocks_max = 0
+    scheduler._run_summary_pressure_post_schedule_free_gpu_blocks_sum = 0
+    scheduler._run_summary_pressure_post_schedule_free_gpu_blocks_steps = 0
+    scheduler._run_summary_pressure_post_schedule_free_gpu_blocks_min = 0
+    scheduler._run_summary_pressure_post_schedule_free_gpu_blocks_max = 0
 
 
 def _parse_summary_fields(summary: str) -> dict[str, str]:
@@ -1209,7 +1215,6 @@ def test_running_shortage_estimator_tracks_run_summary_counters_without_side_eff
     scheduler._shortage_estimator_predicted_pressure_steps = 0
     scheduler._shortage_estimator_positive_shortage_blocks_sum = 0
     scheduler._shortage_estimator_total_time_ms = 0.0
-    scheduler._run_summary_shortage_estimator_steps = 0
     scheduler._run_summary_shortage_estimator_predicted_pressure_steps = 0
     scheduler._run_summary_shortage_estimator_positive_shortage_blocks_sum = 0
     scheduler._run_summary_shortage_estimator_total_time_ms = 0.0
@@ -1235,7 +1240,6 @@ def test_running_shortage_estimator_tracks_run_summary_counters_without_side_eff
     assert scheduler._shortage_estimator_predicted_pressure_steps == 1
     assert scheduler._shortage_estimator_total_time_ms >= 0.0
     assert scheduler._shortage_estimator_positive_shortage_blocks_sum == 2
-    assert scheduler._run_summary_shortage_estimator_steps == 1
     assert scheduler._run_summary_shortage_estimator_predicted_pressure_steps == 1
     assert scheduler._run_summary_shortage_estimator_positive_shortage_blocks_sum == 2
     assert scheduler._run_summary_shortage_estimator_total_time_ms >= 0.0
@@ -1711,7 +1715,6 @@ def test_closed_loop_debug_summary_string_and_env(monkeypatch):
     scheduler._hotpath_demotion_failed_steps = 50
     _init_run_summary_fields(scheduler)
     scheduler._run_summary_scheduler_steps = 7
-    scheduler._run_summary_shortage_estimator_steps = 10
     scheduler._run_summary_shortage_estimator_predicted_pressure_steps = 13
     scheduler._run_summary_shortage_estimator_positive_shortage_blocks_sum = 40
     scheduler._run_summary_shortage_estimator_total_time_ms = 14.5
@@ -1720,6 +1723,13 @@ def test_closed_loop_debug_summary_string_and_env(monkeypatch):
     scheduler._run_summary_hotpath_demotion_kernel2_time_ms = 52.5
     scheduler._run_summary_exact_ready_steps = 3
     scheduler._run_summary_base_ready_steps = 4
+    scheduler._run_summary_post_schedule_free_gpu_blocks_sum = 36
+    scheduler._run_summary_post_schedule_free_gpu_blocks_steps = 3
+    scheduler._run_summary_post_schedule_free_gpu_blocks_max = 16
+    scheduler._run_summary_pressure_post_schedule_free_gpu_blocks_sum = 8
+    scheduler._run_summary_pressure_post_schedule_free_gpu_blocks_steps = 2
+    scheduler._run_summary_pressure_post_schedule_free_gpu_blocks_min = 0
+    scheduler._run_summary_pressure_post_schedule_free_gpu_blocks_max = 8
     scheduler.kv_cache_manager = SimpleNamespace(
         base_metadata_unsafe_base_pairs_detected=62,
     )
@@ -1747,7 +1757,6 @@ def test_closed_loop_debug_summary_string_and_env(monkeypatch):
     run_summary = scheduler._format_run_summary()
     assert run_summary == (
         "[ElasticKV][RunSummary] scheduler_steps=7 "
-        "shortage_estimator_steps=10 "
         "shortage_estimator_predicted_pressure_steps=13 "
         "shortage_estimator_positive_shortage_blocks_sum=40 "
         "shortage_estimator_total_time_ms=14.500 "
@@ -1755,7 +1764,14 @@ def test_closed_loop_debug_summary_string_and_env(monkeypatch):
         "hotpath_demotion_kernel1_time_ms=51.500 "
         "hotpath_demotion_kernel2_time_ms=52.500 "
         "exact_ready_steps=3 "
-        "base_ready_steps=4"
+        "base_ready_steps=4 "
+        "post_schedule_free_gpu_blocks_sum=36 "
+        "post_schedule_free_gpu_blocks_avg=12.000 "
+        "post_schedule_free_gpu_blocks_max=16 "
+        "pressure_post_schedule_free_gpu_blocks_steps=2 "
+        "pressure_post_schedule_free_gpu_blocks_avg=4.000 "
+        "pressure_post_schedule_free_gpu_blocks_min=0 "
+        "pressure_post_schedule_free_gpu_blocks_max=8"
     )
 
 
@@ -1786,7 +1802,6 @@ def test_run_summary_logs_once_on_busy_to_idle_and_resets(monkeypatch):
         scheduler.waiting = [object()]
         scheduler._mark_run_summary_busy()
         scheduler._record_run_summary_scheduler_step()
-        scheduler._run_summary_shortage_estimator_steps = 2
         scheduler._run_summary_shortage_estimator_predicted_pressure_steps = 3
         scheduler._run_summary_shortage_estimator_positive_shortage_blocks_sum = 4
         scheduler._run_summary_shortage_estimator_total_time_ms = 5.5
@@ -1796,6 +1811,18 @@ def test_run_summary_logs_once_on_busy_to_idle_and_resets(monkeypatch):
         scheduler._record_run_summary_step_readiness(
             scheduled_requests_this_step=1,
             step_base_ready_requests=0,
+        )
+        scheduler._record_run_summary_post_schedule_free_gpu_blocks(
+            11,
+            is_pressure_step=False,
+        )
+        scheduler._record_run_summary_post_schedule_free_gpu_blocks(
+            0,
+            is_pressure_step=True,
+        )
+        scheduler._record_run_summary_post_schedule_free_gpu_blocks(
+            7,
+            is_pressure_step=True,
         )
         scheduler._record_run_summary_step_readiness(
             scheduled_requests_this_step=0,
@@ -1814,7 +1841,6 @@ def test_run_summary_logs_once_on_busy_to_idle_and_resets(monkeypatch):
         fields = _parse_summary_fields(summary)
         assert set(fields) == {
             "scheduler_steps",
-            "shortage_estimator_steps",
             "shortage_estimator_predicted_pressure_steps",
             "shortage_estimator_positive_shortage_blocks_sum",
             "shortage_estimator_total_time_ms",
@@ -1823,9 +1849,15 @@ def test_run_summary_logs_once_on_busy_to_idle_and_resets(monkeypatch):
             "hotpath_demotion_kernel2_time_ms",
             "exact_ready_steps",
             "base_ready_steps",
+            "post_schedule_free_gpu_blocks_sum",
+            "post_schedule_free_gpu_blocks_avg",
+            "post_schedule_free_gpu_blocks_max",
+            "pressure_post_schedule_free_gpu_blocks_steps",
+            "pressure_post_schedule_free_gpu_blocks_avg",
+            "pressure_post_schedule_free_gpu_blocks_min",
+            "pressure_post_schedule_free_gpu_blocks_max",
         }
         assert fields["scheduler_steps"] == "1"
-        assert fields["shortage_estimator_steps"] == "2"
         assert fields["shortage_estimator_predicted_pressure_steps"] == "3"
         assert fields["shortage_estimator_positive_shortage_blocks_sum"] == "4"
         assert fields["shortage_estimator_total_time_ms"] == "5.500"
@@ -1834,8 +1866,14 @@ def test_run_summary_logs_once_on_busy_to_idle_and_resets(monkeypatch):
         assert fields["hotpath_demotion_kernel2_time_ms"] == "8.500"
         assert fields["exact_ready_steps"] == "1"
         assert fields["base_ready_steps"] == "0"
+        assert fields["post_schedule_free_gpu_blocks_sum"] == "18"
+        assert fields["post_schedule_free_gpu_blocks_avg"] == "6.000"
+        assert fields["post_schedule_free_gpu_blocks_max"] == "11"
+        assert fields["pressure_post_schedule_free_gpu_blocks_steps"] == "2"
+        assert fields["pressure_post_schedule_free_gpu_blocks_avg"] == "3.500"
+        assert fields["pressure_post_schedule_free_gpu_blocks_min"] == "0"
+        assert fields["pressure_post_schedule_free_gpu_blocks_max"] == "7"
         assert scheduler._run_summary_scheduler_steps == 0
-        assert scheduler._run_summary_shortage_estimator_steps == 0
         assert scheduler._run_summary_shortage_estimator_predicted_pressure_steps == 0
         assert (
             scheduler._run_summary_shortage_estimator_positive_shortage_blocks_sum
@@ -1847,6 +1885,13 @@ def test_run_summary_logs_once_on_busy_to_idle_and_resets(monkeypatch):
         assert scheduler._run_summary_hotpath_demotion_kernel2_time_ms == 0.0
         assert scheduler._run_summary_exact_ready_steps == 0
         assert scheduler._run_summary_base_ready_steps == 0
+        assert scheduler._run_summary_post_schedule_free_gpu_blocks_sum == 0
+        assert scheduler._run_summary_post_schedule_free_gpu_blocks_steps == 0
+        assert scheduler._run_summary_post_schedule_free_gpu_blocks_max == 0
+        assert scheduler._run_summary_pressure_post_schedule_free_gpu_blocks_sum == 0
+        assert scheduler._run_summary_pressure_post_schedule_free_gpu_blocks_steps == 0
+        assert scheduler._run_summary_pressure_post_schedule_free_gpu_blocks_min == 0
+        assert scheduler._run_summary_pressure_post_schedule_free_gpu_blocks_max == 0
 
         scheduler._observe_run_summary_queue_state()
         assert len(logged) == 1
@@ -1877,10 +1922,17 @@ def test_run_summary_emits_independent_lines_for_consecutive_runs(monkeypatch):
         scheduler._mark_run_summary_busy()
         scheduler._record_run_summary_scheduler_step()
         scheduler._record_run_summary_scheduler_step()
-        scheduler._run_summary_shortage_estimator_steps = 1
         scheduler._record_run_summary_step_readiness(
             scheduled_requests_this_step=1,
             step_base_ready_requests=1,
+        )
+        scheduler._record_run_summary_post_schedule_free_gpu_blocks(
+            9,
+            is_pressure_step=False,
+        )
+        scheduler._record_run_summary_post_schedule_free_gpu_blocks(
+            5,
+            is_pressure_step=True,
         )
         scheduler.waiting = []
         scheduler._observe_run_summary_queue_state()
@@ -1888,11 +1940,14 @@ def test_run_summary_emits_independent_lines_for_consecutive_runs(monkeypatch):
         scheduler.running = [object()]
         scheduler._mark_run_summary_busy()
         scheduler._record_run_summary_scheduler_step()
-        scheduler._run_summary_shortage_estimator_steps = 4
         scheduler._run_summary_hotpath_demotion_freed_blocks_sum = 9
         scheduler._record_run_summary_step_readiness(
             scheduled_requests_this_step=1,
             step_base_ready_requests=0,
+        )
+        scheduler._record_run_summary_post_schedule_free_gpu_blocks(
+            0,
+            is_pressure_step=True,
         )
         scheduler.running = []
         scheduler._observe_run_summary_queue_state()
@@ -1903,10 +1958,24 @@ def test_run_summary_emits_independent_lines_for_consecutive_runs(monkeypatch):
         assert first_fields["scheduler_steps"] == "2"
         assert first_fields["base_ready_steps"] == "1"
         assert first_fields["exact_ready_steps"] == "0"
+        assert first_fields["post_schedule_free_gpu_blocks_sum"] == "14"
+        assert first_fields["post_schedule_free_gpu_blocks_avg"] == "7.000"
+        assert first_fields["post_schedule_free_gpu_blocks_max"] == "9"
+        assert first_fields["pressure_post_schedule_free_gpu_blocks_steps"] == "1"
+        assert first_fields["pressure_post_schedule_free_gpu_blocks_avg"] == "5.000"
+        assert first_fields["pressure_post_schedule_free_gpu_blocks_min"] == "5"
+        assert first_fields["pressure_post_schedule_free_gpu_blocks_max"] == "5"
         assert second_fields["scheduler_steps"] == "1"
         assert second_fields["base_ready_steps"] == "0"
         assert second_fields["exact_ready_steps"] == "1"
         assert second_fields["hotpath_demotion_freed_blocks_sum"] == "9"
+        assert second_fields["post_schedule_free_gpu_blocks_sum"] == "0"
+        assert second_fields["post_schedule_free_gpu_blocks_avg"] == "0.000"
+        assert second_fields["post_schedule_free_gpu_blocks_max"] == "0"
+        assert second_fields["pressure_post_schedule_free_gpu_blocks_steps"] == "1"
+        assert second_fields["pressure_post_schedule_free_gpu_blocks_avg"] == "0.000"
+        assert second_fields["pressure_post_schedule_free_gpu_blocks_min"] == "0"
+        assert second_fields["pressure_post_schedule_free_gpu_blocks_max"] == "0"
     finally:
         scheduler_mod.logger = scheduler_logger
 
