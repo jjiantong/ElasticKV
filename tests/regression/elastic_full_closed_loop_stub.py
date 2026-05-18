@@ -722,6 +722,9 @@ def test_manager_free_demotion_and_restore_cow():
     assert restore_intent.pair_cpu_block_sub_index1 == 0
     assert restore_intent.pair_cpu_block_sub_index2 == 1
     assert pair.in_flight is True
+    assert pair.representation == state_mod.ElasticBlockRepresentation.BASE
+    assert request_blocks[0].block_id == 11
+    assert request_blocks[1].is_null is True
 
     manager.apply_elastic_restore_events(
         [
@@ -735,10 +738,13 @@ def test_manager_free_demotion_and_restore_cow():
         ]
     )
     assert pair.representation == state_mod.ElasticBlockRepresentation.NATIVE_FULL
+    assert pair.in_flight is False
     assert request_blocks[0].block_id == restore_intent.target_gpu_block_id1
     assert request_blocks[1].block_id == restore_intent.target_gpu_block_id2
     assert manager.restore_cow_swaps == 1
     assert manager.restore_old_base_blocks_freed == 1
+    assert manager.restore_events_completed == 1
+    assert manager.restore_events_applied_success == 1
 
     pair.representation = state_mod.ElasticBlockRepresentation.BASE
     pair.pair_gpu_block_id1 = request_blocks[0].block_id
@@ -761,6 +767,292 @@ def test_manager_free_demotion_and_restore_cow():
     assert pair.representation == state_mod.ElasticBlockRepresentation.BASE
     assert pair.pair_gpu_block_id1 == request_blocks[0].block_id
     assert manager.restore_failed_pairs == 1
+    assert pair.in_flight is False
+
+
+def test_manager_restore_invalid_event_frees_target_blocks():
+    _, state_mod, restore_mod, _ = _load_state_modules()
+    kv_manager_mod, KVCacheBlock = _load_kv_cache_manager_module()
+
+    table = state_mod.LogicalBlockStateTable()
+    for block_id_in_req, gpu_block_id in enumerate((41, 42)):
+        table.register_native_block(
+            request_id="req-invalid-restore",
+            block_id_in_req=block_id_in_req,
+            native_block_id=gpu_block_id,
+        )
+    table.mark_cpu_full_backup_completed(
+        request_id="req-invalid-restore",
+        block_id_in_req=0,
+        native_block_id=41,
+        cpu_block_id=500,
+        cpu_block_sub_index=0,
+    )
+    table.mark_cpu_full_backup_completed(
+        request_id="req-invalid-restore",
+        block_id_in_req=1,
+        native_block_id=42,
+        cpu_block_id=501,
+        cpu_block_sub_index=1,
+    )
+    pair = table.get_pair_by_request_pair_id_in_req("req-invalid-restore", 0)
+    assert pair is not None
+    pair.representation = state_mod.ElasticBlockRepresentation.BASE
+    pair.pair_gpu_block_id2 = None
+    table._refresh_request_entry("req-invalid-restore")
+    assert table.mark_base_pair_executed(pair.pair_id) is True
+
+    class FakeBlockPool:
+        def __init__(self):
+            self.null_block = KVCacheBlock(-1, is_null=True)
+            self.freed_block_ids: list[int] = []
+            self._next_block_id = 2000
+
+        def free_blocks(self, blocks):
+            self.freed_block_ids.extend(block.block_id for block in blocks)
+
+        def get_num_free_blocks(self):
+            return 8
+
+        def get_new_blocks(self, n: int):
+            blocks = [KVCacheBlock(self._next_block_id + i) for i in range(n)]
+            self._next_block_id += n
+            return blocks
+
+    class FakeCoordinator:
+        def get_blocks(self, request_id: str):
+            raise AssertionError("invalid restore should not remap request blocks")
+
+    manager = object.__new__(kv_manager_mod.KVCacheManager)
+    manager.logical_block_state_table = table
+    manager.block_pool = FakeBlockPool()
+    manager.coordinator = FakeCoordinator()
+    manager._logical_block_canonical_group_index = 0
+    manager._pending_restore_targets = {}
+    manager.restore_candidates_checked = 0
+    manager.restore_intents_emitted = 0
+    manager.restore_load_tasks_submitted = 0
+    manager.restore_load_tasks_completed = 0
+    manager.restore_load_tasks_failed = 0
+    manager.restore_success_pairs = 0
+    manager.restore_failed_pairs = 0
+    manager.restore_cow_swaps = 0
+    manager.restore_old_base_blocks_freed = 0
+    manager.restore_skipped_cpu_not_native_full = 0
+    manager.restore_skipped_no_gpu_blocks = 0
+
+    restore_intent = manager.build_restore_intent(
+        "req-invalid-restore",
+        pair.pair_id,
+    )
+    assert restore_intent is not None
+    table.remove_request("req-invalid-restore")
+
+    manager.apply_elastic_restore_events(
+        [
+            restore_mod.ElasticKVRestoreCompletedEvent(
+                request_id="req-invalid-restore",
+                pair_id=pair.pair_id,
+                success=True,
+                target_gpu_block_id1=restore_intent.target_gpu_block_id1,
+                target_gpu_block_id2=restore_intent.target_gpu_block_id2,
+            )
+        ]
+    )
+    assert manager.block_pool.freed_block_ids == [
+        restore_intent.target_gpu_block_id2,
+        restore_intent.target_gpu_block_id1,
+    ]
+    assert manager.restore_events_completed == 1
+    assert manager.restore_events_dropped_invalid == 1
+    assert manager.restore_events_applied_success == 0
+    assert manager._pending_restore_targets == {}
+
+
+def test_scheduler_opportunistic_restore_respects_free_budget_cap_and_inflight():
+    _, state_mod, restore_mod, _ = _load_state_modules()
+    scheduler_mod = _load_scheduler_module()
+
+    table = state_mod.LogicalBlockStateTable()
+    request_id = "req-cap"
+    for block_id_in_req in range(22):
+        gpu_block_id = 100 + block_id_in_req
+        table.register_native_block(
+            request_id=request_id,
+            block_id_in_req=block_id_in_req,
+            native_block_id=gpu_block_id,
+        )
+        table.mark_cpu_full_backup_completed(
+            request_id=request_id,
+            block_id_in_req=block_id_in_req,
+            native_block_id=gpu_block_id,
+            cpu_block_id=1000 + block_id_in_req,
+            cpu_block_sub_index=block_id_in_req % 2,
+        )
+
+    request_entry = table.get_request_entry(request_id)
+    assert request_entry is not None
+    for pair_id in request_entry.pair_ids:
+        pair = table.get_pair_by_id(pair_id)
+        assert pair is not None
+        pair.representation = state_mod.ElasticBlockRepresentation.BASE
+        pair.pair_gpu_block_id2 = None
+
+    inflight_pair = table.get_pair_by_request_pair_id_in_req(request_id, 0)
+    assert inflight_pair is not None
+    inflight_pair.in_flight = True
+    inflight_pair.restore_target_gpu_block_id1 = 9001
+    inflight_pair.restore_target_gpu_block_id2 = 9002
+    no_cpu_pair = table.get_pair_by_request_pair_id_in_req(request_id, 1)
+    assert no_cpu_pair is not None
+    no_cpu_pair.cpu_representation = None
+    no_cpu_pair.pair_cpu_block_id1 = None
+    no_cpu_pair.pair_cpu_block_id2 = None
+    table._refresh_request_entry(request_id)
+
+    class FakeManager:
+        def __init__(self):
+            self.logical_block_state_table = table
+            self.restore_candidate_pairs = 0
+            self.restore_skipped_no_gpu_blocks = 0
+            self.restore_skipped_cap_limit = 0
+            self.restore_skipped_inflight = 0
+            self.restore_skipped_cpu_not_native_full = 0
+            self.restore_skipped_invalid_or_finished = 0
+            self.recorded_free_blocks: list[int] = []
+            self.emitted_pair_ids: list[int] = []
+            self._next_target = 3000
+
+        def get_num_free_blocks(self):
+            return 40
+
+        def record_restore_debug_pass_start(self, free_blocks_before_restore: int):
+            self.recorded_free_blocks.append(free_blocks_before_restore)
+
+        def build_restore_intent(self, request_id: str, pair_id: int):
+            self.emitted_pair_ids.append(pair_id)
+            pair = self.logical_block_state_table.get_pair_by_id(pair_id)
+            assert pair is not None
+            pair.in_flight = True
+            pair.restore_target_gpu_block_id1 = self._next_target
+            pair.restore_target_gpu_block_id2 = self._next_target + 1
+            intent = restore_mod.ElasticKVRestoreTarget(
+                request_id=request_id,
+                pair_id=pair_id,
+                pair_id_in_req=pair.pair_id_in_req,
+                pair_cpu_block_id1=pair.pair_cpu_block_id1,
+                pair_cpu_block_sub_index1=0,
+                pair_cpu_block_id2=pair.pair_cpu_block_id2,
+                pair_cpu_block_sub_index2=1,
+                target_gpu_block_id1=self._next_target,
+                target_gpu_block_id2=self._next_target + 1,
+            )
+            self._next_target += 2
+            return intent
+
+        def maybe_log_restore_debug_summary(self):
+            return None
+
+    scheduler = object.__new__(scheduler_mod.Scheduler)
+    scheduler._elastic_backend_enabled = True
+    scheduler.requests = {
+        request_id: SimpleNamespace(is_finished=lambda: False),
+    }
+    scheduler.kv_cache_manager = FakeManager()
+    scheduler.max_restore_pairs_per_step = 8
+
+    restore_tasks: list[object] = []
+    scheduler._emit_restore_intents([request_id], restore_tasks)
+
+    assert scheduler.kv_cache_manager.recorded_free_blocks == [40]
+    assert len(restore_tasks) == 8
+    assert scheduler.kv_cache_manager.restore_candidate_pairs == 9
+    assert scheduler.kv_cache_manager.restore_skipped_inflight == 1
+    assert scheduler.kv_cache_manager.restore_skipped_cpu_not_native_full == 1
+    assert scheduler.kv_cache_manager.restore_skipped_cap_limit == 1
+    pair_ids_in_req = [
+        table.get_pair_by_id(intent.pair_id).pair_id_in_req for intent in restore_tasks
+    ]
+    assert pair_ids_in_req == [10, 9, 8, 7, 6, 5, 4, 3]
+    assert all(
+        intent.target_gpu_block_id2 == intent.target_gpu_block_id1 + 1
+        for intent in restore_tasks
+    )
+    assert all(
+        table.get_pair_by_id(intent.pair_id).representation
+        == state_mod.ElasticBlockRepresentation.BASE
+        for intent in restore_tasks
+    )
+
+
+def test_scheduler_opportunistic_restore_skips_when_free_blocks_too_low():
+    _, state_mod, restore_mod, _ = _load_state_modules()
+    scheduler_mod = _load_scheduler_module()
+
+    table = state_mod.LogicalBlockStateTable()
+    request_id = "req-low-free"
+    for block_id_in_req in range(6):
+        gpu_block_id = 210 + block_id_in_req
+        table.register_native_block(
+            request_id=request_id,
+            block_id_in_req=block_id_in_req,
+            native_block_id=gpu_block_id,
+        )
+        table.mark_cpu_full_backup_completed(
+            request_id=request_id,
+            block_id_in_req=block_id_in_req,
+            native_block_id=gpu_block_id,
+            cpu_block_id=1200 + block_id_in_req,
+            cpu_block_sub_index=block_id_in_req % 2,
+        )
+    request_entry = table.get_request_entry(request_id)
+    assert request_entry is not None
+    for pair_id in request_entry.pair_ids:
+        pair = table.get_pair_by_id(pair_id)
+        assert pair is not None
+        pair.representation = state_mod.ElasticBlockRepresentation.BASE
+        pair.pair_gpu_block_id2 = None
+    table._refresh_request_entry(request_id)
+
+    class FakeManager:
+        def __init__(self):
+            self.logical_block_state_table = table
+            self.restore_candidate_pairs = 0
+            self.restore_skipped_no_gpu_blocks = 0
+            self.restore_skipped_cap_limit = 0
+            self.restore_skipped_inflight = 0
+            self.restore_skipped_cpu_not_native_full = 0
+            self.restore_skipped_invalid_or_finished = 0
+            self.recorded_free_blocks: list[int] = []
+
+        def get_num_free_blocks(self):
+            return 1
+
+        def record_restore_debug_pass_start(self, free_blocks_before_restore: int):
+            self.recorded_free_blocks.append(free_blocks_before_restore)
+
+        def build_restore_intent(self, request_id: str, pair_id: int):
+            raise AssertionError("should not build restore intents without 2 free blocks")
+
+        def maybe_log_restore_debug_summary(self):
+            return None
+
+    scheduler = object.__new__(scheduler_mod.Scheduler)
+    scheduler._elastic_backend_enabled = True
+    scheduler.requests = {
+        request_id: SimpleNamespace(is_finished=lambda: False),
+    }
+    scheduler.kv_cache_manager = FakeManager()
+    scheduler.max_restore_pairs_per_step = 8
+
+    restore_tasks: list[object] = []
+    scheduler._emit_restore_intents([request_id], restore_tasks)
+
+    assert restore_tasks == []
+    assert scheduler.kv_cache_manager.recorded_free_blocks == [1]
+    assert scheduler.kv_cache_manager.restore_candidate_pairs == 3
+    assert scheduler.kv_cache_manager.restore_skipped_no_gpu_blocks == 3
+    assert scheduler.kv_cache_manager.restore_skipped_cap_limit == 0
 
 
 def test_hotpath_demotion_and_base_metadata_require_historical_prefix():

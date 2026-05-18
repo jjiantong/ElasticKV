@@ -51,6 +51,17 @@ def _elastic_backup_debug_interval_sec_from_env() -> float:
         return 60.0
 
 
+def _elastic_backup_restore_debug_enabled_from_env() -> bool:
+    return os.environ.get("BACKUP_RESTORE_DEBUG", "") in {
+        "1",
+        "true",
+        "True",
+        "TRUE",
+        "yes",
+        "on",
+    }
+
+
 def _elastic_closed_loop_debug_enabled_from_env() -> bool:
     return os.environ.get("ELASTICKV_CLOSED_LOOP_DEBUG", "") in {
         "1",
@@ -188,10 +199,13 @@ class KVCacheManager:
         self._elastic_transition_failed_event_count = 0
         self._backup_debug_enabled = _elastic_backup_debug_enabled_from_env()
         self._backup_debug_interval_sec = _elastic_backup_debug_interval_sec_from_env()
+        self._restore_debug_enabled = _elastic_backup_restore_debug_enabled_from_env()
+        self._restore_debug_interval_sec = 20.0
         self._closed_loop_debug_enabled = (
             _elastic_closed_loop_debug_enabled_from_env()
         )
         self._last_backup_debug_log_at: float | None = None
+        self._last_restore_debug_log_at: float | None = None
         self._cpu_full_backup_mismatch_events_total = 0
         self._pending_restore_targets: dict[tuple[str, int], tuple[KVCacheBlock, KVCacheBlock]] = {}
         self.free_demotion_successes = 0
@@ -209,6 +223,14 @@ class KVCacheManager:
         self.restore_old_base_blocks_freed = 0
         self.restore_skipped_cpu_not_native_full = 0
         self.restore_skipped_no_gpu_blocks = 0
+        self.restore_candidate_pairs = 0
+        self.restore_skipped_cap_limit = 0
+        self.restore_skipped_inflight = 0
+        self.restore_skipped_invalid_or_finished = 0
+        self.restore_events_completed = 0
+        self.restore_events_applied_success = 0
+        self.restore_events_dropped_invalid = 0
+        self._reset_restore_debug_interval_stats()
         self.base_metadata_unsafe_base_pairs_detected = 0
         self._logical_block_canonical_group_index = next(
             (
@@ -261,6 +283,101 @@ class KVCacheManager:
         if denominator <= 0:
             return 0.0
         return numerator / denominator
+
+    def _ensure_restore_debug_fields_initialized(self) -> None:
+        if hasattr(self, "restore_candidate_pairs"):
+            return
+        self._restore_debug_enabled = False
+        self._restore_debug_interval_sec = 20.0
+        self._last_restore_debug_log_at = None
+        self.restore_candidate_pairs = 0
+        self.restore_skipped_cap_limit = 0
+        self.restore_skipped_inflight = 0
+        self.restore_skipped_invalid_or_finished = 0
+        self.restore_events_completed = 0
+        self.restore_events_applied_success = 0
+        self.restore_events_dropped_invalid = 0
+        if not hasattr(self, "restore_intents_emitted"):
+            self.restore_intents_emitted = 0
+        if not hasattr(self, "restore_skipped_cpu_not_native_full"):
+            self.restore_skipped_cpu_not_native_full = 0
+        if not hasattr(self, "restore_skipped_no_gpu_blocks"):
+            self.restore_skipped_no_gpu_blocks = 0
+        if not hasattr(self, "restore_old_base_blocks_freed"):
+            self.restore_old_base_blocks_freed = 0
+        self._reset_restore_debug_interval_stats()
+
+    def _reset_restore_debug_interval_stats(self) -> None:
+        self._restore_debug_free_blocks_before_sum = 0
+        self._restore_debug_free_blocks_before_steps = 0
+        self._restore_debug_free_blocks_before_min = 0
+        self._restore_debug_free_blocks_before_max = 0
+
+    def record_restore_debug_pass_start(self, free_blocks_before_restore: int) -> None:
+        self._ensure_restore_debug_fields_initialized()
+        if self._restore_debug_free_blocks_before_steps == 0:
+            self._restore_debug_free_blocks_before_min = free_blocks_before_restore
+            self._restore_debug_free_blocks_before_max = free_blocks_before_restore
+        else:
+            self._restore_debug_free_blocks_before_min = min(
+                self._restore_debug_free_blocks_before_min,
+                free_blocks_before_restore,
+            )
+            self._restore_debug_free_blocks_before_max = max(
+                self._restore_debug_free_blocks_before_max,
+                free_blocks_before_restore,
+            )
+        self._restore_debug_free_blocks_before_sum += free_blocks_before_restore
+        self._restore_debug_free_blocks_before_steps += 1
+
+    def _format_restore_debug_summary(self) -> str:
+        self._ensure_restore_debug_fields_initialized()
+        steps = self._restore_debug_free_blocks_before_steps
+        avg = (
+            self._restore_debug_free_blocks_before_sum / steps
+            if steps > 0
+            else 0.0
+        )
+        min_free = self._restore_debug_free_blocks_before_min if steps > 0 else 0
+        max_free = self._restore_debug_free_blocks_before_max if steps > 0 else 0
+        return (
+            "[ElasticKV][BackupRestoreDebug] "
+            f"free_blocks_before_restore_sum={self._restore_debug_free_blocks_before_sum} "
+            f"free_blocks_before_restore_steps={steps} "
+            f"free_blocks_before_restore_avg={avg:.3f} "
+            f"free_blocks_before_restore_min={min_free} "
+            f"free_blocks_before_restore_max={max_free} "
+            f"restore_candidate_pairs={self.restore_candidate_pairs} "
+            f"restore_intents_emitted={self.restore_intents_emitted} "
+            f"restore_skipped_no_free_blocks={self.restore_skipped_no_gpu_blocks} "
+            f"restore_skipped_cap_limit={self.restore_skipped_cap_limit} "
+            f"restore_skipped_inflight={self.restore_skipped_inflight} "
+            f"restore_skipped_no_cpu_native_full={self.restore_skipped_cpu_not_native_full} "
+            f"restore_skipped_invalid_or_finished={self.restore_skipped_invalid_or_finished} "
+            f"restore_events_completed={self.restore_events_completed} "
+            f"restore_events_applied_success={self.restore_events_applied_success} "
+            f"restore_events_dropped_invalid={self.restore_events_dropped_invalid} "
+            f"restore_old_base_blocks_freed={self.restore_old_base_blocks_freed}"
+        )
+
+    def _maybe_log_restore_debug_summary(self, *, force: bool = False) -> None:
+        self._ensure_restore_debug_fields_initialized()
+        if not self._restore_debug_enabled:
+            return
+        now = time.monotonic()
+        if (
+            not force
+            and self._last_restore_debug_log_at is not None
+            and (now - self._last_restore_debug_log_at)
+            < self._restore_debug_interval_sec
+        ):
+            return
+        self._last_restore_debug_log_at = now
+        logger.info("%s", self._format_restore_debug_summary())
+        self._reset_restore_debug_interval_stats()
+
+    def maybe_log_restore_debug_summary(self) -> None:
+        self._maybe_log_restore_debug_summary()
 
     def _format_backup_debug_summary(self) -> str:
         snapshot = self.logical_block_state_table.get_backup_debug_snapshot()
@@ -1020,12 +1137,20 @@ class KVCacheManager:
     def build_restore_intent(
         self, request_id: str, pair_id: int
     ) -> ElasticKVRestoreTaskIntent | None:
+        self._ensure_restore_debug_fields_initialized()
         pair = self.logical_block_state_table.get_pair_by_id(pair_id)
         if pair is None or pair.request_id != request_id:
+            self.restore_skipped_invalid_or_finished += 1
+            self._maybe_log_restore_debug_summary()
             return None
         self.restore_candidates_checked += 1
+        if pair.in_flight:
+            self.restore_skipped_inflight += 1
+            self._maybe_log_restore_debug_summary()
+            return None
         if pair.cpu_representation != ElasticBlockRepresentation.NATIVE_FULL:
             self.restore_skipped_cpu_not_native_full += 1
+            self._maybe_log_restore_debug_summary()
             return None
         cpu_sub_index1 = self.logical_block_state_table.get_pair_cpu_block_sub_index(
             pair_id, 0
@@ -1034,15 +1159,25 @@ class KVCacheManager:
             pair_id, 1
         )
         if cpu_sub_index1 is None or cpu_sub_index2 is None:
-            raise ValueError(
-                f"Missing CPU block sub-index for restore pair_id={pair_id}"
-            )
+            self.restore_skipped_invalid_or_finished += 1
+            self._maybe_log_restore_debug_summary()
+            return None
+        if not self.logical_block_state_table._is_pair_restore_ready(pair):
+            self.restore_skipped_invalid_or_finished += 1
+            self._maybe_log_restore_debug_summary()
+            return None
         assert pair.pair_cpu_block_id1 is not None and pair.pair_cpu_block_id2 is not None
         free_blocks = self.block_pool.get_num_free_blocks()
         if free_blocks < 2:
             self.restore_skipped_no_gpu_blocks += 1
+            self._maybe_log_restore_debug_summary()
             return None
-        target_block1, target_block2 = self.block_pool.get_new_blocks(2)
+        try:
+            target_block1, target_block2 = self.block_pool.get_new_blocks(2)
+        except ValueError:
+            self.restore_skipped_no_gpu_blocks += 1
+            self._maybe_log_restore_debug_summary()
+            return None
         try:
             self.logical_block_state_table.mark_restore_submitted(
                 pair_id,
@@ -1139,36 +1274,60 @@ class KVCacheManager:
         self._maybe_log_backup_debug_summary()
 
     def apply_elastic_restore_events(self, events: Sequence[ElasticKVRestoreCompletedEvent]) -> None:
+        self._ensure_restore_debug_fields_initialized()
         for event in events:
+            self.restore_events_completed += 1
             key = (event.request_id, event.pair_id)
             pending_targets = self._pending_restore_targets.pop(key, None)
             if pending_targets is None:
+                self.restore_events_dropped_invalid += 1
                 continue
             target_block1, target_block2 = pending_targets
             pair = self.logical_block_state_table.get_pair_by_id(event.pair_id)
             if pair is None:
                 self.block_pool.free_blocks([target_block2, target_block1])
+                self.restore_events_dropped_invalid += 1
                 continue
             if event.success:
-                request_blocks = self._get_request_block_list(event.request_id)
-                slot_idx_a = pair.pair_id_in_req * 2
-                slot_idx_b = slot_idx_a + 1
-                old_base_block = request_blocks[slot_idx_a]
-                request_blocks[slot_idx_a] = target_block1
-                if slot_idx_b < len(request_blocks):
+                try:
+                    request_blocks = self._get_request_block_list(event.request_id)
+                    slot_idx_a = pair.pair_id_in_req * 2
+                    slot_idx_b = slot_idx_a + 1
+                    if slot_idx_a >= len(request_blocks):
+                        raise IndexError("restore target slot is out of range")
+                    old_base_block = request_blocks[slot_idx_a]
+                    request_blocks[slot_idx_a] = target_block1
+                    if slot_idx_b >= len(request_blocks):
+                        raise IndexError("restore pair tail slot is out of range")
                     request_blocks[slot_idx_b] = target_block2
-                self.block_pool.free_blocks([old_base_block])
-                self.restore_old_base_blocks_freed += 1
-                self.restore_cow_swaps += 1
+                    self.block_pool.free_blocks([old_base_block])
+                    self.restore_old_base_blocks_freed += 1
+                    self.restore_cow_swaps += 1
+                except Exception:
+                    self.block_pool.free_blocks([target_block2, target_block1])
+                    self.logical_block_state_table.apply_restore_completion(
+                        ElasticKVRestoreCompletedEvent(
+                            request_id=event.request_id,
+                            pair_id=event.pair_id,
+                            target_gpu_block_id1=event.target_gpu_block_id1,
+                            target_gpu_block_id2=event.target_gpu_block_id2,
+                            success=False,
+                            error_message="restore_apply_invalid_request_or_pair",
+                        )
+                    )
+                    self.restore_events_dropped_invalid += 1
+                    continue
             else:
                 self.block_pool.free_blocks([target_block2, target_block1])
             status = self.logical_block_state_table.apply_restore_completion(event)
             if status == "applied":
                 self.restore_load_tasks_completed += 1
                 self.restore_success_pairs += 1
+                self.restore_events_applied_success += 1
             elif status == "failed":
                 self.restore_load_tasks_failed += 1
                 self.restore_failed_pairs += 1
+        self._maybe_log_restore_debug_summary()
 
     def remove_skipped_blocks(
         self, request_id: str, total_computed_tokens: int

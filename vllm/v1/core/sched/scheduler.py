@@ -4,7 +4,7 @@ import itertools
 import os
 import time
 from collections import defaultdict, deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import replace
 from typing import Any
 
@@ -182,6 +182,7 @@ class Scheduler(SchedulerInterface):
         self._hotpath_demotion_failed_steps = 0
         self._hotpath_demotion_kernel1_time_ms = 0.0
         self._hotpath_demotion_kernel2_time_ms = 0.0
+        self.max_restore_pairs_per_step = 8
 
         # Scheduling constraints.
         self.max_num_running_reqs = self.scheduler_config.max_num_seqs
@@ -962,29 +963,80 @@ class Scheduler(SchedulerInterface):
 
     def _emit_restore_intents(
         self,
-        scheduled_req_ids: set[str],
+        scheduled_req_ids_in_order: Sequence[str],
         elastic_restore_tasks: list[ElasticKVRestoreTaskIntent],
     ) -> None:
         if not self._elastic_backend_enabled:
             return
-        candidate_request_ids: list[str] = list(scheduled_req_ids)
-        candidate_request_ids.extend(
-            request_id
-            for request_id in self.kv_cache_manager.logical_block_state_table.restore_candidate_request_ids
-            if request_id not in scheduled_req_ids
+        free_blocks_before_restore = self.kv_cache_manager.get_num_free_blocks()
+        self.kv_cache_manager.record_restore_debug_pass_start(
+            free_blocks_before_restore
         )
-        seen_req_ids: set[str] = set()
-        for request_id in candidate_request_ids:
-            if request_id in seen_req_ids:
+        restore_candidates: list[tuple[str, int]] = []
+        state_table = self.kv_cache_manager.logical_block_state_table
+
+        for request_id in scheduled_req_ids_in_order:
+            request = self.requests.get(request_id)
+            if request is None or request.is_finished():
                 continue
-            seen_req_ids.add(request_id)
-            for pair_id in self.kv_cache_manager.get_restore_candidate_pair_ids(request_id):
-                restore_intent = self.kv_cache_manager.build_restore_intent(
-                    request_id, pair_id
-                )
-                if restore_intent is None:
+            request_entry = state_table.get_request_entry(request_id)
+            if request_entry is None:
+                continue
+            for pair_id in reversed(request_entry.pair_ids):
+                pair = state_table.get_pair_by_id(pair_id)
+                if pair is None:
+                    self.kv_cache_manager.restore_skipped_invalid_or_finished += 1
                     continue
-                elastic_restore_tasks.append(restore_intent)
+                if pair.representation != ElasticBlockRepresentation.BASE:
+                    continue
+                if pair.in_flight:
+                    self.kv_cache_manager.restore_skipped_inflight += 1
+                    continue
+                if (
+                    pair.cpu_representation
+                    != ElasticBlockRepresentation.NATIVE_FULL
+                    or pair.pair_cpu_block_id1 is None
+                    or pair.pair_cpu_block_id2 is None
+                ):
+                    self.kv_cache_manager.restore_skipped_cpu_not_native_full += 1
+                    continue
+                if (
+                    pair.keep_full
+                    or pair.pair_gpu_block_id1 is None
+                    or pair.pair_gpu_block_id2 is not None
+                    or not state_table._pair_is_complete(pair_id)
+                ):
+                    self.kv_cache_manager.restore_skipped_invalid_or_finished += 1
+                    continue
+                restore_candidates.append((request_id, pair_id))
+
+        self.kv_cache_manager.restore_candidate_pairs += len(restore_candidates)
+        free_pair_budget = free_blocks_before_restore // 2
+        if free_pair_budget < len(restore_candidates):
+            self.kv_cache_manager.restore_skipped_no_gpu_blocks += (
+                len(restore_candidates) - free_pair_budget
+            )
+
+        emittable_by_free = min(len(restore_candidates), free_pair_budget)
+        max_restore_pairs_per_step = getattr(self, "max_restore_pairs_per_step", 8)
+        if emittable_by_free > max_restore_pairs_per_step:
+            self.kv_cache_manager.restore_skipped_cap_limit += (
+                emittable_by_free - max_restore_pairs_per_step
+            )
+
+        restore_budget = min(emittable_by_free, max_restore_pairs_per_step)
+        emitted = 0
+        for request_id, pair_id in restore_candidates:
+            if emitted >= restore_budget:
+                break
+            restore_intent = self.kv_cache_manager.build_restore_intent(
+                request_id, pair_id
+            )
+            if restore_intent is None:
+                continue
+            elastic_restore_tasks.append(restore_intent)
+            emitted += 1
+        self.kv_cache_manager.maybe_log_restore_debug_summary()
 
     def schedule(self) -> SchedulerOutput:
         self._scheduler_steps += 1
@@ -1600,7 +1652,8 @@ class Scheduler(SchedulerInterface):
         self.prev_step_scheduled_req_ids.clear()
         self.prev_step_scheduled_req_ids.update(num_scheduled_tokens.keys())
 
-        scheduled_req_ids = set(num_scheduled_tokens)
+        scheduled_req_ids_in_order = list(num_scheduled_tokens)
+        scheduled_req_ids = set(scheduled_req_ids_in_order)
 
         elastic_attention_request_metadata = {
             req_id: metadata
@@ -1630,7 +1683,10 @@ class Scheduler(SchedulerInterface):
                 for pair_id in base_pair_ids:
                     self.kv_cache_manager.mark_base_pair_executed(pair_id)
 
-        self._emit_restore_intents(scheduled_req_ids, elastic_restore_tasks)
+        self._emit_restore_intents(
+            scheduled_req_ids_in_order,
+            elastic_restore_tasks,
+        )
         self.kv_cache_manager.maybe_log_backup_debug_summary()
         step_exact_ready_requests = sum(
             readiness == ElasticRequestReadiness.EXACT_READY
