@@ -649,6 +649,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                         attn_metadata,
                         output=output,
                     ),
+                    backend_name=self.attn_backend.get_name(),
+                    attn_metadata=attn_metadata,
                 )
                 return output
             else:
@@ -657,6 +659,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     lambda: self.impl.forward(
                         self, q, kv_c_normed, k_pe, self_kv_cache, attn_metadata
                     ),
+                    backend_name=self.attn_backend.get_name(),
+                    attn_metadata=attn_metadata,
                 )
         else:
             if self.attn_backend.accept_output_buffer:
@@ -805,6 +809,8 @@ def unified_attention(
     output = time_attention_backend_call(
         query,
         lambda: self.impl.forward(self, query, key, value, kv_cache, attn_metadata),
+        backend_name=self.attn_backend.get_name(),
+        attn_metadata=attn_metadata,
     )
 
     return output
@@ -904,6 +910,8 @@ def unified_attention_with_output(
             output_scale=output_scale,
             output_block_scale=output_block_scale,
         ),
+        backend_name=self.attn_backend.get_name(),
+        attn_metadata=attn_metadata,
     )
 
 
@@ -939,6 +947,8 @@ def unified_mla_attention(
     output = time_attention_backend_call(
         q,
         lambda: self.impl.forward(self, q, kv_c_normed, k_pe, kv_cache, attn_metadata),
+        backend_name=self.attn_backend.get_name(),
+        attn_metadata=attn_metadata,
     )
 
     return output
@@ -986,6 +996,8 @@ def unified_mla_attention_with_output(
             output_scale=output_scale,
             output_block_scale=output_block_scale,
         ),
+        backend_name=self.attn_backend.get_name(),
+        attn_metadata=attn_metadata,
     )
 
 

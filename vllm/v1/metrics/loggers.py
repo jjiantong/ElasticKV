@@ -19,6 +19,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
 from vllm.logger import init_logger
 from vllm.plugins import STAT_LOGGER_PLUGINS_GROUP, load_plugins_by_group
 from vllm.v1.engine import FinishReason
+from vllm.v1.metrics.benchmark_stats import elastic_attn_debug_enabled
 from vllm.v1.metrics.prometheus import unregister_vllm_metrics
 from vllm.v1.metrics.perf import PerfMetricsLogging
 from vllm.v1.metrics.stats import (
@@ -407,6 +408,7 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
         self.kv_cache_metrics_enabled = (
             vllm_config.observability_config.kv_cache_metrics
         )
+        self._elastic_attn_debug_enabled = elastic_attn_debug_enabled()
         self._last_benchmark_counters: dict[int, SchedulerStats] = {
             idx: SchedulerStats() for idx in engine_indexes
         }
@@ -666,6 +668,69 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
         self.counter_benchmark_model_execution_calls = make_per_engine(
             counter_benchmark_model_execution_calls, engine_indexes, model_name
         )
+
+        if self._elastic_attn_debug_enabled:
+            counter_benchmark_native_fast_path_attention_calls = self._counter_cls(
+                name="vllm:benchmark_native_fast_path_attention_calls",
+                documentation=(
+                    "Cumulative number of native fast-path attention calls."
+                ),
+                labelnames=labelnames,
+            )
+            self.counter_benchmark_native_fast_path_attention_calls = make_per_engine(
+                counter_benchmark_native_fast_path_attention_calls,
+                engine_indexes,
+                model_name,
+            )
+
+            counter_benchmark_native_fast_path_attention_total_time_ms = (
+                self._counter_cls(
+                    name="vllm:benchmark_native_fast_path_attention_total_time_ms",
+                    documentation=(
+                        "Cumulative CUDA event time for native fast-path "
+                        "attention in milliseconds."
+                    ),
+                    labelnames=labelnames,
+                )
+            )
+            self.counter_benchmark_native_fast_path_attention_total_time_ms = (
+                make_per_engine(
+                    counter_benchmark_native_fast_path_attention_total_time_ms,
+                    engine_indexes,
+                    model_name,
+                )
+            )
+
+            counter_benchmark_elastic_unified_kernel_calls = self._counter_cls(
+                name="vllm:benchmark_elastic_unified_kernel_calls",
+                documentation=(
+                    "Cumulative number of ElasticKV unified attention kernel calls."
+                ),
+                labelnames=labelnames,
+            )
+            self.counter_benchmark_elastic_unified_kernel_calls = make_per_engine(
+                counter_benchmark_elastic_unified_kernel_calls,
+                engine_indexes,
+                model_name,
+            )
+
+            counter_benchmark_elastic_unified_kernel_total_time_ms = (
+                self._counter_cls(
+                    name="vllm:benchmark_elastic_unified_kernel_total_time_ms",
+                    documentation=(
+                        "Cumulative CUDA event time for ElasticKV unified "
+                        "attention kernels in milliseconds."
+                    ),
+                    labelnames=labelnames,
+                )
+            )
+            self.counter_benchmark_elastic_unified_kernel_total_time_ms = (
+                make_per_engine(
+                    counter_benchmark_elastic_unified_kernel_total_time_ms,
+                    engine_indexes,
+                    model_name,
+                )
+            )
 
         counter_benchmark_shortage_estimator_total_time_ms = self._counter_cls(
             name="vllm:benchmark_shortage_estimator_total_time_ms",
@@ -1132,6 +1197,22 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                 scheduler_stats.model_execution_calls
                 - last_benchmark.model_execution_calls
             )
+            native_fast_path_attention_calls_delta = (
+                scheduler_stats.native_fast_path_attention_calls
+                - last_benchmark.native_fast_path_attention_calls
+            )
+            native_fast_path_attention_total_time_delta = (
+                scheduler_stats.native_fast_path_attention_total_time_ms
+                - last_benchmark.native_fast_path_attention_total_time_ms
+            )
+            elastic_unified_kernel_calls_delta = (
+                scheduler_stats.elastic_unified_kernel_calls
+                - last_benchmark.elastic_unified_kernel_calls
+            )
+            elastic_unified_kernel_total_time_delta = (
+                scheduler_stats.elastic_unified_kernel_total_time_ms
+                - last_benchmark.elastic_unified_kernel_total_time_ms
+            )
             shortage_estimator_total_time_delta = (
                 scheduler_stats.shortage_estimator_total_time_ms
                 - last_benchmark.shortage_estimator_total_time_ms
@@ -1165,6 +1246,23 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                 self.counter_benchmark_model_execution_calls[engine_idx].inc(
                     model_execution_calls_delta
                 )
+            if self._elastic_attn_debug_enabled:
+                if native_fast_path_attention_calls_delta > 0:
+                    self.counter_benchmark_native_fast_path_attention_calls[
+                        engine_idx
+                    ].inc(native_fast_path_attention_calls_delta)
+                if native_fast_path_attention_total_time_delta > 0:
+                    self.counter_benchmark_native_fast_path_attention_total_time_ms[
+                        engine_idx
+                    ].inc(native_fast_path_attention_total_time_delta)
+                if elastic_unified_kernel_calls_delta > 0:
+                    self.counter_benchmark_elastic_unified_kernel_calls[
+                        engine_idx
+                    ].inc(elastic_unified_kernel_calls_delta)
+                if elastic_unified_kernel_total_time_delta > 0:
+                    self.counter_benchmark_elastic_unified_kernel_total_time_ms[
+                        engine_idx
+                    ].inc(elastic_unified_kernel_total_time_delta)
             if shortage_estimator_total_time_delta > 0:
                 self.counter_benchmark_shortage_estimator_total_time_ms[
                     engine_idx
@@ -1175,6 +1273,18 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                 steps_with_native_preempt=scheduler_stats.steps_with_native_preempt,
                 attention_total_time_ms=scheduler_stats.attention_total_time_ms,
                 attention_layer_calls=scheduler_stats.attention_layer_calls,
+                native_fast_path_attention_calls=(
+                    scheduler_stats.native_fast_path_attention_calls
+                ),
+                native_fast_path_attention_total_time_ms=(
+                    scheduler_stats.native_fast_path_attention_total_time_ms
+                ),
+                elastic_unified_kernel_calls=(
+                    scheduler_stats.elastic_unified_kernel_calls
+                ),
+                elastic_unified_kernel_total_time_ms=(
+                    scheduler_stats.elastic_unified_kernel_total_time_ms
+                ),
                 model_execution_total_time_ms=(
                     scheduler_stats.model_execution_total_time_ms
                 ),

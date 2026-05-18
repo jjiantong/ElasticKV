@@ -23,6 +23,7 @@ from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.metrics.benchmark_stats import (
     drain_attention_stats,
+    drain_elastic_attention_debug_stats,
     drain_model_execution_stats,
     harvest_attention_timings,
     time_model_execution_call,
@@ -1097,6 +1098,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             kv_connector_output=self._attach_transition_feedback(kv_connector_output),
             benchmark_stats=BenchmarkOutputStats(
                 attention_stats=drain_attention_stats(),
+                elastic_attention_debug_stats=drain_elastic_attention_debug_stats(),
                 model_execution_stats=drain_model_execution_stats(),
             ),
         )

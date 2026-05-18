@@ -38,6 +38,10 @@ from vllm.v1.attention.ops.triton_unified_attention import (
     unified_attention as native_unified_attention,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.metrics.benchmark_stats import (
+    time_elastic_unified_attention_call,
+    time_native_fast_path_attention_call,
+)
 
 logger = init_logger(__name__)
 
@@ -87,6 +91,11 @@ def _classify_query_lens(
     """Return (num_decode_reqs, num_non_decode_reqs, is_mixed_batch)."""
 
     if query_start_loc.numel() <= 1:
+        return 0, 0, False
+    if query_start_loc.device.type != "cpu":
+        # Avoid GPU reductions / scalar readback from attention forward. These
+        # counters are debug-only, so fall back to 0 when metadata lives on GPU
+        # (including CUDA graph capture paths).
         return 0, 0, False
 
     query_lens = query_start_loc[1:] - query_start_loc[:-1]
@@ -591,33 +600,36 @@ class ElasticTritonAttentionImpl(AttentionImpl):
 
         if not attn_metadata.batch_has_base:
             _bump_debug_counter("elastic_triton_fast_path_calls")
-            native_unified_attention(
-                q=query[:num_actual_tokens],
-                k=key_cache,
-                v=value_cache,
-                out=output[:num_actual_tokens],
-                cu_seqlens_q=cu_seqlens_q,
-                max_seqlen_q=max_seqlen_q,
-                seqused_k=seqused_k,
-                max_seqlen_k=max_seqlen_k,
-                softmax_scale=self.scale,
-                causal=True,
-                alibi_slopes=self.alibi_slopes,
-                use_alibi_sqrt=self.use_alibi_sqrt,
-                window_size=self.sliding_window,
-                block_table=block_table,
-                softcap=self.logits_soft_cap,
-                q_descale=None,  # Not supported
-                k_descale=layer._k_scale.expand(descale_shape),
-                v_descale=layer._v_scale.expand(descale_shape),
-                seq_threshold_3D=seq_threshold_3D,
-                num_par_softmax_segments=num_par_softmax_segments,
-                softmax_segm_output=softmax_segm_output,
-                softmax_segm_max=softmax_segm_max,
-                softmax_segm_expsum=softmax_segm_expsum,
-                sinks=self.sinks,
-                output_scale=output_scale,
-                mm_prefix_range=mm_prefix_range_tensor,
+            time_native_fast_path_attention_call(
+                query,
+                lambda: native_unified_attention(
+                    q=query[:num_actual_tokens],
+                    k=key_cache,
+                    v=value_cache,
+                    out=output[:num_actual_tokens],
+                    cu_seqlens_q=cu_seqlens_q,
+                    max_seqlen_q=max_seqlen_q,
+                    seqused_k=seqused_k,
+                    max_seqlen_k=max_seqlen_k,
+                    softmax_scale=self.scale,
+                    causal=True,
+                    alibi_slopes=self.alibi_slopes,
+                    use_alibi_sqrt=self.use_alibi_sqrt,
+                    window_size=self.sliding_window,
+                    block_table=block_table,
+                    softcap=self.logits_soft_cap,
+                    q_descale=None,  # Not supported
+                    k_descale=layer._k_scale.expand(descale_shape),
+                    v_descale=layer._v_scale.expand(descale_shape),
+                    seq_threshold_3D=seq_threshold_3D,
+                    num_par_softmax_segments=num_par_softmax_segments,
+                    softmax_segm_output=softmax_segm_output,
+                    softmax_segm_max=softmax_segm_max,
+                    softmax_segm_expsum=softmax_segm_expsum,
+                    sinks=self.sinks,
+                    output_scale=output_scale,
+                    mm_prefix_range=mm_prefix_range_tensor,
+                ),
             )
             return output
 
@@ -659,48 +671,57 @@ class ElasticTritonAttentionImpl(AttentionImpl):
             if is_mixed_batch:
                 _bump_debug_counter("base_ready_mixed_decode_prefill_batches")
 
-        valid_blocks = int(torch.count_nonzero(block_table >= 0).item())
-        base_blocks = int(torch.count_nonzero(block_mode_table == BASE).item())
         _bump_debug_counter("elastic_triton_base_ready_calls")
         _bump_debug_counter("elastic_triton_base_ready_tokens", num_actual_tokens)
-        _bump_debug_counter("elastic_triton_base_ready_base_blocks", base_blocks)
-        _bump_debug_counter(
-            "elastic_triton_base_ready_native_blocks", valid_blocks - base_blocks
-        )
+        if (
+            block_table.device.type == "cpu"
+            and block_mode_table is not None
+            and block_mode_table.device.type == "cpu"
+        ):
+            base_blocks = int(torch.count_nonzero(block_mode_table == BASE).item())
+            valid_blocks = int(torch.count_nonzero(block_table >= 0).item())
+            _bump_debug_counter("elastic_triton_base_ready_base_blocks", base_blocks)
+            _bump_debug_counter(
+                "elastic_triton_base_ready_native_blocks",
+                valid_blocks - base_blocks,
+            )
 
         try:
             if max_seqlen_q != 1:
                 _bump_debug_counter("base_ready_non_decode_kernel_calls")
-            elastic_unified_attention(
-                q=query[:num_actual_tokens],
-                k=key_cache,
-                v=value_cache,
-                out=output[:num_actual_tokens],
-                cu_seqlens_q=cu_seqlens_q,
-                max_seqlen_q=max_seqlen_q,
-                seqused_k=seqused_k,
-                max_seqlen_k=max_seqlen_k,
-                softmax_scale=self.scale,
-                causal=True,
-                alibi_slopes=self.alibi_slopes,
-                use_alibi_sqrt=self.use_alibi_sqrt,
-                window_size=self.sliding_window,
-                block_table=block_table,
-                block_mode_table=block_mode_table,
-                base_slot_table=base_slot_table,
-                has_base_seq=has_base_seq,
-                softcap=self.logits_soft_cap,
-                q_descale=None,  # Not supported
-                k_descale=layer._k_scale.expand(descale_shape),
-                v_descale=layer._v_scale.expand(descale_shape),
-                seq_threshold_3D=seq_threshold_3D,
-                num_par_softmax_segments=num_par_softmax_segments,
-                softmax_segm_output=softmax_segm_output,
-                softmax_segm_max=softmax_segm_max,
-                softmax_segm_expsum=softmax_segm_expsum,
-                sinks=self.sinks,
-                output_scale=output_scale,
-                mm_prefix_range=mm_prefix_range_tensor,
+            time_elastic_unified_attention_call(
+                query,
+                lambda: elastic_unified_attention(
+                    q=query[:num_actual_tokens],
+                    k=key_cache,
+                    v=value_cache,
+                    out=output[:num_actual_tokens],
+                    cu_seqlens_q=cu_seqlens_q,
+                    max_seqlen_q=max_seqlen_q,
+                    seqused_k=seqused_k,
+                    max_seqlen_k=max_seqlen_k,
+                    softmax_scale=self.scale,
+                    causal=True,
+                    alibi_slopes=self.alibi_slopes,
+                    use_alibi_sqrt=self.use_alibi_sqrt,
+                    window_size=self.sliding_window,
+                    block_table=block_table,
+                    block_mode_table=block_mode_table,
+                    base_slot_table=base_slot_table,
+                    has_base_seq=has_base_seq,
+                    softcap=self.logits_soft_cap,
+                    q_descale=None,  # Not supported
+                    k_descale=layer._k_scale.expand(descale_shape),
+                    v_descale=layer._v_scale.expand(descale_shape),
+                    seq_threshold_3D=seq_threshold_3D,
+                    num_par_softmax_segments=num_par_softmax_segments,
+                    softmax_segm_output=softmax_segm_output,
+                    softmax_segm_max=softmax_segm_max,
+                    softmax_segm_expsum=softmax_segm_expsum,
+                    sinks=self.sinks,
+                    output_scale=output_scale,
+                    mm_prefix_range=mm_prefix_range_tensor,
+                ),
             )
         except Exception:
             _bump_debug_counter("elastic_triton_fallback_failures")

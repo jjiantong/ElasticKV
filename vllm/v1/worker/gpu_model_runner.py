@@ -147,6 +147,7 @@ from vllm.v1.outputs import (
 )
 from vllm.v1.metrics.benchmark_stats import (
     drain_attention_stats,
+    drain_elastic_attention_debug_stats,
     drain_model_execution_stats,
     harvest_attention_timings,
     time_model_execution_call,
@@ -2848,6 +2849,7 @@ class GPUModelRunner(
             kv_connector_output=kv_connector_output,
             benchmark_stats=BenchmarkOutputStats(
                 attention_stats=drain_attention_stats(),
+                elastic_attention_debug_stats=drain_elastic_attention_debug_stats(),
                 model_execution_stats=drain_model_execution_stats(),
             ),
         )
@@ -3965,6 +3967,7 @@ class GPUModelRunner(
                 cudagraph_stats=cudagraph_stats,
                 benchmark_stats=BenchmarkOutputStats(
                     attention_stats=drain_attention_stats(),
+                    elastic_attention_debug_stats=drain_elastic_attention_debug_stats(),
                     model_execution_stats=drain_model_execution_stats(),
                 ),
             )

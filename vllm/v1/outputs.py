@@ -12,6 +12,7 @@ from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.metrics.benchmark_stats import (
     AttentionStatsDelta,
+    ElasticAttentionDebugStatsDelta,
     ModelExecutionStatsDelta,
 )
 
@@ -173,6 +174,7 @@ class ECConnectorOutput:
 @dataclass
 class BenchmarkOutputStats:
     attention_stats: AttentionStatsDelta | None = None
+    elastic_attention_debug_stats: ElasticAttentionDebugStatsDelta | None = None
     model_execution_stats: ModelExecutionStatsDelta | None = None
 
 
