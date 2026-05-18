@@ -223,7 +223,11 @@ class KVCacheManager:
         self.restore_old_base_blocks_freed = 0
         self.restore_skipped_cpu_not_native_full = 0
         self.restore_skipped_no_gpu_blocks = 0
-        self.restore_candidate_pairs = 0
+        self.restore_budget_pairs_sum = 0
+        self.restore_budget_steps = 0
+        self.restore_pairs_visited = 0
+        self.restore_candidate_requests_visited = 0
+        self.restore_early_stop_budget_hit = 0
         self.restore_skipped_cap_limit = 0
         self.restore_skipped_inflight = 0
         self.restore_skipped_invalid_or_finished = 0
@@ -285,12 +289,16 @@ class KVCacheManager:
         return numerator / denominator
 
     def _ensure_restore_debug_fields_initialized(self) -> None:
-        if hasattr(self, "restore_candidate_pairs"):
+        if hasattr(self, "restore_pairs_visited"):
             return
         self._restore_debug_enabled = False
         self._restore_debug_interval_sec = 20.0
         self._last_restore_debug_log_at = None
-        self.restore_candidate_pairs = 0
+        self.restore_budget_pairs_sum = 0
+        self.restore_budget_steps = 0
+        self.restore_pairs_visited = 0
+        self.restore_candidate_requests_visited = 0
+        self.restore_early_stop_budget_hit = 0
         self.restore_skipped_cap_limit = 0
         self.restore_skipped_inflight = 0
         self.restore_skipped_invalid_or_finished = 0
@@ -313,7 +321,11 @@ class KVCacheManager:
         self._restore_debug_free_blocks_before_min = 0
         self._restore_debug_free_blocks_before_max = 0
 
-    def record_restore_debug_pass_start(self, free_blocks_before_restore: int) -> None:
+    def record_restore_debug_pass_start(
+        self,
+        free_blocks_before_restore: int,
+        restore_budget_pairs: int,
+    ) -> None:
         self._ensure_restore_debug_fields_initialized()
         if self._restore_debug_free_blocks_before_steps == 0:
             self._restore_debug_free_blocks_before_min = free_blocks_before_restore
@@ -329,6 +341,8 @@ class KVCacheManager:
             )
         self._restore_debug_free_blocks_before_sum += free_blocks_before_restore
         self._restore_debug_free_blocks_before_steps += 1
+        self.restore_budget_pairs_sum += restore_budget_pairs
+        self.restore_budget_steps += 1
 
     def _format_restore_debug_summary(self) -> str:
         self._ensure_restore_debug_fields_initialized()
@@ -347,8 +361,12 @@ class KVCacheManager:
             f"free_blocks_before_restore_avg={avg:.3f} "
             f"free_blocks_before_restore_min={min_free} "
             f"free_blocks_before_restore_max={max_free} "
-            f"restore_candidate_pairs={self.restore_candidate_pairs} "
+            f"restore_budget_pairs_sum={self.restore_budget_pairs_sum} "
+            f"restore_budget_steps={self.restore_budget_steps} "
+            f"restore_pairs_visited={self.restore_pairs_visited} "
+            f"restore_candidate_requests_visited={self.restore_candidate_requests_visited} "
             f"restore_intents_emitted={self.restore_intents_emitted} "
+            f"restore_early_stop_budget_hit={self.restore_early_stop_budget_hit} "
             f"restore_skipped_no_free_blocks={self.restore_skipped_no_gpu_blocks} "
             f"restore_skipped_cap_limit={self.restore_skipped_cap_limit} "
             f"restore_skipped_inflight={self.restore_skipped_inflight} "

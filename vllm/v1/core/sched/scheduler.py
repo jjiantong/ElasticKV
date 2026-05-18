@@ -963,26 +963,75 @@ class Scheduler(SchedulerInterface):
 
     def _emit_restore_intents(
         self,
-        scheduled_req_ids_in_order: Sequence[str],
+        scheduled_base_ready_req_ids_in_order: Sequence[str],
         elastic_restore_tasks: list[ElasticKVRestoreTaskIntent],
+        *,
+        elastic_attention_request_metadata: dict[str, Any] | None = None,
     ) -> None:
         if not self._elastic_backend_enabled:
             return
-        free_blocks_before_restore = self.kv_cache_manager.get_num_free_blocks()
-        self.kv_cache_manager.record_restore_debug_pass_start(
-            free_blocks_before_restore
-        )
-        restore_candidates: list[tuple[str, int]] = []
-        state_table = self.kv_cache_manager.logical_block_state_table
 
-        for request_id in scheduled_req_ids_in_order:
+        max_restore_pairs_per_step = getattr(self, "max_restore_pairs_per_step", 8)
+        if max_restore_pairs_per_step <= 0:
+            return
+
+        free_blocks_before_restore = self.kv_cache_manager.get_num_free_blocks()
+        restore_budget_pairs = min(
+            free_blocks_before_restore // 2,
+            max_restore_pairs_per_step,
+        )
+        if restore_budget_pairs <= 0:
+            return
+
+        self.kv_cache_manager.record_restore_debug_pass_start(
+            free_blocks_before_restore,
+            restore_budget_pairs,
+        )
+        debug_enabled = getattr(self.kv_cache_manager, "_restore_debug_enabled", False)
+        state_table = self.kv_cache_manager.logical_block_state_table
+        metadata_by_request = elastic_attention_request_metadata or {}
+        emitted = 0
+        budget_hit = False
+
+        for request_id in scheduled_base_ready_req_ids_in_order:
+            if emitted >= restore_budget_pairs:
+                budget_hit = True
+                break
             request = self.requests.get(request_id)
             if request is None or request.is_finished():
                 continue
             request_entry = state_table.get_request_entry(request_id)
             if request_entry is None:
                 continue
-            for pair_id in reversed(request_entry.pair_ids):
+            if debug_enabled:
+                self.kv_cache_manager.restore_candidate_requests_visited += 1
+
+            request_metadata = metadata_by_request.get(request_id)
+            pair_ids_in_req = (
+                tuple(getattr(request_metadata, "base_pair_ids_in_req", ()))
+                if request_metadata is not None
+                else ()
+            )
+            if pair_ids_in_req:
+                pair_id_iter: Iterable[int] = (
+                    pair.pair_id
+                    for pair_id_in_req in reversed(pair_ids_in_req)
+                    if (
+                        pair := state_table.get_pair_by_request_pair_id_in_req(
+                            request_id, pair_id_in_req
+                        )
+                    )
+                    is not None
+                )
+            else:
+                pair_id_iter = reversed(request_entry.pair_ids)
+
+            for pair_id in pair_id_iter:
+                if emitted >= restore_budget_pairs:
+                    budget_hit = True
+                    break
+                if debug_enabled:
+                    self.kv_cache_manager.restore_pairs_visited += 1
                 pair = state_table.get_pair_by_id(pair_id)
                 if pair is None:
                     self.kv_cache_manager.restore_skipped_invalid_or_finished += 1
@@ -1008,34 +1057,18 @@ class Scheduler(SchedulerInterface):
                 ):
                     self.kv_cache_manager.restore_skipped_invalid_or_finished += 1
                     continue
-                restore_candidates.append((request_id, pair_id))
+                restore_intent = self.kv_cache_manager.build_restore_intent(
+                    request_id, pair_id
+                )
+                if restore_intent is None:
+                    continue
+                elastic_restore_tasks.append(restore_intent)
+                emitted += 1
 
-        self.kv_cache_manager.restore_candidate_pairs += len(restore_candidates)
-        free_pair_budget = free_blocks_before_restore // 2
-        if free_pair_budget < len(restore_candidates):
-            self.kv_cache_manager.restore_skipped_no_gpu_blocks += (
-                len(restore_candidates) - free_pair_budget
-            )
-
-        emittable_by_free = min(len(restore_candidates), free_pair_budget)
-        max_restore_pairs_per_step = getattr(self, "max_restore_pairs_per_step", 8)
-        if emittable_by_free > max_restore_pairs_per_step:
-            self.kv_cache_manager.restore_skipped_cap_limit += (
-                emittable_by_free - max_restore_pairs_per_step
-            )
-
-        restore_budget = min(emittable_by_free, max_restore_pairs_per_step)
-        emitted = 0
-        for request_id, pair_id in restore_candidates:
-            if emitted >= restore_budget:
-                break
-            restore_intent = self.kv_cache_manager.build_restore_intent(
-                request_id, pair_id
-            )
-            if restore_intent is None:
-                continue
-            elastic_restore_tasks.append(restore_intent)
-            emitted += 1
+        if debug_enabled and budget_hit:
+            self.kv_cache_manager.restore_early_stop_budget_hit += 1
+            if restore_budget_pairs == max_restore_pairs_per_step:
+                self.kv_cache_manager.restore_skipped_cap_limit += 1
         self.kv_cache_manager.maybe_log_restore_debug_summary()
 
     def schedule(self) -> SchedulerOutput:
@@ -1669,24 +1702,37 @@ class Scheduler(SchedulerInterface):
             is not None
         }
 
+        scheduled_base_ready_req_ids_in_order: list[str] = []
         for req_id, readiness in scheduled_req_readiness.items():
             if readiness == ElasticRequestReadiness.EXACT_READY:
                 self._exact_ready_requests_scheduled += 1
             elif readiness == ElasticRequestReadiness.BASE_READY:
                 self._base_ready_requests_scheduled += 1
-                base_pair_ids = self._get_request_base_pair_ids(req_id)
-                self._base_ready_pairs_executed += len(base_pair_ids)
-                self._base_ready_blocks_executed += len(base_pair_ids) * 2
+                scheduled_base_ready_req_ids_in_order.append(req_id)
+                num_base_pairs_executed = len(
+                    getattr(
+                        elastic_attention_request_metadata.get(req_id),
+                        "base_pair_ids_in_req",
+                        (),
+                    )
+                )
+                self._base_ready_pairs_executed += num_base_pairs_executed
+                self._base_ready_blocks_executed += num_base_pairs_executed * 2
                 self._incomplete_native_tail_blocks_executed += (
                     self._count_incomplete_native_tail_blocks(req_id)
                 )
-                for pair_id in base_pair_ids:
-                    self.kv_cache_manager.mark_base_pair_executed(pair_id)
 
-        self._emit_restore_intents(
-            scheduled_req_ids_in_order,
-            elastic_restore_tasks,
-        )
+        if self._elastic_backend_enabled and scheduled_base_ready_req_ids_in_order:
+            restore_budget_pairs = min(
+                self.kv_cache_manager.get_num_free_blocks() // 2,
+                getattr(self, "max_restore_pairs_per_step", 8),
+            )
+            if restore_budget_pairs > 0:
+                self._emit_restore_intents(
+                    scheduled_base_ready_req_ids_in_order,
+                    elastic_restore_tasks,
+                    elastic_attention_request_metadata=elastic_attention_request_metadata,
+                )
         self.kv_cache_manager.maybe_log_backup_debug_summary()
         step_exact_ready_requests = sum(
             readiness == ElasticRequestReadiness.EXACT_READY

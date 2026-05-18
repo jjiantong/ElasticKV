@@ -910,24 +910,48 @@ def test_scheduler_opportunistic_restore_respects_free_budget_cap_and_inflight()
     no_cpu_pair.pair_cpu_block_id2 = None
     table._refresh_request_entry(request_id)
 
+    class PoisonPairIds:
+        def __iter__(self):
+            raise AssertionError("restore pass should reuse attention metadata")
+
+        def __reversed__(self):
+            raise AssertionError("restore pass should reuse attention metadata")
+
+    request_entry = table.get_request_entry(request_id)
+    assert request_entry is not None
+    request_entry.pair_ids = PoisonPairIds()
+
     class FakeManager:
         def __init__(self):
             self.logical_block_state_table = table
-            self.restore_candidate_pairs = 0
+            self._restore_debug_enabled = True
+            self.restore_budget_pairs_sum = 0
+            self.restore_budget_steps = 0
+            self.restore_pairs_visited = 0
+            self.restore_candidate_requests_visited = 0
+            self.restore_early_stop_budget_hit = 0
             self.restore_skipped_no_gpu_blocks = 0
             self.restore_skipped_cap_limit = 0
             self.restore_skipped_inflight = 0
             self.restore_skipped_cpu_not_native_full = 0
             self.restore_skipped_invalid_or_finished = 0
             self.recorded_free_blocks: list[int] = []
+            self.recorded_restore_budgets: list[int] = []
             self.emitted_pair_ids: list[int] = []
             self._next_target = 3000
 
         def get_num_free_blocks(self):
             return 40
 
-        def record_restore_debug_pass_start(self, free_blocks_before_restore: int):
+        def record_restore_debug_pass_start(
+            self,
+            free_blocks_before_restore: int,
+            restore_budget_pairs: int,
+        ):
             self.recorded_free_blocks.append(free_blocks_before_restore)
+            self.recorded_restore_budgets.append(restore_budget_pairs)
+            self.restore_budget_pairs_sum += restore_budget_pairs
+            self.restore_budget_steps += 1
 
         def build_restore_intent(self, request_id: str, pair_id: int):
             self.emitted_pair_ids.append(pair_id)
@@ -962,13 +986,22 @@ def test_scheduler_opportunistic_restore_respects_free_budget_cap_and_inflight()
     scheduler.max_restore_pairs_per_step = 8
 
     restore_tasks: list[object] = []
-    scheduler._emit_restore_intents([request_id], restore_tasks)
+    scheduler._emit_restore_intents(
+        [request_id],
+        restore_tasks,
+        elastic_attention_request_metadata={
+            request_id: SimpleNamespace(base_pair_ids_in_req=tuple(range(11)))
+        },
+    )
 
     assert scheduler.kv_cache_manager.recorded_free_blocks == [40]
+    assert scheduler.kv_cache_manager.recorded_restore_budgets == [8]
     assert len(restore_tasks) == 8
-    assert scheduler.kv_cache_manager.restore_candidate_pairs == 9
-    assert scheduler.kv_cache_manager.restore_skipped_inflight == 1
-    assert scheduler.kv_cache_manager.restore_skipped_cpu_not_native_full == 1
+    assert scheduler.kv_cache_manager.restore_pairs_visited == 8
+    assert scheduler.kv_cache_manager.restore_candidate_requests_visited == 1
+    assert scheduler.kv_cache_manager.restore_early_stop_budget_hit == 1
+    assert scheduler.kv_cache_manager.restore_skipped_inflight == 0
+    assert scheduler.kv_cache_manager.restore_skipped_cpu_not_native_full == 0
     assert scheduler.kv_cache_manager.restore_skipped_cap_limit == 1
     pair_ids_in_req = [
         table.get_pair_by_id(intent.pair_id).pair_id_in_req for intent in restore_tasks
@@ -986,7 +1019,7 @@ def test_scheduler_opportunistic_restore_respects_free_budget_cap_and_inflight()
 
 
 def test_scheduler_opportunistic_restore_skips_when_free_blocks_too_low():
-    _, state_mod, restore_mod, _ = _load_state_modules()
+    _, state_mod, _, _ = _load_state_modules()
     scheduler_mod = _load_scheduler_module()
 
     table = state_mod.LogicalBlockStateTable()
@@ -1007,17 +1040,33 @@ def test_scheduler_opportunistic_restore_skips_when_free_blocks_too_low():
         )
     request_entry = table.get_request_entry(request_id)
     assert request_entry is not None
-    for pair_id in request_entry.pair_ids:
+    for pair_id in tuple(request_entry.pair_ids):
         pair = table.get_pair_by_id(pair_id)
         assert pair is not None
         pair.representation = state_mod.ElasticBlockRepresentation.BASE
         pair.pair_gpu_block_id2 = None
     table._refresh_request_entry(request_id)
 
+    class PoisonPairIds:
+        def __iter__(self):
+            raise AssertionError("restore pass should skip pair scanning without budget")
+
+        def __reversed__(self):
+            raise AssertionError("restore pass should skip pair scanning without budget")
+
+    request_entry = table.get_request_entry(request_id)
+    assert request_entry is not None
+    request_entry.pair_ids = PoisonPairIds()
+
     class FakeManager:
         def __init__(self):
             self.logical_block_state_table = table
-            self.restore_candidate_pairs = 0
+            self._restore_debug_enabled = True
+            self.restore_budget_pairs_sum = 0
+            self.restore_budget_steps = 0
+            self.restore_pairs_visited = 0
+            self.restore_candidate_requests_visited = 0
+            self.restore_early_stop_budget_hit = 0
             self.restore_skipped_no_gpu_blocks = 0
             self.restore_skipped_cap_limit = 0
             self.restore_skipped_inflight = 0
@@ -1028,7 +1077,11 @@ def test_scheduler_opportunistic_restore_skips_when_free_blocks_too_low():
         def get_num_free_blocks(self):
             return 1
 
-        def record_restore_debug_pass_start(self, free_blocks_before_restore: int):
+        def record_restore_debug_pass_start(
+            self,
+            free_blocks_before_restore: int,
+            restore_budget_pairs: int,
+        ):
             self.recorded_free_blocks.append(free_blocks_before_restore)
 
         def build_restore_intent(self, request_id: str, pair_id: int):
@@ -1049,10 +1102,198 @@ def test_scheduler_opportunistic_restore_skips_when_free_blocks_too_low():
     scheduler._emit_restore_intents([request_id], restore_tasks)
 
     assert restore_tasks == []
-    assert scheduler.kv_cache_manager.recorded_free_blocks == [1]
-    assert scheduler.kv_cache_manager.restore_candidate_pairs == 3
-    assert scheduler.kv_cache_manager.restore_skipped_no_gpu_blocks == 3
+    assert scheduler.kv_cache_manager.recorded_free_blocks == []
+    assert scheduler.kv_cache_manager.restore_pairs_visited == 0
+    assert scheduler.kv_cache_manager.restore_candidate_requests_visited == 0
+    assert scheduler.kv_cache_manager.restore_skipped_no_gpu_blocks == 0
     assert scheduler.kv_cache_manager.restore_skipped_cap_limit == 0
+
+
+def test_scheduler_opportunistic_restore_skips_when_cap_disabled():
+    _, state_mod, _, _ = _load_state_modules()
+    scheduler_mod = _load_scheduler_module()
+
+    table = state_mod.LogicalBlockStateTable()
+    request_id = "req-cap-zero"
+    for block_id_in_req in range(4):
+        gpu_block_id = 310 + block_id_in_req
+        table.register_native_block(
+            request_id=request_id,
+            block_id_in_req=block_id_in_req,
+            native_block_id=gpu_block_id,
+        )
+        table.mark_cpu_full_backup_completed(
+            request_id=request_id,
+            block_id_in_req=block_id_in_req,
+            native_block_id=gpu_block_id,
+            cpu_block_id=1300 + block_id_in_req,
+            cpu_block_sub_index=block_id_in_req % 2,
+        )
+    request_entry = table.get_request_entry(request_id)
+    assert request_entry is not None
+    for pair_id in tuple(request_entry.pair_ids):
+        pair = table.get_pair_by_id(pair_id)
+        assert pair is not None
+        pair.representation = state_mod.ElasticBlockRepresentation.BASE
+        pair.pair_gpu_block_id2 = None
+    table._refresh_request_entry(request_id)
+
+    class PoisonPairIds:
+        def __iter__(self):
+            raise AssertionError("restore pass should skip pair scanning when cap is zero")
+
+        def __reversed__(self):
+            raise AssertionError("restore pass should skip pair scanning when cap is zero")
+
+    request_entry = table.get_request_entry(request_id)
+    assert request_entry is not None
+    request_entry.pair_ids = PoisonPairIds()
+
+    class FakeManager:
+        def __init__(self):
+            self.logical_block_state_table = table
+            self._restore_debug_enabled = True
+            self.restore_budget_pairs_sum = 0
+            self.restore_budget_steps = 0
+            self.restore_pairs_visited = 0
+            self.restore_candidate_requests_visited = 0
+            self.restore_early_stop_budget_hit = 0
+            self.restore_skipped_no_gpu_blocks = 0
+            self.restore_skipped_cap_limit = 0
+            self.restore_skipped_inflight = 0
+            self.restore_skipped_cpu_not_native_full = 0
+            self.restore_skipped_invalid_or_finished = 0
+            self.recorded_free_blocks: list[int] = []
+
+        def get_num_free_blocks(self):
+            return 40
+
+        def record_restore_debug_pass_start(
+            self,
+            free_blocks_before_restore: int,
+            restore_budget_pairs: int,
+        ):
+            self.recorded_free_blocks.append(free_blocks_before_restore)
+
+        def build_restore_intent(self, request_id: str, pair_id: int):
+            raise AssertionError("should not build restore intents when cap is zero")
+
+        def maybe_log_restore_debug_summary(self):
+            return None
+
+    scheduler = object.__new__(scheduler_mod.Scheduler)
+    scheduler._elastic_backend_enabled = True
+    scheduler.requests = {
+        request_id: SimpleNamespace(is_finished=lambda: False),
+    }
+    scheduler.kv_cache_manager = FakeManager()
+    scheduler.max_restore_pairs_per_step = 0
+
+    restore_tasks: list[object] = []
+    scheduler._emit_restore_intents([request_id], restore_tasks)
+
+    assert restore_tasks == []
+    assert scheduler.kv_cache_manager.recorded_free_blocks == []
+    assert scheduler.kv_cache_manager.restore_pairs_visited == 0
+    assert scheduler.kv_cache_manager.restore_candidate_requests_visited == 0
+
+
+def test_scheduler_opportunistic_restore_falls_back_to_bounded_pair_scan_without_metadata():
+    _, state_mod, restore_mod, _ = _load_state_modules()
+    scheduler_mod = _load_scheduler_module()
+
+    table = state_mod.LogicalBlockStateTable()
+    request_id = "req-fallback"
+    for block_id_in_req in range(8):
+        gpu_block_id = 410 + block_id_in_req
+        table.register_native_block(
+            request_id=request_id,
+            block_id_in_req=block_id_in_req,
+            native_block_id=gpu_block_id,
+        )
+        table.mark_cpu_full_backup_completed(
+            request_id=request_id,
+            block_id_in_req=block_id_in_req,
+            native_block_id=gpu_block_id,
+            cpu_block_id=1400 + block_id_in_req,
+            cpu_block_sub_index=block_id_in_req % 2,
+        )
+    request_entry = table.get_request_entry(request_id)
+    assert request_entry is not None
+    for pair_id in tuple(request_entry.pair_ids):
+        pair = table.get_pair_by_id(pair_id)
+        assert pair is not None
+        pair.representation = state_mod.ElasticBlockRepresentation.BASE
+        pair.pair_gpu_block_id2 = None
+    table._refresh_request_entry(request_id)
+
+    class FakeManager:
+        def __init__(self):
+            self.logical_block_state_table = table
+            self._restore_debug_enabled = True
+            self.restore_budget_pairs_sum = 0
+            self.restore_budget_steps = 0
+            self.restore_pairs_visited = 0
+            self.restore_candidate_requests_visited = 0
+            self.restore_early_stop_budget_hit = 0
+            self.restore_skipped_no_gpu_blocks = 0
+            self.restore_skipped_cap_limit = 0
+            self.restore_skipped_inflight = 0
+            self.restore_skipped_cpu_not_native_full = 0
+            self.restore_skipped_invalid_or_finished = 0
+            self.emitted_pair_ids: list[int] = []
+            self._next_target = 5000
+
+        def get_num_free_blocks(self):
+            return 40
+
+        def record_restore_debug_pass_start(
+            self,
+            free_blocks_before_restore: int,
+            restore_budget_pairs: int,
+        ):
+            self.restore_budget_pairs_sum += restore_budget_pairs
+            self.restore_budget_steps += 1
+
+        def build_restore_intent(self, request_id: str, pair_id: int):
+            self.emitted_pair_ids.append(pair_id)
+            pair = self.logical_block_state_table.get_pair_by_id(pair_id)
+            assert pair is not None
+            pair.in_flight = True
+            pair.restore_target_gpu_block_id1 = self._next_target
+            pair.restore_target_gpu_block_id2 = self._next_target + 1
+            intent = restore_mod.ElasticKVRestoreTarget(
+                request_id=request_id,
+                pair_id=pair_id,
+                pair_id_in_req=pair.pair_id_in_req,
+                pair_cpu_block_id1=pair.pair_cpu_block_id1,
+                pair_cpu_block_sub_index1=0,
+                pair_cpu_block_id2=pair.pair_cpu_block_id2,
+                pair_cpu_block_sub_index2=1,
+                target_gpu_block_id1=self._next_target,
+                target_gpu_block_id2=self._next_target + 1,
+            )
+            self._next_target += 2
+            return intent
+
+        def maybe_log_restore_debug_summary(self):
+            return None
+
+    scheduler = object.__new__(scheduler_mod.Scheduler)
+    scheduler._elastic_backend_enabled = True
+    scheduler.requests = {
+        request_id: SimpleNamespace(is_finished=lambda: False),
+    }
+    scheduler.kv_cache_manager = FakeManager()
+    scheduler.max_restore_pairs_per_step = 2
+
+    restore_tasks: list[object] = []
+    scheduler._emit_restore_intents([request_id], restore_tasks)
+
+    assert [table.get_pair_by_id(intent.pair_id).pair_id_in_req for intent in restore_tasks] == [3, 2]
+    assert scheduler.kv_cache_manager.restore_pairs_visited == 2
+    assert scheduler.kv_cache_manager.restore_candidate_requests_visited == 1
+    assert scheduler.kv_cache_manager.restore_early_stop_budget_hit == 1
 
 
 def test_hotpath_demotion_and_base_metadata_require_historical_prefix():
