@@ -1,0 +1,447 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+from __future__ import annotations
+
+import dataclasses
+import enum
+import importlib.util
+import pathlib
+import sys
+import types
+from types import SimpleNamespace
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+
+
+def _load_module(name: str, path: pathlib.Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+def _ensure_package(name: str):
+    module = sys.modules.get(name)
+    if module is None:
+        module = types.ModuleType(name)
+        module.__path__ = []  # type: ignore[attr-defined]
+        sys.modules[name] = module
+    return module
+
+
+def _install_logger_stub() -> None:
+    logger_mod = types.ModuleType("vllm.logger")
+
+    class _Logger:
+        def info(self, *args, **kwargs):
+            return None
+
+        def info_once(self, *args, **kwargs):
+            return None
+
+        def warning(self, *args, **kwargs):
+            return None
+
+        def debug(self, *args, **kwargs):
+            return None
+
+    logger_mod.init_logger = lambda name: _Logger()
+    sys.modules["vllm.logger"] = logger_mod
+
+
+def _install_offloading_connector_stubs():
+    for name in (
+        "vllm",
+        "vllm.attention",
+        "vllm.distributed",
+        "vllm.distributed.kv_transfer",
+        "vllm.distributed.kv_transfer.kv_connector",
+        "vllm.distributed.kv_transfer.kv_connector.v1",
+        "vllm.v1",
+        "vllm.v1.attention",
+        "vllm.v1.core",
+        "vllm.v1.core.sched",
+        "vllm.v1.kv_offload",
+        "vllm.v1.kv_offload.worker",
+    ):
+        _ensure_package(name)
+
+    _install_logger_stub()
+
+    attention_layer_mod = types.ModuleType("vllm.attention.layer")
+    attention_layer_mod.Attention = object
+    sys.modules["vllm.attention.layer"] = attention_layer_mod
+
+    config_mod = types.ModuleType("vllm.config")
+    config_mod.VllmConfig = object
+    config_mod.get_layers_from_vllm_config = lambda *args, **kwargs: {}
+    sys.modules["vllm.config"] = config_mod
+
+    kv_events_mod = types.ModuleType("vllm.distributed.kv_events")
+    kv_events_mod.BlockRemoved = object
+    kv_events_mod.BlockStored = object
+    kv_events_mod.KVCacheEvent = object
+    sys.modules["vllm.distributed.kv_events"] = kv_events_mod
+
+    utils_mod = types.ModuleType("vllm.distributed.kv_transfer.kv_connector.utils")
+    utils_mod.yield_req_data = lambda scheduler_output: iter(
+        scheduler_output.yield_req_data
+    )
+    sys.modules["vllm.distributed.kv_transfer.kv_connector.utils"] = utils_mod
+
+    kv_v1_mod = sys.modules["vllm.distributed.kv_transfer.kv_connector.v1"]
+
+    class KVConnectorBase_V1:
+        def __init__(self, *args, **kwargs):
+            self._connector_metadata = None
+
+    class KVConnectorRole(enum.Enum):
+        SCHEDULER = "scheduler"
+        WORKER = "worker"
+
+    kv_v1_mod.KVConnectorBase_V1 = KVConnectorBase_V1
+    kv_v1_mod.KVConnectorRole = KVConnectorRole
+
+    kv_v1_base_mod = types.ModuleType(
+        "vllm.distributed.kv_transfer.kv_connector.v1.base"
+    )
+    kv_v1_base_mod.KVConnectorMetadata = object
+    sys.modules[
+        "vllm.distributed.kv_transfer.kv_connector.v1.base"
+    ] = kv_v1_base_mod
+
+    forward_context_mod = types.ModuleType("vllm.forward_context")
+    forward_context_mod.ForwardContext = object
+    sys.modules["vllm.forward_context"] = forward_context_mod
+
+    backend_mod = types.ModuleType("vllm.v1.attention.backend")
+    backend_mod.AttentionBackend = object
+    backend_mod.AttentionMetadata = object
+    sys.modules["vllm.v1.attention.backend"] = backend_mod
+
+    kv_cache_manager_mod = types.ModuleType("vllm.v1.core.kv_cache_manager")
+    kv_cache_manager_mod.KVCacheBlocks = object
+    sys.modules["vllm.v1.core.kv_cache_manager"] = kv_cache_manager_mod
+
+    kv_cache_utils_mod = types.ModuleType("vllm.v1.core.kv_cache_utils")
+    kv_cache_utils_mod.BlockHash = str
+    sys.modules["vllm.v1.core.kv_cache_utils"] = kv_cache_utils_mod
+
+    sched_output_mod = types.ModuleType("vllm.v1.core.sched.output")
+    sched_output_mod.SchedulerOutput = object
+    sys.modules["vllm.v1.core.sched.output"] = sched_output_mod
+
+    kv_interface_mod = types.ModuleType("vllm.v1.kv_cache_interface")
+    kv_interface_mod.KVCacheConfig = object
+    sys.modules["vllm.v1.kv_cache_interface"] = kv_interface_mod
+
+    abstract_mod = types.ModuleType("vllm.v1.kv_offload.abstract")
+
+    @dataclasses.dataclass
+    class PrepareStoreOutput:
+        block_hashes_to_store: list[str]
+        store_spec: object
+        block_hashes_evicted: list[str]
+
+    class OffloadingManager:
+        pass
+
+    abstract_mod.OffloadingManager = OffloadingManager
+    abstract_mod.PrepareStoreOutput = PrepareStoreOutput
+    sys.modules["vllm.v1.kv_offload.abstract"] = abstract_mod
+
+    cpu_backing_mod = types.ModuleType("vllm.v1.kv_offload.elastic_cpu_backing")
+
+    @dataclasses.dataclass
+    class ElasticKVBackupCompletedEvent:
+        request_id: str
+        logical_block_id_in_req: int
+        native_block_id: int
+        cpu_block_id: int
+        cpu_block_sub_index: int
+
+    @dataclasses.dataclass
+    class ElasticKVBackupTarget:
+        request_id: str
+        logical_block_id_in_req: int
+        native_block_id: int
+        cpu_block_id: int
+        cpu_block_sub_index: int
+
+    cpu_backing_mod.ElasticKVBackupCompletedEvent = ElasticKVBackupCompletedEvent
+    cpu_backing_mod.ElasticKVBackupTarget = ElasticKVBackupTarget
+    sys.modules["vllm.v1.kv_offload.elastic_cpu_backing"] = cpu_backing_mod
+
+    restore_mod = types.ModuleType("vllm.v1.kv_offload.elastic_restore")
+
+    @dataclasses.dataclass
+    class ElasticKVRestoreCompletedEvent:
+        request_id: str
+        pair_id: int
+        target_gpu_block_id1: int
+        target_gpu_block_id2: int
+        success: bool
+        error_message: str | None = None
+
+    @dataclasses.dataclass
+    class ElasticKVRestoreTarget:
+        request_id: str
+        pair_id: int
+        pair_id_in_req: int
+        pair_cpu_block_id1: int
+        pair_cpu_block_sub_index1: int
+        pair_cpu_block_id2: int
+        pair_cpu_block_sub_index2: int
+        target_gpu_block_id1: int
+        target_gpu_block_id2: int
+
+    restore_mod.ElasticKVRestoreCompletedEvent = ElasticKVRestoreCompletedEvent
+    restore_mod.ElasticKVRestoreTarget = ElasticKVRestoreTarget
+    sys.modules["vllm.v1.kv_offload.elastic_restore"] = restore_mod
+
+    factory_mod = types.ModuleType("vllm.v1.kv_offload.factory")
+    factory_mod.OffloadingSpecFactory = SimpleNamespace(create_spec=lambda *a, **k: None)
+    sys.modules["vllm.v1.kv_offload.factory"] = factory_mod
+
+    mediums_mod = types.ModuleType("vllm.v1.kv_offload.mediums")
+
+    @dataclasses.dataclass
+    class CPUBlockSubIndicesLoadStoreSpec:
+        block_ids: list[int]
+        block_sub_indices: list[int]
+
+        @staticmethod
+        def medium() -> str:
+            return "cpu-subidx"
+
+    @dataclasses.dataclass
+    class GPULoadStoreSpec:
+        block_ids: list[int]
+
+        @staticmethod
+        def medium() -> str:
+            return "gpu"
+
+    mediums_mod.CPUBlockSubIndicesLoadStoreSpec = CPUBlockSubIndicesLoadStoreSpec
+    mediums_mod.GPULoadStoreSpec = GPULoadStoreSpec
+    sys.modules["vllm.v1.kv_offload.mediums"] = mediums_mod
+
+    spec_mod = types.ModuleType("vllm.v1.kv_offload.spec")
+    spec_mod.OffloadingSpec = object
+    sys.modules["vllm.v1.kv_offload.spec"] = spec_mod
+
+    worker_mod = types.ModuleType("vllm.v1.kv_offload.worker.worker")
+
+    class OffloadingWorker:
+        def __init__(self):
+            self.submissions: list[tuple[int, object]] = []
+
+        def register_handler(self, *args, **kwargs):
+            return None
+
+        def transfer_async(self, job_id: int, spec):
+            self.submissions.append((job_id, spec))
+            return True
+
+        def get_finished(self):
+            return []
+
+        def wait(self, job_ids):
+            return None
+
+    worker_mod.OffloadingWorker = OffloadingWorker
+    worker_mod.TransferSpec = tuple
+    sys.modules["vllm.v1.kv_offload.worker.worker"] = worker_mod
+
+    outputs_mod = types.ModuleType("vllm.v1.outputs")
+    outputs_mod.KVConnectorOutput = object
+    sys.modules["vllm.v1.outputs"] = outputs_mod
+
+    request_mod = types.ModuleType("vllm.v1.request")
+    request_mod.Request = object
+    sys.modules["vllm.v1.request"] = request_mod
+
+    return _load_module(
+        "vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector_test",
+        ROOT / "vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py",
+    )
+
+
+class _FakeManager:
+    def __init__(self, prepare_store_output):
+        self.prepare_store_output = prepare_store_output
+        self.touch_calls: list[list[str]] = []
+        self.prepare_store_calls: list[list[str]] = []
+        self.completed_store_calls: list[tuple[set[str], bool]] = []
+
+    def touch(self, block_hashes):
+        self.touch_calls.append(list(block_hashes))
+
+    def prepare_store(self, block_hashes):
+        block_hashes = list(block_hashes)
+        self.prepare_store_calls.append(block_hashes)
+        return self.prepare_store_output
+
+    def complete_store(self, block_hashes, success: bool = True):
+        self.completed_store_calls.append((set(block_hashes), success))
+
+    def take_events(self):
+        return ()
+
+
+def _make_spec(manager, *, gpu_block_size: int = 1, offloaded_block_size: int = 1):
+    return SimpleNamespace(
+        gpu_block_size=gpu_block_size,
+        offloaded_block_size=offloaded_block_size,
+        get_manager=lambda: manager,
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(world_size=1),
+            cache_config=SimpleNamespace(enable_prefix_caching=False),
+        ),
+    )
+
+
+def test_get_reqs_to_store_touches_only_new_block_hashes():
+    module = _install_offloading_connector_stubs()
+    prepare_store_output_cls = sys.modules[
+        "vllm.v1.kv_offload.abstract"
+    ].PrepareStoreOutput
+    store_spec = module.GPULoadStoreSpec([700])
+    manager = _FakeManager(
+        prepare_store_output_cls(
+            block_hashes_to_store=["h3"],
+            store_spec=store_spec,
+            block_hashes_evicted=[],
+        )
+    )
+    scheduler = module.OffloadingConnectorScheduler(_make_spec(manager))
+    req = SimpleNamespace(
+        request_id="req-1",
+        num_computed_tokens=3,
+        block_hashes=["h0", "h1", "h2", "h3"],
+    )
+    scheduler._requests["req-1"] = req
+    scheduler._request_block_ids["req-1"] = [100, 101, 102]
+    scheduler._next_stored_block_idx["req-1"] = 3
+
+    scheduler_output = SimpleNamespace(
+        yield_req_data=[("req-1", [[103]], False)],
+        num_scheduled_tokens={"req-1": 1},
+    )
+
+    reqs_to_store, backup_targets = scheduler._get_reqs_to_store(scheduler_output)
+
+    assert manager.prepare_store_calls == [["h3"]]
+    assert manager.touch_calls == [["h3"]]
+    assert reqs_to_store["req-1"][0].block_ids == [103]
+    assert reqs_to_store["req-1"][1].block_ids == [700]
+    assert [target.native_block_id for target in backup_targets["req-1"]] == [103]
+    assert scheduler.get_backup_store_debug_snapshot() == {
+        "backup_store_touch_blocks_sum": 1,
+        "backup_store_touch_calls": 1,
+        "backup_store_touch_full_prefix_avoided": 3,
+    }
+
+
+def test_get_reqs_to_store_still_touches_new_hashes_when_store_is_deduped():
+    module = _install_offloading_connector_stubs()
+    prepare_store_output_cls = sys.modules[
+        "vllm.v1.kv_offload.abstract"
+    ].PrepareStoreOutput
+    store_spec = module.GPULoadStoreSpec([])
+    manager = _FakeManager(
+        prepare_store_output_cls(
+            block_hashes_to_store=[],
+            store_spec=store_spec,
+            block_hashes_evicted=[],
+        )
+    )
+    scheduler = module.OffloadingConnectorScheduler(_make_spec(manager))
+    req = SimpleNamespace(
+        request_id="req-1",
+        num_computed_tokens=3,
+        block_hashes=["h0", "h1", "h2", "h3"],
+    )
+    scheduler._requests["req-1"] = req
+    scheduler._request_block_ids["req-1"] = [100, 101, 102]
+    scheduler._next_stored_block_idx["req-1"] = 3
+
+    scheduler_output = SimpleNamespace(
+        yield_req_data=[("req-1", [[103]], False)],
+        num_scheduled_tokens={"req-1": 1},
+    )
+
+    reqs_to_store, backup_targets = scheduler._get_reqs_to_store(scheduler_output)
+
+    assert manager.prepare_store_calls == [["h3"]]
+    assert manager.touch_calls == [["h3"]]
+    assert reqs_to_store == {}
+    assert backup_targets == {}
+
+
+@dataclasses.dataclass
+class _FakeMediumSpec:
+    label: str
+
+    @staticmethod
+    def medium() -> str:
+        return "fake"
+
+
+def test_start_kv_transfers_prioritizes_restore_before_deferred_store():
+    module = _install_offloading_connector_stubs()
+    worker = module.OffloadingConnectorWorker(_make_spec(manager=None))
+
+    restore_target = module.ElasticKVRestoreTarget(
+        request_id="req-restore",
+        pair_id=7,
+        pair_id_in_req=3,
+        pair_cpu_block_id1=11,
+        pair_cpu_block_sub_index1=0,
+        pair_cpu_block_id2=12,
+        pair_cpu_block_sub_index2=1,
+        target_gpu_block_id1=101,
+        target_gpu_block_id2=102,
+    )
+    load_spec = (_FakeMediumSpec("cpu-load"), _FakeMediumSpec("gpu-load"))
+    deferred_store_spec = (_FakeMediumSpec("gpu-store"), _FakeMediumSpec("cpu-store"))
+    worker.prepare_store_kv(
+        module.OffloadingConnectorMetadata(
+            reqs_to_load={},
+            reqs_to_store={"req-store": deferred_store_spec},
+            elastic_backup_targets={},
+            elastic_restore_tasks=[],
+        )
+    )
+
+    metadata = module.OffloadingConnectorMetadata(
+        reqs_to_load={"req-load": load_spec},
+        reqs_to_store={},
+        elastic_backup_targets={},
+        elastic_restore_tasks=[restore_target],
+    )
+
+    worker.start_kv_transfers(metadata)
+
+    submitted = worker.worker.submissions
+    assert len(submitted) == 3
+    restore_job_id, restore_spec = submitted[0]
+    load_job_id, load_job_spec = submitted[1]
+    store_job_id, store_job_spec = submitted[2]
+
+    assert worker._jobs[restore_job_id].elastic_restore_target == restore_target
+    assert restore_spec[0].block_ids == [11, 12]
+    assert restore_spec[1].block_ids == [101, 102]
+    assert worker._jobs[load_job_id].req_id == "req-load"
+    assert load_job_spec == load_spec
+    assert worker._jobs[store_job_id].req_id == "req-store"
+    assert store_job_spec == deferred_store_spec
+    assert worker._unsubmitted_store_jobs == []
+    assert worker.get_transfer_debug_snapshot() == {
+        "deferred_store_submitted_before_restore_count": 0,
+        "restore_prioritized_steps": 1,
+        "deferred_store_limited_steps": 0,
+    }

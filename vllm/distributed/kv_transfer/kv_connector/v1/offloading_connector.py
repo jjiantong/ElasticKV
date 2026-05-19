@@ -199,6 +199,18 @@ class OffloadingConnectorScheduler:
         # request ID -> set(block hashes being stored/load)
         self._reqs_being_stored = defaultdict[ReqId, set[BlockHash]](set)
         self._reqs_being_loaded = defaultdict[ReqId, set[BlockHash]](set)
+        self._backup_store_touch_blocks_sum = 0
+        self._backup_store_touch_calls = 0
+        self._backup_store_touch_full_prefix_avoided = 0
+
+    def get_backup_store_debug_snapshot(self) -> dict[str, int]:
+        return {
+            "backup_store_touch_blocks_sum": self._backup_store_touch_blocks_sum,
+            "backup_store_touch_calls": self._backup_store_touch_calls,
+            "backup_store_touch_full_prefix_avoided": (
+                self._backup_store_touch_full_prefix_avoided
+            ),
+        }
 
     def _get_block_hashes(
         self,
@@ -360,8 +372,10 @@ class OffloadingConnectorScheduler:
             # NOTE: In async scheduling, placeholders may temporarily make
             # len(req.block_hashes) < num_blocks * self.block_size_factor.
 
-            new_block_hashes = self._get_block_hashes(
-                req, start_idx=start_block_idx, end_idx=num_blocks
+            new_block_hashes = list(
+                self._get_block_hashes(
+                    req, start_idx=start_block_idx, end_idx=num_blocks
+                )
             )
             store_output = self.manager.prepare_store(new_block_hashes)
             if store_output is None:
@@ -371,17 +385,17 @@ class OffloadingConnectorScheduler:
                 continue
 
             self._next_stored_block_idx[req_id] = num_blocks
+            if new_block_hashes:
+                self.manager.touch(new_block_hashes)
+                self._backup_store_touch_calls += 1
+                self._backup_store_touch_blocks_sum += len(new_block_hashes)
+                self._backup_store_touch_full_prefix_avoided += max(
+                    0, num_blocks - len(new_block_hashes)
+                )
 
             if not store_output.block_hashes_to_store:
                 continue
             block_hashes_to_store = set(store_output.block_hashes_to_store)
-
-            block_hashes = self._get_block_hashes(req, end_idx=num_blocks)
-            self.manager.touch(block_hashes)
-
-            new_block_hashes = self._get_block_hashes(
-                req, start_idx=start_block_idx, end_idx=num_blocks
-            )
             dst_spec = store_output.store_spec
             src_block_ids: list[int] = []
             req_backup_targets: list[ElasticKVBackupTarget] = []
@@ -546,6 +560,18 @@ class OffloadingConnectorWorker:
         self._completed_elastic_restore_events: list[ElasticKVRestoreCompletedEvent] = []
 
         self._finished_reqs_waiting_for_store: set[ReqId] = set()
+        self._deferred_store_submitted_before_restore_count = 0
+        self._restore_prioritized_steps = 0
+        self._deferred_store_limited_steps = 0
+
+    def get_transfer_debug_snapshot(self) -> dict[str, int]:
+        return {
+            "deferred_store_submitted_before_restore_count": (
+                self._deferred_store_submitted_before_restore_count
+            ),
+            "restore_prioritized_steps": self._restore_prioritized_steps,
+            "deferred_store_limited_steps": self._deferred_store_limited_steps,
+        }
 
     def _generate_job_id(self) -> int:
         job_id = self._job_counter
@@ -593,18 +619,10 @@ class OffloadingConnectorWorker:
                 self.worker.wait(job_ids)
 
     def start_kv_transfers(self, metadata: OffloadingConnectorMetadata):
-        for job_id, transfer_spec in self._unsubmitted_store_jobs:
-            success = self.worker.transfer_async(job_id, transfer_spec)
-            assert success
-        self._unsubmitted_store_jobs.clear()
-
-        for req_id, transfer_spec in metadata.reqs_to_load.items():
-            job_id = self._generate_job_id()
-            self._jobs[job_id] = OffloadingJob(req_id=req_id, store=False)
-            assert req_id not in self._load_job
-            self._load_job[req_id] = job_id
-            success = self.worker.transfer_async(job_id, transfer_spec)
-            assert success
+        has_pending_deferred_store = bool(self._unsubmitted_store_jobs)
+        has_restore_tasks = bool(metadata.elastic_restore_tasks)
+        if has_pending_deferred_store and has_restore_tasks:
+            self._restore_prioritized_steps += 1
 
         for restore_target in metadata.elastic_restore_tasks:
             job_id = self._generate_job_id()
@@ -638,6 +656,19 @@ class OffloadingConnectorWorker:
                         error_message="restore_transfer_submit_failed",
                     )
                 )
+
+        for req_id, transfer_spec in metadata.reqs_to_load.items():
+            job_id = self._generate_job_id()
+            self._jobs[job_id] = OffloadingJob(req_id=req_id, store=False)
+            assert req_id not in self._load_job
+            self._load_job[req_id] = job_id
+            success = self.worker.transfer_async(job_id, transfer_spec)
+            assert success
+
+        for job_id, transfer_spec in self._unsubmitted_store_jobs:
+            success = self.worker.transfer_async(job_id, transfer_spec)
+            assert success
+        self._unsubmitted_store_jobs.clear()
 
     def prepare_store_kv(self, metadata: OffloadingConnectorMetadata):
         for req_id, transfer_spec in metadata.reqs_to_store.items():
