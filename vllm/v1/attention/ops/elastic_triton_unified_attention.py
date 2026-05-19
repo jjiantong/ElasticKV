@@ -238,208 +238,321 @@ def kernel_unified_attention_2d(
         tile_start = tl.maximum(0, first_allowed_key // TILE_SIZE)
         tile_end = tl.minimum((last_allowed_key // TILE_SIZE) + 1, num_tiles)
 
-    # iterate through tiles (now limited to the sliding window range)
-    for j in range(tile_start, tile_end):
-        seq_offset = j * TILE_SIZE + offs_t
-        tile_mask = seq_offset < max_seq_prefix_len
-        logical_block_idx = seq_offset // BLOCK_SIZE
+    # Mixed batches still land in this kernel, but seq_has_base is uniform per
+    # program because each program resolves exactly one seq_idx. Split the tile
+    # loop so native-compatible programs do not carry elastic-only byte-path
+    # state such as block_mode/base_slot/K_high/V_high.
+    if seq_has_base == 0:
+        for j in range(tile_start, tile_end):
+            seq_offset = j * TILE_SIZE + offs_t
+            tile_mask = seq_offset < max_seq_prefix_len
 
-        physical_block_idx = tl.load(
-            block_tables_ptr + block_table_offset + logical_block_idx
-        ).to(tl.int64)
-        block_mode = tl.load(
-            block_mode_table_ptr + block_table_offset + logical_block_idx,
-            mask=tile_mask & seq_has_base,
-            other=0,
-        ).to(tl.int32)
-        base_slot = tl.load(
-            base_slot_table_ptr + block_table_offset + logical_block_idx,
-            mask=tile_mask & seq_has_base,
-            other=0,
-        ).to(tl.int64)
+            physical_block_idx = tl.load(
+                block_tables_ptr + block_table_offset + seq_offset // BLOCK_SIZE
+            ).to(tl.int64)
 
-        v_offset = (
-            physical_block_idx[:, None] * stride_v_cache_0
-            + kv_head_idx * stride_v_cache_2
-            + offs_d[None, :] * stride_v_cache_3
-            + (seq_offset % BLOCK_SIZE)[:, None] * stride_v_cache_1
-        )
+            v_offset = (
+                physical_block_idx[:, None] * stride_v_cache_0
+                + kv_head_idx * stride_v_cache_2
+                + offs_d[None, :] * stride_v_cache_3
+                + (seq_offset % BLOCK_SIZE)[:, None] * stride_v_cache_1
+            )
 
-        k_offset = (
-            physical_block_idx[None, :] * stride_k_cache_0
-            + kv_head_idx * stride_k_cache_2
-            + offs_d[:, None] * stride_k_cache_3
-            + (seq_offset % BLOCK_SIZE)[None, :] * stride_k_cache_1
-        )
+            k_offset = (
+                physical_block_idx[None, :] * stride_k_cache_0
+                + kv_head_idx * stride_k_cache_2
+                + offs_d[:, None] * stride_k_cache_3
+                + (seq_offset % BLOCK_SIZE)[None, :] * stride_k_cache_1
+            )
 
-        # K : (HEAD_SIZE, TILE_SIZE)
-        K_load = tl.load(
-            key_cache_ptr + k_offset,
-            mask=dim_mask[:, None] & tile_mask[None, :],
-            other=0.0,
-        )
-
-        if K_load.dtype.is_fp8():
-            if Q.dtype.is_fp8():
-                K = K_load
-            else:
-                K = (K_load.to(tl.float32) * tl.load(k_scale)).to(Q.dtype)
-        else:
-            K = K_load
-
-        base_linear_idx = (
-            (seq_offset % BLOCK_SIZE).to(tl.int64) * num_kv_heads + kv_head_idx
-        ) * HEAD_SIZE
-        k_byte_offset = (
-            physical_block_idx[None, :] * stride_k_cache_byte_0
-            + base_slot[None, :] * (BLOCK_SIZE * num_kv_heads * HEAD_SIZE)
-            + base_linear_idx[None, :]
-            + offs_d[:, None]
-        )
-        K_high = tl.load(
-            key_cache_byte_ptr + k_byte_offset,
-            mask=dim_mask[:, None]
-            & tile_mask[None, :]
-            & seq_has_base
-            & (block_mode[None, :] == BASE_MODE),
-            other=0,
-        ).to(tl.uint16)
-        K_base = (K_high << 8).to(Q.dtype, bitcast=True)
-        K = tl.where(block_mode[None, :] == BASE_MODE, K_base, K)
-
-        # V : (TILE_SIZE, HEAD_SIZE)
-        V_load = tl.load(
-            value_cache_ptr + v_offset,
-            mask=dim_mask[None, :] & tile_mask[:, None],
-            other=0.0,
-        )
-
-        if V_load.dtype.is_fp8():
-            if Q.dtype.is_fp8():
-                V = V_load
-            else:
-                V = (V_load.to(tl.float32) * tl.load(v_scale)).to(Q.dtype)
-        else:
-            V = V_load
-
-        v_byte_offset = (
-            physical_block_idx[:, None] * stride_v_cache_byte_0
-            + base_slot[:, None] * (BLOCK_SIZE * num_kv_heads * HEAD_SIZE)
-            + base_linear_idx[:, None]
-            + offs_d[None, :]
-        )
-        V_high = tl.load(
-            value_cache_byte_ptr + v_byte_offset,
-            mask=dim_mask[None, :]
-            & tile_mask[:, None]
-            & seq_has_base
-            & (block_mode[:, None] == BASE_MODE),
-            other=0,
-        ).to(tl.uint16)
-        V_base = (V_high << 8).to(Q.dtype, bitcast=True)
-        V = tl.where(block_mode[:, None] == BASE_MODE, V_base, V)
-
-        # Compute attention mask: causal by default (key <= query)
-        query_abs_pos = context_len + query_pos[:, None]
-        seq_mask = seq_offset[None, :] <= query_abs_pos
-
-        # Apply sliding window to base mask BEFORE mm_prefix OR.
-        # Order must match FlexAttention: (causal AND sliding_window) OR mm_prefix
-        if SLIDING_WINDOW > 0:
-            seq_mask = seq_mask & ((query_abs_pos - seq_offset) < SLIDING_WINDOW)
-
-        # PrefixLM: extend mask with bidirectional ranges for multimodal tokens.
-        # Applied AFTER sliding window so mm_prefix ranges override SW restriction.
-        if USE_MM_PREFIX:
-            for i in range(MAX_MM_RANGES):
-                range_start = tl.load(
-                    mm_prefix_range_ptr + seq_idx * MAX_MM_RANGES * 2 + i * 2
-                )
-                range_end = tl.load(
-                    mm_prefix_range_ptr + seq_idx * MAX_MM_RANGES * 2 + i * 2 + 1
-                )
-
-                is_valid = range_start < range_end
-                q_in_range = (
-                    (query_abs_pos >= range_start)
-                    & (query_abs_pos <= range_end)
-                    & is_valid
-                )
-                k_in_range = (
-                    (seq_offset[None, :] >= range_start)
-                    & (seq_offset[None, :] <= range_end)
-                    & is_valid
-                )
-                seq_mask |= q_in_range & k_in_range
-
-        # S : (BLOCK_M, TILE_SIZE)
-        S = tl.zeros(shape=(BLOCK_M, TILE_SIZE), dtype=tl.float32)
-
-        S += scale * tl.dot(Q, K)
-
-        if USE_SOFTCAP:
-            S = apply_softcap(S, softcap)
-
-        S = tl.where(
-            query_mask_1[:, None] & query_mask_0[:, None] & seq_mask, S, float("-inf")
-        )
-
-        if USE_ALIBI_SLOPES:
-            if USE_ALIBI_SQRT:
-                relative_pos = seq_offset - (context_len + query_pos[:, None])
-                alibi_offset = tl.where(
-                    relative_pos <= 0,
-                    -tl.sqrt((-relative_pos).to(tl.float32)),
-                    0.0,
-                )
-            else:
-                alibi_offset = seq_offset - context_len
-            S += alibi_slope[:, None] * alibi_offset
-
-        if USE_QQ_BIAS:
-            # compute key positions relative to query section
-            key_rel_pos = seq_offset - context_len  # shape: [BLOCK_SIZE]
-            # load bias only for keys that correspond to queries
-            is_query_key = key_rel_pos >= 0 and key_rel_pos < qq_bias_stride_0
-            qq_bias = tl.load(
-                qq_bias_row_ptrs + key_rel_pos[None, :],
-                mask=is_query_key[None, :],  # avoid OOB for context keys
+            K_load = tl.load(
+                key_cache_ptr + k_offset,
+                mask=dim_mask[:, None] & tile_mask[None, :],
                 other=0.0,
             )
-            S += qq_bias
 
-        # compute running maximum
-        # m_j : (BLOCK_M,)
-        m_j = tl.maximum(M, tl.max(S, axis=1))
+            if K_load.dtype.is_fp8():
+                if Q.dtype.is_fp8():
+                    K = K_load
+                else:
+                    K = (K_load.to(tl.float32) * tl.load(k_scale)).to(Q.dtype)
+            else:
+                K = K_load
 
-        # For sliding window there's a chance the max is -inf due to masking of
-        # the entire row. In this case we need to set m_j 0 to avoid NaN
-        m_j = tl.where(m_j > float("-inf"), m_j, 0.0)
-
-        # P : (BLOCK_M, TILE_SIZE)
-        P = tl.exp(S - m_j[:, None])
-
-        # l_j : (BLOCK_M,)
-        l_j = tl.sum(P, axis=1)
-
-        # alpha : (BLOCK_M, )
-        alpha = tl.exp(M - m_j)
-
-        # acc : (BLOCK_M, HEAD_SIZE_PADDED)
-        acc = acc * alpha[:, None]
-
-        # update constants
-        L = L * alpha + l_j
-        M = m_j
-
-        if SLIDING_WINDOW:
-            qpos_lo = q_block_local_idx * BLOCK_Q
-            V = tl.where(
-                (context_len + qpos_lo - seq_offset[:, None]) < SLIDING_WINDOW, V, 0.0
+            V_load = tl.load(
+                value_cache_ptr + v_offset,
+                mask=dim_mask[None, :] & tile_mask[:, None],
+                other=0.0,
             )
 
-        # acc : (BLOCK_M, HEAD_SIZE_PADDED)
-        acc += tl.dot(P.to(V.dtype), V)
+            if V_load.dtype.is_fp8():
+                if Q.dtype.is_fp8():
+                    V = V_load
+                else:
+                    V = (V_load.to(tl.float32) * tl.load(v_scale)).to(Q.dtype)
+            else:
+                V = V_load
+
+            query_abs_pos = context_len + query_pos[:, None]
+            seq_mask = seq_offset[None, :] <= query_abs_pos
+
+            if SLIDING_WINDOW > 0:
+                seq_mask = seq_mask & ((query_abs_pos - seq_offset) < SLIDING_WINDOW)
+
+            if USE_MM_PREFIX:
+                for i in range(MAX_MM_RANGES):
+                    range_start = tl.load(
+                        mm_prefix_range_ptr + seq_idx * MAX_MM_RANGES * 2 + i * 2
+                    )
+                    range_end = tl.load(
+                        mm_prefix_range_ptr + seq_idx * MAX_MM_RANGES * 2 + i * 2 + 1
+                    )
+
+                    is_valid = range_start < range_end
+                    q_in_range = (
+                        (query_abs_pos >= range_start)
+                        & (query_abs_pos <= range_end)
+                        & is_valid
+                    )
+                    k_in_range = (
+                        (seq_offset[None, :] >= range_start)
+                        & (seq_offset[None, :] <= range_end)
+                        & is_valid
+                    )
+                    seq_mask |= q_in_range & k_in_range
+
+            S = tl.zeros(shape=(BLOCK_M, TILE_SIZE), dtype=tl.float32)
+            S += scale * tl.dot(Q, K)
+
+            if USE_SOFTCAP:
+                S = apply_softcap(S, softcap)
+
+            S = tl.where(
+                query_mask_1[:, None] & query_mask_0[:, None] & seq_mask,
+                S,
+                float("-inf"),
+            )
+
+            if USE_ALIBI_SLOPES:
+                if USE_ALIBI_SQRT:
+                    relative_pos = seq_offset - (context_len + query_pos[:, None])
+                    alibi_offset = tl.where(
+                        relative_pos <= 0,
+                        -tl.sqrt((-relative_pos).to(tl.float32)),
+                        0.0,
+                    )
+                else:
+                    alibi_offset = seq_offset - context_len
+                S += alibi_slope[:, None] * alibi_offset
+
+            if USE_QQ_BIAS:
+                key_rel_pos = seq_offset - context_len
+                is_query_key = key_rel_pos >= 0 and key_rel_pos < qq_bias_stride_0
+                qq_bias = tl.load(
+                    qq_bias_row_ptrs + key_rel_pos[None, :],
+                    mask=is_query_key[None, :],
+                    other=0.0,
+                )
+                S += qq_bias
+
+            m_j = tl.maximum(M, tl.max(S, axis=1))
+            m_j = tl.where(m_j > float("-inf"), m_j, 0.0)
+            P = tl.exp(S - m_j[:, None])
+            l_j = tl.sum(P, axis=1)
+            alpha = tl.exp(M - m_j)
+            acc = acc * alpha[:, None]
+            L = L * alpha + l_j
+            M = m_j
+
+            if SLIDING_WINDOW:
+                qpos_lo = q_block_local_idx * BLOCK_Q
+                V = tl.where(
+                    (context_len + qpos_lo - seq_offset[:, None]) < SLIDING_WINDOW,
+                    V,
+                    0.0,
+                )
+
+            acc += tl.dot(P.to(V.dtype), V)
+    else:
+        for j in range(tile_start, tile_end):
+            seq_offset = j * TILE_SIZE + offs_t
+            tile_mask = seq_offset < max_seq_prefix_len
+            logical_block_idx = seq_offset // BLOCK_SIZE
+
+            physical_block_idx = tl.load(
+                block_tables_ptr + block_table_offset + logical_block_idx
+            ).to(tl.int64)
+            block_mode = tl.load(
+                block_mode_table_ptr + block_table_offset + logical_block_idx,
+                mask=tile_mask & seq_has_base,
+                other=0,
+            ).to(tl.int32)
+            base_slot = tl.load(
+                base_slot_table_ptr + block_table_offset + logical_block_idx,
+                mask=tile_mask & seq_has_base,
+                other=0,
+            ).to(tl.int64)
+
+            v_offset = (
+                physical_block_idx[:, None] * stride_v_cache_0
+                + kv_head_idx * stride_v_cache_2
+                + offs_d[None, :] * stride_v_cache_3
+                + (seq_offset % BLOCK_SIZE)[:, None] * stride_v_cache_1
+            )
+
+            k_offset = (
+                physical_block_idx[None, :] * stride_k_cache_0
+                + kv_head_idx * stride_k_cache_2
+                + offs_d[:, None] * stride_k_cache_3
+                + (seq_offset % BLOCK_SIZE)[None, :] * stride_k_cache_1
+            )
+
+            K_load = tl.load(
+                key_cache_ptr + k_offset,
+                mask=dim_mask[:, None] & tile_mask[None, :],
+                other=0.0,
+            )
+
+            if K_load.dtype.is_fp8():
+                if Q.dtype.is_fp8():
+                    K = K_load
+                else:
+                    K = (K_load.to(tl.float32) * tl.load(k_scale)).to(Q.dtype)
+            else:
+                K = K_load
+
+            base_linear_idx = (
+                (seq_offset % BLOCK_SIZE).to(tl.int64) * num_kv_heads + kv_head_idx
+            ) * HEAD_SIZE
+            k_byte_offset = (
+                physical_block_idx[None, :] * stride_k_cache_byte_0
+                + base_slot[None, :] * (BLOCK_SIZE * num_kv_heads * HEAD_SIZE)
+                + base_linear_idx[None, :]
+                + offs_d[:, None]
+            )
+            K_high = tl.load(
+                key_cache_byte_ptr + k_byte_offset,
+                mask=dim_mask[:, None]
+                & tile_mask[None, :]
+                & seq_has_base
+                & (block_mode[None, :] == BASE_MODE),
+                other=0,
+            ).to(tl.uint16)
+            K_base = (K_high << 8).to(Q.dtype, bitcast=True)
+            K = tl.where(block_mode[None, :] == BASE_MODE, K_base, K)
+
+            V_load = tl.load(
+                value_cache_ptr + v_offset,
+                mask=dim_mask[None, :] & tile_mask[:, None],
+                other=0.0,
+            )
+
+            if V_load.dtype.is_fp8():
+                if Q.dtype.is_fp8():
+                    V = V_load
+                else:
+                    V = (V_load.to(tl.float32) * tl.load(v_scale)).to(Q.dtype)
+            else:
+                V = V_load
+
+            v_byte_offset = (
+                physical_block_idx[:, None] * stride_v_cache_byte_0
+                + base_slot[:, None] * (BLOCK_SIZE * num_kv_heads * HEAD_SIZE)
+                + base_linear_idx[:, None]
+                + offs_d[None, :]
+            )
+            V_high = tl.load(
+                value_cache_byte_ptr + v_byte_offset,
+                mask=dim_mask[None, :]
+                & tile_mask[:, None]
+                & seq_has_base
+                & (block_mode[:, None] == BASE_MODE),
+                other=0,
+            ).to(tl.uint16)
+            V_base = (V_high << 8).to(Q.dtype, bitcast=True)
+            V = tl.where(block_mode[:, None] == BASE_MODE, V_base, V)
+
+            query_abs_pos = context_len + query_pos[:, None]
+            seq_mask = seq_offset[None, :] <= query_abs_pos
+
+            if SLIDING_WINDOW > 0:
+                seq_mask = seq_mask & ((query_abs_pos - seq_offset) < SLIDING_WINDOW)
+
+            if USE_MM_PREFIX:
+                for i in range(MAX_MM_RANGES):
+                    range_start = tl.load(
+                        mm_prefix_range_ptr + seq_idx * MAX_MM_RANGES * 2 + i * 2
+                    )
+                    range_end = tl.load(
+                        mm_prefix_range_ptr + seq_idx * MAX_MM_RANGES * 2 + i * 2 + 1
+                    )
+
+                    is_valid = range_start < range_end
+                    q_in_range = (
+                        (query_abs_pos >= range_start)
+                        & (query_abs_pos <= range_end)
+                        & is_valid
+                    )
+                    k_in_range = (
+                        (seq_offset[None, :] >= range_start)
+                        & (seq_offset[None, :] <= range_end)
+                        & is_valid
+                    )
+                    seq_mask |= q_in_range & k_in_range
+
+            S = tl.zeros(shape=(BLOCK_M, TILE_SIZE), dtype=tl.float32)
+
+            S += scale * tl.dot(Q, K)
+
+            if USE_SOFTCAP:
+                S = apply_softcap(S, softcap)
+
+            S = tl.where(
+                query_mask_1[:, None] & query_mask_0[:, None] & seq_mask,
+                S,
+                float("-inf"),
+            )
+
+            if USE_ALIBI_SLOPES:
+                if USE_ALIBI_SQRT:
+                    relative_pos = seq_offset - (context_len + query_pos[:, None])
+                    alibi_offset = tl.where(
+                        relative_pos <= 0,
+                        -tl.sqrt((-relative_pos).to(tl.float32)),
+                        0.0,
+                    )
+                else:
+                    alibi_offset = seq_offset - context_len
+                S += alibi_slope[:, None] * alibi_offset
+
+            if USE_QQ_BIAS:
+                key_rel_pos = seq_offset - context_len
+                is_query_key = key_rel_pos >= 0 and key_rel_pos < qq_bias_stride_0
+                qq_bias = tl.load(
+                    qq_bias_row_ptrs + key_rel_pos[None, :],
+                    mask=is_query_key[None, :],
+                    other=0.0,
+                )
+                S += qq_bias
+
+            m_j = tl.maximum(M, tl.max(S, axis=1))
+            m_j = tl.where(m_j > float("-inf"), m_j, 0.0)
+            P = tl.exp(S - m_j[:, None])
+            l_j = tl.sum(P, axis=1)
+            alpha = tl.exp(M - m_j)
+            acc = acc * alpha[:, None]
+            L = L * alpha + l_j
+            M = m_j
+
+            if SLIDING_WINDOW:
+                qpos_lo = q_block_local_idx * BLOCK_Q
+                V = tl.where(
+                    (context_len + qpos_lo - seq_offset[:, None]) < SLIDING_WINDOW,
+                    V,
+                    0.0,
+                )
+
+            acc += tl.dot(P.to(V.dtype), V)
 
     # epilogue
     acc = acc / L[:, None]
@@ -648,210 +761,319 @@ def kernel_unified_attention_3d(
         tile_start = tl.maximum(0, first_allowed_key // TILE_SIZE)
         tile_end = tl.minimum((last_allowed_key // TILE_SIZE) + 1, num_tiles)
 
-    # iterate through tiles (now limited to the sliding window range)
-    for j in range(
-        max(segm_idx * tiles_per_segment, tile_start),
-        min((segm_idx + 1) * tiles_per_segment, tile_end),
-    ):
-        seq_offset = j * TILE_SIZE + offs_t
-        tile_mask = seq_offset < max_seq_prefix_len
-        logical_block_idx = seq_offset // BLOCK_SIZE
+    tile_loop_start = max(segm_idx * tiles_per_segment, tile_start)
+    tile_loop_end = min((segm_idx + 1) * tiles_per_segment, tile_end)
 
-        physical_block_idx = tl.load(
-            block_tables_ptr + block_table_offset + logical_block_idx
-        ).to(tl.int64)
-        block_mode = tl.load(
-            block_mode_table_ptr + block_table_offset + logical_block_idx,
-            mask=tile_mask & seq_has_base,
-            other=0,
-        ).to(tl.int32)
-        base_slot = tl.load(
-            base_slot_table_ptr + block_table_offset + logical_block_idx,
-            mask=tile_mask & seq_has_base,
-            other=0,
-        ).to(tl.int64)
+    if seq_has_base == 0:
+        for j in range(tile_loop_start, tile_loop_end):
+            seq_offset = j * TILE_SIZE + offs_t
+            tile_mask = seq_offset < max_seq_prefix_len
 
-        v_offset = (
-            physical_block_idx[:, None] * stride_v_cache_0
-            + kv_head_idx * stride_v_cache_2
-            + offs_d[None, :] * stride_v_cache_3
-            + (seq_offset % BLOCK_SIZE)[:, None] * stride_v_cache_1
-        )
+            physical_block_idx = tl.load(
+                block_tables_ptr + block_table_offset + seq_offset // BLOCK_SIZE
+            ).to(tl.int64)
 
-        k_offset = (
-            physical_block_idx[None, :] * stride_k_cache_0
-            + kv_head_idx * stride_k_cache_2
-            + offs_d[:, None] * stride_k_cache_3
-            + (seq_offset % BLOCK_SIZE)[None, :] * stride_k_cache_1
-        )
+            v_offset = (
+                physical_block_idx[:, None] * stride_v_cache_0
+                + kv_head_idx * stride_v_cache_2
+                + offs_d[None, :] * stride_v_cache_3
+                + (seq_offset % BLOCK_SIZE)[:, None] * stride_v_cache_1
+            )
 
-        # K : (HEAD_SIZE, TILE_SIZE)
-        K_load = tl.load(
-            key_cache_ptr + k_offset,
-            mask=dim_mask[:, None] & tile_mask[None, :],
-            other=0.0,
-        )
+            k_offset = (
+                physical_block_idx[None, :] * stride_k_cache_0
+                + kv_head_idx * stride_k_cache_2
+                + offs_d[:, None] * stride_k_cache_3
+                + (seq_offset % BLOCK_SIZE)[None, :] * stride_k_cache_1
+            )
 
-        if K_load.dtype.is_fp8():
-            if Q.dtype.is_fp8():
-                K = K_load
-            else:
-                K = (K_load.to(tl.float32) * tl.load(k_scale)).to(Q.dtype)
-        else:
-            K = K_load
-
-        base_linear_idx = (
-            (seq_offset % BLOCK_SIZE).to(tl.int64) * num_kv_heads + kv_head_idx
-        ) * HEAD_SIZE
-        k_byte_offset = (
-            physical_block_idx[None, :] * stride_k_cache_byte_0
-            + base_slot[None, :] * (BLOCK_SIZE * num_kv_heads * HEAD_SIZE)
-            + base_linear_idx[None, :]
-            + offs_d[:, None]
-        )
-        K_high = tl.load(
-            key_cache_byte_ptr + k_byte_offset,
-            mask=dim_mask[:, None]
-            & tile_mask[None, :]
-            & seq_has_base
-            & (block_mode[None, :] == BASE_MODE),
-            other=0,
-        ).to(tl.uint16)
-        K_base = (K_high << 8).to(Q.dtype, bitcast=True)
-        K = tl.where(block_mode[None, :] == BASE_MODE, K_base, K)
-
-        # V : (TILE_SIZE, HEAD_SIZE)
-        V_load = tl.load(
-            value_cache_ptr + v_offset,
-            mask=dim_mask[None, :] & tile_mask[:, None],
-            other=0.0,
-        )
-
-        if V_load.dtype.is_fp8():
-            if Q.dtype.is_fp8():
-                V = V_load
-            else:
-                V = (V_load.to(tl.float32) * tl.load(v_scale)).to(Q.dtype)
-        else:
-            V = V_load
-
-        v_byte_offset = (
-            physical_block_idx[:, None] * stride_v_cache_byte_0
-            + base_slot[:, None] * (BLOCK_SIZE * num_kv_heads * HEAD_SIZE)
-            + base_linear_idx[:, None]
-            + offs_d[None, :]
-        )
-        V_high = tl.load(
-            value_cache_byte_ptr + v_byte_offset,
-            mask=dim_mask[None, :]
-            & tile_mask[:, None]
-            & seq_has_base
-            & (block_mode[:, None] == BASE_MODE),
-            other=0,
-        ).to(tl.uint16)
-        V_base = (V_high << 8).to(Q.dtype, bitcast=True)
-        V = tl.where(block_mode[:, None] == BASE_MODE, V_base, V)
-
-        # Compute attention mask: causal by default (key <= query)
-        query_abs_pos = context_len + query_pos[:, None]
-        seq_mask = seq_offset[None, :] <= query_abs_pos
-
-        # Apply sliding window to base mask BEFORE mm_prefix OR.
-        # Order must match FlexAttention: (causal AND sliding_window) OR mm_prefix
-        if SLIDING_WINDOW > 0:
-            seq_mask = seq_mask & ((query_abs_pos - seq_offset) < SLIDING_WINDOW)
-
-        # PrefixLM: extend mask with bidirectional ranges for multimodal tokens.
-        # Applied AFTER sliding window so mm_prefix ranges override SW restriction.
-        if USE_MM_PREFIX:
-            for i in range(MAX_MM_RANGES):
-                range_start = tl.load(
-                    mm_prefix_range_ptr + seq_idx * MAX_MM_RANGES * 2 + i * 2
-                )
-                range_end = tl.load(
-                    mm_prefix_range_ptr + seq_idx * MAX_MM_RANGES * 2 + i * 2 + 1
-                )
-
-                is_valid = range_start < range_end
-                q_in_range = (
-                    (query_abs_pos >= range_start)
-                    & (query_abs_pos <= range_end)
-                    & is_valid
-                )
-                k_in_range = (
-                    (seq_offset[None, :] >= range_start)
-                    & (seq_offset[None, :] <= range_end)
-                    & is_valid
-                )
-                seq_mask |= q_in_range & k_in_range
-
-        # S : (BLOCK_M, TILE_SIZE)
-        S = tl.zeros(shape=(BLOCK_M, TILE_SIZE), dtype=tl.float32)
-        S += scale * tl.dot(Q, K)
-
-        if USE_SOFTCAP:
-            S = apply_softcap(S, softcap)
-
-        S = tl.where(
-            query_mask_1[:, None] & query_mask_0[:, None] & seq_mask, S, float("-inf")
-        )
-
-        if USE_ALIBI_SLOPES:
-            if USE_ALIBI_SQRT:
-                relative_pos = seq_offset - (context_len + query_pos[:, None])
-                alibi_offset = tl.where(
-                    relative_pos <= 0,
-                    -tl.sqrt((-relative_pos).to(tl.float32)),
-                    0.0,
-                )
-            else:
-                alibi_offset = seq_offset - context_len
-            S += alibi_slope[:, None] * alibi_offset
-
-        if USE_QQ_BIAS:
-            # compute key positions relative to query section
-            key_rel_pos = seq_offset - context_len  # shape: [BLOCK_SIZE]
-            # load bias only for keys that correspond to queries
-            is_query_key = key_rel_pos >= 0 and key_rel_pos < qq_bias_stride_0
-            qq_bias = tl.load(
-                qq_bias_row_ptrs + key_rel_pos[None, :],
-                mask=is_query_key[None, :],  # avoid OOB for context keys
+            K_load = tl.load(
+                key_cache_ptr + k_offset,
+                mask=dim_mask[:, None] & tile_mask[None, :],
                 other=0.0,
             )
-            S += qq_bias
 
-        # compute running maximum
-        # m_j : (BLOCK_M,)
-        m_j = tl.maximum(M, tl.max(S, axis=1))
+            if K_load.dtype.is_fp8():
+                if Q.dtype.is_fp8():
+                    K = K_load
+                else:
+                    K = (K_load.to(tl.float32) * tl.load(k_scale)).to(Q.dtype)
+            else:
+                K = K_load
 
-        # For sliding window there's a chance the max is -inf due to masking of
-        # the entire row. In this case we need to set m_j 0 to avoid NaN
-        m_j = tl.where(m_j > float("-inf"), m_j, 0.0)
-
-        # P : (BLOCK_M, TILE_SIZE,)
-        P = tl.exp(S - m_j[:, None])
-
-        # l_j : (BLOCK_M,)
-        l_j = tl.sum(P, axis=1)
-
-        # alpha : (BLOCK_M, )
-        alpha = tl.exp(M - m_j)
-
-        # acc : (BLOCK_M, HEAD_SIZE_PADDED)
-        acc = acc * alpha[:, None]
-
-        # update constants
-        L = L * alpha + l_j
-        M = m_j
-
-        if SLIDING_WINDOW:
-            qpos_lo = q_block_local_idx * BLOCK_Q
-            V = tl.where(
-                (context_len + qpos_lo - seq_offset[:, None]) < SLIDING_WINDOW, V, 0.0
+            V_load = tl.load(
+                value_cache_ptr + v_offset,
+                mask=dim_mask[None, :] & tile_mask[:, None],
+                other=0.0,
             )
 
-        # acc : (BLOCK_M, HEAD_SIZE_PADDED)
-        acc += tl.dot(P.to(V.dtype), V)
+            if V_load.dtype.is_fp8():
+                if Q.dtype.is_fp8():
+                    V = V_load
+                else:
+                    V = (V_load.to(tl.float32) * tl.load(v_scale)).to(Q.dtype)
+            else:
+                V = V_load
+
+            query_abs_pos = context_len + query_pos[:, None]
+            seq_mask = seq_offset[None, :] <= query_abs_pos
+
+            if SLIDING_WINDOW > 0:
+                seq_mask = seq_mask & ((query_abs_pos - seq_offset) < SLIDING_WINDOW)
+
+            if USE_MM_PREFIX:
+                for i in range(MAX_MM_RANGES):
+                    range_start = tl.load(
+                        mm_prefix_range_ptr + seq_idx * MAX_MM_RANGES * 2 + i * 2
+                    )
+                    range_end = tl.load(
+                        mm_prefix_range_ptr + seq_idx * MAX_MM_RANGES * 2 + i * 2 + 1
+                    )
+
+                    is_valid = range_start < range_end
+                    q_in_range = (
+                        (query_abs_pos >= range_start)
+                        & (query_abs_pos <= range_end)
+                        & is_valid
+                    )
+                    k_in_range = (
+                        (seq_offset[None, :] >= range_start)
+                        & (seq_offset[None, :] <= range_end)
+                        & is_valid
+                    )
+                    seq_mask |= q_in_range & k_in_range
+
+            S = tl.zeros(shape=(BLOCK_M, TILE_SIZE), dtype=tl.float32)
+            S += scale * tl.dot(Q, K)
+
+            if USE_SOFTCAP:
+                S = apply_softcap(S, softcap)
+
+            S = tl.where(
+                query_mask_1[:, None] & query_mask_0[:, None] & seq_mask,
+                S,
+                float("-inf"),
+            )
+
+            if USE_ALIBI_SLOPES:
+                if USE_ALIBI_SQRT:
+                    relative_pos = seq_offset - (context_len + query_pos[:, None])
+                    alibi_offset = tl.where(
+                        relative_pos <= 0,
+                        -tl.sqrt((-relative_pos).to(tl.float32)),
+                        0.0,
+                    )
+                else:
+                    alibi_offset = seq_offset - context_len
+                S += alibi_slope[:, None] * alibi_offset
+
+            if USE_QQ_BIAS:
+                key_rel_pos = seq_offset - context_len
+                is_query_key = key_rel_pos >= 0 and key_rel_pos < qq_bias_stride_0
+                qq_bias = tl.load(
+                    qq_bias_row_ptrs + key_rel_pos[None, :],
+                    mask=is_query_key[None, :],
+                    other=0.0,
+                )
+                S += qq_bias
+
+            m_j = tl.maximum(M, tl.max(S, axis=1))
+            m_j = tl.where(m_j > float("-inf"), m_j, 0.0)
+            P = tl.exp(S - m_j[:, None])
+            l_j = tl.sum(P, axis=1)
+            alpha = tl.exp(M - m_j)
+            acc = acc * alpha[:, None]
+            L = L * alpha + l_j
+            M = m_j
+
+            if SLIDING_WINDOW:
+                qpos_lo = q_block_local_idx * BLOCK_Q
+                V = tl.where(
+                    (context_len + qpos_lo - seq_offset[:, None]) < SLIDING_WINDOW,
+                    V,
+                    0.0,
+                )
+
+            acc += tl.dot(P.to(V.dtype), V)
+    else:
+        for j in range(tile_loop_start, tile_loop_end):
+            seq_offset = j * TILE_SIZE + offs_t
+            tile_mask = seq_offset < max_seq_prefix_len
+            logical_block_idx = seq_offset // BLOCK_SIZE
+
+            physical_block_idx = tl.load(
+                block_tables_ptr + block_table_offset + logical_block_idx
+            ).to(tl.int64)
+            block_mode = tl.load(
+                block_mode_table_ptr + block_table_offset + logical_block_idx,
+                mask=tile_mask & seq_has_base,
+                other=0,
+            ).to(tl.int32)
+            base_slot = tl.load(
+                base_slot_table_ptr + block_table_offset + logical_block_idx,
+                mask=tile_mask & seq_has_base,
+                other=0,
+            ).to(tl.int64)
+
+            v_offset = (
+                physical_block_idx[:, None] * stride_v_cache_0
+                + kv_head_idx * stride_v_cache_2
+                + offs_d[None, :] * stride_v_cache_3
+                + (seq_offset % BLOCK_SIZE)[:, None] * stride_v_cache_1
+            )
+
+            k_offset = (
+                physical_block_idx[None, :] * stride_k_cache_0
+                + kv_head_idx * stride_k_cache_2
+                + offs_d[:, None] * stride_k_cache_3
+                + (seq_offset % BLOCK_SIZE)[None, :] * stride_k_cache_1
+            )
+
+            K_load = tl.load(
+                key_cache_ptr + k_offset,
+                mask=dim_mask[:, None] & tile_mask[None, :],
+                other=0.0,
+            )
+
+            if K_load.dtype.is_fp8():
+                if Q.dtype.is_fp8():
+                    K = K_load
+                else:
+                    K = (K_load.to(tl.float32) * tl.load(k_scale)).to(Q.dtype)
+            else:
+                K = K_load
+
+            base_linear_idx = (
+                (seq_offset % BLOCK_SIZE).to(tl.int64) * num_kv_heads + kv_head_idx
+            ) * HEAD_SIZE
+            k_byte_offset = (
+                physical_block_idx[None, :] * stride_k_cache_byte_0
+                + base_slot[None, :] * (BLOCK_SIZE * num_kv_heads * HEAD_SIZE)
+                + base_linear_idx[None, :]
+                + offs_d[:, None]
+            )
+            K_high = tl.load(
+                key_cache_byte_ptr + k_byte_offset,
+                mask=dim_mask[:, None]
+                & tile_mask[None, :]
+                & seq_has_base
+                & (block_mode[None, :] == BASE_MODE),
+                other=0,
+            ).to(tl.uint16)
+            K_base = (K_high << 8).to(Q.dtype, bitcast=True)
+            K = tl.where(block_mode[None, :] == BASE_MODE, K_base, K)
+
+            V_load = tl.load(
+                value_cache_ptr + v_offset,
+                mask=dim_mask[None, :] & tile_mask[:, None],
+                other=0.0,
+            )
+
+            if V_load.dtype.is_fp8():
+                if Q.dtype.is_fp8():
+                    V = V_load
+                else:
+                    V = (V_load.to(tl.float32) * tl.load(v_scale)).to(Q.dtype)
+            else:
+                V = V_load
+
+            v_byte_offset = (
+                physical_block_idx[:, None] * stride_v_cache_byte_0
+                + base_slot[:, None] * (BLOCK_SIZE * num_kv_heads * HEAD_SIZE)
+                + base_linear_idx[:, None]
+                + offs_d[None, :]
+            )
+            V_high = tl.load(
+                value_cache_byte_ptr + v_byte_offset,
+                mask=dim_mask[None, :]
+                & tile_mask[:, None]
+                & seq_has_base
+                & (block_mode[:, None] == BASE_MODE),
+                other=0,
+            ).to(tl.uint16)
+            V_base = (V_high << 8).to(Q.dtype, bitcast=True)
+            V = tl.where(block_mode[:, None] == BASE_MODE, V_base, V)
+
+            query_abs_pos = context_len + query_pos[:, None]
+            seq_mask = seq_offset[None, :] <= query_abs_pos
+
+            if SLIDING_WINDOW > 0:
+                seq_mask = seq_mask & ((query_abs_pos - seq_offset) < SLIDING_WINDOW)
+
+            if USE_MM_PREFIX:
+                for i in range(MAX_MM_RANGES):
+                    range_start = tl.load(
+                        mm_prefix_range_ptr + seq_idx * MAX_MM_RANGES * 2 + i * 2
+                    )
+                    range_end = tl.load(
+                        mm_prefix_range_ptr + seq_idx * MAX_MM_RANGES * 2 + i * 2 + 1
+                    )
+
+                    is_valid = range_start < range_end
+                    q_in_range = (
+                        (query_abs_pos >= range_start)
+                        & (query_abs_pos <= range_end)
+                        & is_valid
+                    )
+                    k_in_range = (
+                        (seq_offset[None, :] >= range_start)
+                        & (seq_offset[None, :] <= range_end)
+                        & is_valid
+                    )
+                    seq_mask |= q_in_range & k_in_range
+
+            S = tl.zeros(shape=(BLOCK_M, TILE_SIZE), dtype=tl.float32)
+            S += scale * tl.dot(Q, K)
+
+            if USE_SOFTCAP:
+                S = apply_softcap(S, softcap)
+
+            S = tl.where(
+                query_mask_1[:, None] & query_mask_0[:, None] & seq_mask,
+                S,
+                float("-inf"),
+            )
+
+            if USE_ALIBI_SLOPES:
+                if USE_ALIBI_SQRT:
+                    relative_pos = seq_offset - (context_len + query_pos[:, None])
+                    alibi_offset = tl.where(
+                        relative_pos <= 0,
+                        -tl.sqrt((-relative_pos).to(tl.float32)),
+                        0.0,
+                    )
+                else:
+                    alibi_offset = seq_offset - context_len
+                S += alibi_slope[:, None] * alibi_offset
+
+            if USE_QQ_BIAS:
+                key_rel_pos = seq_offset - context_len
+                is_query_key = key_rel_pos >= 0 and key_rel_pos < qq_bias_stride_0
+                qq_bias = tl.load(
+                    qq_bias_row_ptrs + key_rel_pos[None, :],
+                    mask=is_query_key[None, :],
+                    other=0.0,
+                )
+                S += qq_bias
+
+            m_j = tl.maximum(M, tl.max(S, axis=1))
+            m_j = tl.where(m_j > float("-inf"), m_j, 0.0)
+            P = tl.exp(S - m_j[:, None])
+            l_j = tl.sum(P, axis=1)
+            alpha = tl.exp(M - m_j)
+            acc = acc * alpha[:, None]
+            L = L * alpha + l_j
+            M = m_j
+
+            if SLIDING_WINDOW:
+                qpos_lo = q_block_local_idx * BLOCK_Q
+                V = tl.where(
+                    (context_len + qpos_lo - seq_offset[:, None]) < SLIDING_WINDOW,
+                    V,
+                    0.0,
+                )
+
+            acc += tl.dot(P.to(V.dtype), V)
 
     segm_output_offset = (
         query_offset_0[:, None].to(tl.int64)

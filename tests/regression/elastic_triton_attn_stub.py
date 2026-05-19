@@ -813,6 +813,250 @@ def test_elastic_triton_kernel_mixed_native_base_matches_reference():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_elastic_triton_kernel_native_majority_mixed_2d_matches_reference():
+    _install_kernel_stubs()
+    module = _load_module(
+        "vllm.v1.attention.ops.elastic_triton_unified_attention_test_native_majority",
+        ROOT / "vllm/v1/attention/ops/elastic_triton_unified_attention.py",
+    )
+
+    device = "cuda"
+    dtype = torch.float16
+    batch = 5
+    block_size = 16
+    num_heads = 2
+    head_size = 32
+    total_blocks = 12
+
+    q = torch.randn(batch, num_heads, head_size, device=device, dtype=dtype)
+    original_k = torch.randn(
+        total_blocks, block_size, num_heads, head_size, device=device, dtype=dtype
+    )
+    original_v = torch.randn_like(original_k)
+
+    native_block_table = torch.tensor(
+        [
+            [0, 1, 2, -1],
+            [3, 4, -1, -1],
+            [5, 6, -1, -1],
+            [7, 8, -1, -1],
+            [9, 10, -1, -1],
+        ],
+        device=device,
+        dtype=torch.int32,
+    )
+    block_table = torch.tensor(
+        [
+            [11, 11, 2, -1],
+            [3, 4, -1, -1],
+            [5, 6, -1, -1],
+            [7, 8, -1, -1],
+            [9, 10, -1, -1],
+        ],
+        device=device,
+        dtype=torch.int32,
+    )
+    block_mode_table = torch.tensor(
+        [
+            [1, 1, 0, 0],
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+        ],
+        device=device,
+        dtype=torch.int32,
+    )
+    base_slot_table = torch.tensor(
+        [
+            [0, 1, 0, 0],
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+        ],
+        device=device,
+        dtype=torch.int32,
+    )
+    has_base_seq = torch.tensor(
+        [True, False, False, False, False], device=device, dtype=torch.bool
+    )
+    seq_lens = torch.tensor([48, 32, 32, 32, 32], device=device, dtype=torch.int32)
+    packed_k = original_k.clone()
+    packed_v = original_v.clone()
+
+    page_elems = block_size * num_heads * head_size
+    packed_k_bytes = packed_k.view(torch.uint8).reshape(total_blocks, -1)
+    packed_v_bytes = packed_v.view(torch.uint8).reshape(total_blocks, -1)
+    packed_k_bytes[11, :page_elems] = _high_bytes(original_k[0]).reshape(-1)
+    packed_k_bytes[11, page_elems : 2 * page_elems] = _high_bytes(
+        original_k[1]
+    ).reshape(-1)
+    packed_v_bytes[11, :page_elems] = _high_bytes(original_v[0]).reshape(-1)
+    packed_v_bytes[11, page_elems : 2 * page_elems] = _high_bytes(
+        original_v[1]
+    ).reshape(-1)
+
+    cu_seqlens_q = torch.arange(0, batch + 1, device=device, dtype=torch.int32)
+    out = torch.empty_like(q)
+    module.elastic_unified_attention(
+        q=q,
+        k=packed_k,
+        v=packed_v,
+        out=out,
+        cu_seqlens_q=cu_seqlens_q,
+        max_seqlen_q=1,
+        seqused_k=seq_lens,
+        max_seqlen_k=int(seq_lens.max().item()),
+        softmax_scale=head_size**-0.5,
+        causal=True,
+        window_size=(-1, -1),
+        block_table=block_table,
+        block_mode_table=block_mode_table,
+        base_slot_table=base_slot_table,
+        has_base_seq=has_base_seq,
+        softcap=0.0,
+        q_descale=None,
+        k_descale=torch.ones((batch, num_heads), device=device, dtype=torch.float32),
+        v_descale=torch.ones((batch, num_heads), device=device, dtype=torch.float32),
+        seq_threshold_3D=1,
+        num_par_softmax_segments=2,
+        softmax_segm_output=torch.empty(
+            (batch, num_heads, 2, 32), device=device, dtype=torch.float32
+        ),
+        softmax_segm_max=torch.empty(
+            (batch, num_heads, 2), device=device, dtype=torch.float32
+        ),
+        softmax_segm_expsum=torch.empty(
+            (batch, num_heads, 2), device=device, dtype=torch.float32
+        ),
+        alibi_slopes=None,
+        output_scale=None,
+        qq_bias=None,
+        sinks=None,
+        mm_prefix_range=None,
+        use_alibi_sqrt=False,
+    )
+
+    ref = _dense_reference(
+        q=q,
+        original_k=original_k,
+        original_v=original_v,
+        native_block_table=native_block_table,
+        block_table=block_table,
+        block_mode_table=block_mode_table,
+        seq_lens=seq_lens,
+        block_size=block_size,
+    )
+    torch.testing.assert_close(out, ref, atol=3e-2, rtol=3e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_elastic_triton_kernel_mixed_native_base_matches_reference_3d():
+    _install_kernel_stubs()
+    module = _load_module(
+        "vllm.v1.attention.ops.elastic_triton_unified_attention_test_3d",
+        ROOT / "vllm/v1/attention/ops/elastic_triton_unified_attention.py",
+    )
+
+    device = "cuda"
+    dtype = torch.float16
+    batch = 2
+    block_size = 16
+    num_heads = 2
+    head_size = 32
+    total_blocks = 8
+
+    q = torch.randn(batch, num_heads, head_size, device=device, dtype=dtype)
+    original_k = torch.randn(
+        total_blocks, block_size, num_heads, head_size, device=device, dtype=dtype
+    )
+    original_v = torch.randn_like(original_k)
+
+    native_block_table = torch.tensor(
+        [[0, 1, 2, -1], [3, 4, -1, -1]], device=device, dtype=torch.int32
+    )
+    block_table = torch.tensor(
+        [[6, 6, 2, -1], [3, 4, -1, -1]], device=device, dtype=torch.int32
+    )
+    block_mode_table = torch.tensor(
+        [[1, 1, 0, 0], [0, 0, 0, 0]], device=device, dtype=torch.int32
+    )
+    base_slot_table = torch.tensor(
+        [[0, 1, 0, 0], [0, 0, 0, 0]], device=device, dtype=torch.int32
+    )
+    has_base_seq = torch.tensor([True, False], device=device, dtype=torch.bool)
+    seq_lens = torch.tensor([48, 32], device=device, dtype=torch.int32)
+    packed_k = original_k.clone()
+    packed_v = original_v.clone()
+
+    page_elems = block_size * num_heads * head_size
+    packed_k_bytes = packed_k.view(torch.uint8).reshape(total_blocks, -1)
+    packed_v_bytes = packed_v.view(torch.uint8).reshape(total_blocks, -1)
+    packed_k_bytes[6, :page_elems] = _high_bytes(original_k[0]).reshape(-1)
+    packed_k_bytes[6, page_elems : 2 * page_elems] = _high_bytes(
+        original_k[1]
+    ).reshape(-1)
+    packed_v_bytes[6, :page_elems] = _high_bytes(original_v[0]).reshape(-1)
+    packed_v_bytes[6, page_elems : 2 * page_elems] = _high_bytes(
+        original_v[1]
+    ).reshape(-1)
+
+    cu_seqlens_q = torch.arange(0, batch + 1, device=device, dtype=torch.int32)
+    out = torch.empty_like(q)
+    module.elastic_unified_attention(
+        q=q,
+        k=packed_k,
+        v=packed_v,
+        out=out,
+        cu_seqlens_q=cu_seqlens_q,
+        max_seqlen_q=1,
+        seqused_k=seq_lens,
+        max_seqlen_k=int(seq_lens.max().item()),
+        softmax_scale=head_size**-0.5,
+        causal=True,
+        window_size=(-1, -1),
+        block_table=block_table,
+        block_mode_table=block_mode_table,
+        base_slot_table=base_slot_table,
+        has_base_seq=has_base_seq,
+        softcap=0.0,
+        q_descale=None,
+        k_descale=torch.ones((batch, num_heads), device=device, dtype=torch.float32),
+        v_descale=torch.ones((batch, num_heads), device=device, dtype=torch.float32),
+        seq_threshold_3D=8,
+        num_par_softmax_segments=2,
+        softmax_segm_output=torch.empty(
+            (batch, num_heads, 2, 32), device=device, dtype=torch.float32
+        ),
+        softmax_segm_max=torch.empty(
+            (batch, num_heads, 2), device=device, dtype=torch.float32
+        ),
+        softmax_segm_expsum=torch.empty(
+            (batch, num_heads, 2), device=device, dtype=torch.float32
+        ),
+        alibi_slopes=None,
+        output_scale=None,
+        qq_bias=None,
+        sinks=None,
+        mm_prefix_range=None,
+        use_alibi_sqrt=False,
+    )
+
+    ref = _dense_reference(
+        q=q,
+        original_k=original_k,
+        original_v=original_v,
+        native_block_table=native_block_table,
+        block_table=block_table,
+        block_mode_table=block_mode_table,
+        seq_lens=seq_lens,
+        block_size=block_size,
+    )
+    torch.testing.assert_close(out, ref, atol=3e-2, rtol=3e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 def test_elastic_triton_kernel_non_decode_base_matches_reference():
     _install_kernel_stubs()
     module = _load_module(
