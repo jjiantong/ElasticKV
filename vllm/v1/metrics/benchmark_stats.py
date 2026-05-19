@@ -30,6 +30,8 @@ class ElasticAttentionDebugStatsDelta:
     native_fast_path_attention_total_time_ms: float = 0.0
     elastic_unified_kernel_calls: int = 0
     elastic_unified_kernel_total_time_ms: float = 0.0
+    native_path_logical_blocks_sum: int = 0
+    elastic_path_logical_blocks_sum: int = 0
 
 
 @dataclass
@@ -169,6 +171,8 @@ _attention_timing_recorder = _CudaEventTimingRecorder()
 _model_execution_timing_recorder = _CudaEventTimingRecorder()
 _native_fast_path_debug_recorder = _ElasticAttentionDebugTimingRecorder()
 _elastic_unified_debug_recorder = _ElasticAttentionDebugTimingRecorder()
+_native_path_logical_blocks_sum = 0
+_elastic_path_logical_blocks_sum = 0
 
 
 def _find_cuda_tensor(candidate: object) -> torch.Tensor | None:
@@ -243,6 +247,22 @@ def harvest_attention_timings() -> None:
         _elastic_unified_debug_recorder.harvest_ready()
 
 
+def record_elastic_attention_path_logical_blocks(
+    *,
+    batch_has_base: bool,
+    total_logical_blocks: int,
+) -> None:
+    if not _ELASTIC_ATTN_DEBUG_ENABLED or total_logical_blocks <= 0:
+        return
+
+    global _native_path_logical_blocks_sum
+    global _elastic_path_logical_blocks_sum
+    if batch_has_base:
+        _elastic_path_logical_blocks_sum += total_logical_blocks
+    else:
+        _native_path_logical_blocks_sum += total_logical_blocks
+
+
 def drain_attention_stats() -> AttentionStatsDelta:
     total_time_ms, calls = _attention_timing_recorder.drain()
     return AttentionStatsDelta(
@@ -255,13 +275,21 @@ def drain_elastic_attention_debug_stats() -> ElasticAttentionDebugStatsDelta | N
     if not _ELASTIC_ATTN_DEBUG_ENABLED:
         return None
 
+    global _native_path_logical_blocks_sum
+    global _elastic_path_logical_blocks_sum
     native_total_time_ms, native_calls = _native_fast_path_debug_recorder.drain()
     elastic_total_time_ms, elastic_calls = _elastic_unified_debug_recorder.drain()
+    native_path_logical_blocks_sum = _native_path_logical_blocks_sum
+    elastic_path_logical_blocks_sum = _elastic_path_logical_blocks_sum
+    _native_path_logical_blocks_sum = 0
+    _elastic_path_logical_blocks_sum = 0
     return ElasticAttentionDebugStatsDelta(
         native_fast_path_attention_calls=native_calls,
         native_fast_path_attention_total_time_ms=native_total_time_ms,
         elastic_unified_kernel_calls=elastic_calls,
         elastic_unified_kernel_total_time_ms=elastic_total_time_ms,
+        native_path_logical_blocks_sum=native_path_logical_blocks_sum,
+        elastic_path_logical_blocks_sum=elastic_path_logical_blocks_sum,
     )
 
 

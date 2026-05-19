@@ -732,6 +732,34 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                 )
             )
 
+            counter_benchmark_native_path_logical_blocks_sum = self._counter_cls(
+                name="vllm:benchmark_native_path_logical_blocks_sum",
+                documentation=(
+                    "Cumulative number of logical KV blocks executed through "
+                    "the native attention path."
+                ),
+                labelnames=labelnames,
+            )
+            self.counter_benchmark_native_path_logical_blocks_sum = make_per_engine(
+                counter_benchmark_native_path_logical_blocks_sum,
+                engine_indexes,
+                model_name,
+            )
+
+            counter_benchmark_elastic_path_logical_blocks_sum = self._counter_cls(
+                name="vllm:benchmark_elastic_path_logical_blocks_sum",
+                documentation=(
+                    "Cumulative number of logical KV blocks executed through "
+                    "the elastic attention path."
+                ),
+                labelnames=labelnames,
+            )
+            self.counter_benchmark_elastic_path_logical_blocks_sum = make_per_engine(
+                counter_benchmark_elastic_path_logical_blocks_sum,
+                engine_indexes,
+                model_name,
+            )
+
         counter_benchmark_shortage_estimator_total_time_ms = self._counter_cls(
             name="vllm:benchmark_shortage_estimator_total_time_ms",
             documentation=(
@@ -1213,6 +1241,14 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                 scheduler_stats.elastic_unified_kernel_total_time_ms
                 - last_benchmark.elastic_unified_kernel_total_time_ms
             )
+            native_path_logical_blocks_sum_delta = (
+                scheduler_stats.native_path_logical_blocks_sum
+                - last_benchmark.native_path_logical_blocks_sum
+            )
+            elastic_path_logical_blocks_sum_delta = (
+                scheduler_stats.elastic_path_logical_blocks_sum
+                - last_benchmark.elastic_path_logical_blocks_sum
+            )
             shortage_estimator_total_time_delta = (
                 scheduler_stats.shortage_estimator_total_time_ms
                 - last_benchmark.shortage_estimator_total_time_ms
@@ -1263,6 +1299,14 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                     self.counter_benchmark_elastic_unified_kernel_total_time_ms[
                         engine_idx
                     ].inc(elastic_unified_kernel_total_time_delta)
+                if native_path_logical_blocks_sum_delta > 0:
+                    self.counter_benchmark_native_path_logical_blocks_sum[
+                        engine_idx
+                    ].inc(native_path_logical_blocks_sum_delta)
+                if elastic_path_logical_blocks_sum_delta > 0:
+                    self.counter_benchmark_elastic_path_logical_blocks_sum[
+                        engine_idx
+                    ].inc(elastic_path_logical_blocks_sum_delta)
             if shortage_estimator_total_time_delta > 0:
                 self.counter_benchmark_shortage_estimator_total_time_ms[
                     engine_idx
@@ -1284,6 +1328,12 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                 ),
                 elastic_unified_kernel_total_time_ms=(
                     scheduler_stats.elastic_unified_kernel_total_time_ms
+                ),
+                native_path_logical_blocks_sum=(
+                    scheduler_stats.native_path_logical_blocks_sum
+                ),
+                elastic_path_logical_blocks_sum=(
+                    scheduler_stats.elastic_path_logical_blocks_sum
                 ),
                 model_execution_total_time_ms=(
                     scheduler_stats.model_execution_total_time_ms

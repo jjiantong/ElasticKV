@@ -109,6 +109,8 @@ class ServerBenchmarkStats:
     native_fast_path_attention_total_time_ms: float | None = None
     elastic_unified_kernel_calls: float | None = None
     elastic_unified_kernel_total_time_ms: float | None = None
+    native_path_logical_blocks_sum: float | None = None
+    elastic_path_logical_blocks_sum: float | None = None
 
 
 async def fetch_spec_decode_metrics(
@@ -202,6 +204,12 @@ async def fetch_server_benchmark_stats(
         ),
         "elastic_unified_kernel_total_time_ms": (
             "vllm:benchmark_elastic_unified_kernel_total_time_ms_total"
+        ),
+        "native_path_logical_blocks_sum": (
+            "vllm:benchmark_native_path_logical_blocks_sum_total"
+        ),
+        "elastic_path_logical_blocks_sum": (
+            "vllm:benchmark_elastic_path_logical_blocks_sum_total"
         ),
     }
     try:
@@ -1053,6 +1061,10 @@ async def benchmark(
             and server_benchmark_stats_before.elastic_unified_kernel_calls is not None
             and server_benchmark_stats_before.elastic_unified_kernel_total_time_ms
             is not None
+            and server_benchmark_stats_before.native_path_logical_blocks_sum
+            is not None
+            and server_benchmark_stats_before.elastic_path_logical_blocks_sum
+            is not None
         )
         debug_after_available = (
             server_benchmark_stats_after.native_fast_path_attention_calls is not None
@@ -1060,6 +1072,9 @@ async def benchmark(
             is not None
             and server_benchmark_stats_after.elastic_unified_kernel_calls is not None
             and server_benchmark_stats_after.elastic_unified_kernel_total_time_ms
+            is not None
+            and server_benchmark_stats_after.native_path_logical_blocks_sum is not None
+            and server_benchmark_stats_after.elastic_path_logical_blocks_sum
             is not None
         )
         if debug_before_available and debug_after_available:
@@ -1079,6 +1094,14 @@ async def benchmark(
                 "elastic_unified_kernel_total_time_ms": (
                     server_benchmark_stats_after.elastic_unified_kernel_total_time_ms
                     - server_benchmark_stats_before.elastic_unified_kernel_total_time_ms
+                ),
+                "native_path_logical_blocks_sum": (
+                    server_benchmark_stats_after.native_path_logical_blocks_sum
+                    - server_benchmark_stats_before.native_path_logical_blocks_sum
+                ),
+                "elastic_path_logical_blocks_sum": (
+                    server_benchmark_stats_after.elastic_path_logical_blocks_sum
+                    - server_benchmark_stats_before.elastic_path_logical_blocks_sum
                 ),
             }
             native_calls = elastic_attn_debug_summary[
@@ -1271,6 +1294,18 @@ async def benchmark(
             "{:<40} {:<10.2f}".format(
                 "Elastic unified kernel avg GPU time (ms):",
                 elastic_attn_debug_summary["elastic_unified_kernel_avg_time_ms"],
+            )
+        )
+        print(
+            "{:<40} {:<10.0f}".format(
+                "Native path logical KV blocks:",
+                elastic_attn_debug_summary["native_path_logical_blocks_sum"],
+            )
+        )
+        print(
+            "{:<40} {:<10.0f}".format(
+                "Elastic path logical KV blocks:",
+                elastic_attn_debug_summary["elastic_path_logical_blocks_sum"],
             )
         )
 

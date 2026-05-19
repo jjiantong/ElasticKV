@@ -149,7 +149,9 @@ from vllm.v1.metrics.benchmark_stats import (
     drain_attention_stats,
     drain_elastic_attention_debug_stats,
     drain_model_execution_stats,
+    elastic_attn_debug_enabled,
     harvest_attention_timings,
+    record_elastic_attention_path_logical_blocks,
     time_model_execution_call,
 )
 from vllm.v1.pool.metadata import PoolingMetadata, PoolingStates
@@ -1829,6 +1831,16 @@ class GPUModelRunner(
 
         canonical_block_table = self.input_batch.block_table[0]
         scheduled_req_ids = self.input_batch.req_ids[:num_reqs]
+        total_logical_blocks = 0
+        should_record_logical_blocks = (
+            not for_cudagraph_capture and elastic_attn_debug_enabled()
+        )
+        kernel_block_size = canonical_block_table.block_size
+        if should_record_logical_blocks:
+            total_logical_blocks = sum(
+                cdiv(int(self.seq_lens.cpu[req_idx].item()), kernel_block_size)
+                for req_idx in range(num_reqs)
+            )
         base_reqs = [
             req_id
             for req_id in scheduled_req_ids
@@ -1854,7 +1866,6 @@ class GPUModelRunner(
             has_base_seq_cpu = torch.zeros(
                 (num_reqs_padded,), dtype=torch.bool, device="cpu"
             )
-            kernel_block_size = canonical_block_table.block_size
 
             for req_idx, req_id in enumerate(scheduled_req_ids):
                 assert req_id is not None
@@ -1899,6 +1910,12 @@ class GPUModelRunner(
                 has_base_seq_gid_0 = has_base_seq_cpu.to(
                     self.device, non_blocking=True
                 )
+
+        if should_record_logical_blocks:
+            record_elastic_attention_path_logical_blocks(
+                batch_has_base=batch_has_base,
+                total_logical_blocks=total_logical_blocks,
+            )
 
         if self.model_config.enable_return_routed_experts:
             self.slot_mapping = slot_mapping_gid_0[:num_tokens].cpu().numpy()

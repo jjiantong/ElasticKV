@@ -532,6 +532,14 @@ def test_elastic_attn_debug_collects_native_and_unified_paths(monkeypatch):
         _make_metadata(module, batch_has_base=True, max_query_len=1),
         output=output,
     )
+    benchmark_stats_mod.record_elastic_attention_path_logical_blocks(
+        batch_has_base=False,
+        total_logical_blocks=5,
+    )
+    benchmark_stats_mod.record_elastic_attention_path_logical_blocks(
+        batch_has_base=True,
+        total_logical_blocks=7,
+    )
 
     stats = benchmark_stats_mod.drain_elastic_attention_debug_stats()
     assert stats is not None
@@ -539,6 +547,8 @@ def test_elastic_attn_debug_collects_native_and_unified_paths(monkeypatch):
     assert stats.native_fast_path_attention_total_time_ms >= 0.0
     assert stats.elastic_unified_kernel_calls == 1
     assert stats.elastic_unified_kernel_total_time_ms >= 0.0
+    assert stats.native_path_logical_blocks_sum == 5
+    assert stats.elastic_path_logical_blocks_sum == 7
 
 
 def test_elastic_triton_base_path_dispatch_and_counters():
