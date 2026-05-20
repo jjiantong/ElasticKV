@@ -220,11 +220,6 @@ def _make_metadata_with_slice(
         if attn_metadata.block_mode_table is not None
         else None
     )
-    base_slot_table = (
-        attn_metadata.base_slot_table[request_slice]
-        if attn_metadata.base_slot_table is not None
-        else None
-    )
     has_base_seq = (
         attn_metadata.has_base_seq[request_slice]
         if attn_metadata.has_base_seq is not None
@@ -243,7 +238,6 @@ def _make_metadata_with_slice(
         slot_mapping=slot_mapping,
         elastic_block_table_tensor=elastic_block_table_tensor,
         block_mode_table=block_mode_table,
-        base_slot_table=base_slot_table,
         has_base_seq=has_base_seq,
         batch_has_base=attn_metadata.batch_has_base,
         _seq_lens_cpu=seq_lens_cpu,

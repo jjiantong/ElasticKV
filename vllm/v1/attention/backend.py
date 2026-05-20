@@ -313,7 +313,6 @@ class CommonAttentionMetadata:
     slot_mapping: torch.Tensor
     elastic_block_table_tensor: torch.Tensor | None = None
     block_mode_table: torch.Tensor | None = None
-    base_slot_table: torch.Tensor | None = None
     has_base_seq: torch.Tensor | None = None
     batch_has_base: bool = False
 
@@ -407,7 +406,6 @@ class CommonAttentionMetadata:
             slot_mapping=self.slot_mapping[:num_actual_tokens],
             elastic_block_table_tensor=maybe_slice_reqs(self.elastic_block_table_tensor),
             block_mode_table=maybe_slice_reqs(self.block_mode_table),
-            base_slot_table=maybe_slice_reqs(self.base_slot_table),
             has_base_seq=maybe_slice_reqs(self.has_base_seq),
             batch_has_base=self.batch_has_base,
             causal=self.causal,

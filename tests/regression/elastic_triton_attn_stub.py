@@ -240,9 +240,6 @@ def _make_metadata(
     block_mode_table = (
         torch.tensor([[1, 1], [0, 0]], dtype=torch.int32) if batch_has_base else None
     )
-    base_slot_table = (
-        torch.tensor([[0, 1], [0, 0]], dtype=torch.int32) if batch_has_base else None
-    )
     has_base_seq = (
         torch.tensor([True, False], dtype=torch.bool) if batch_has_base else None
     )
@@ -257,7 +254,6 @@ def _make_metadata(
         block_table=block_table,
         slot_mapping=torch.tensor([0, 4], dtype=torch.int64),
         block_mode_table=block_mode_table,
-        base_slot_table=base_slot_table,
         has_base_seq=has_base_seq,
         batch_has_base=batch_has_base,
         seq_threshold_3D=8,
@@ -345,7 +341,6 @@ def _batched_reference(
     packed_v: torch.Tensor,
     block_table: torch.Tensor,
     block_mode_table: torch.Tensor,
-    base_slot_table: torch.Tensor,
     cu_seqlens_q: torch.Tensor,
     seq_lens: torch.Tensor,
     block_size: int,
@@ -365,7 +360,7 @@ def _batched_reference(
         for logical_block in range(num_blocks):
             physical = int(block_table[req_idx, logical_block].item())
             mode = int(block_mode_table[req_idx, logical_block].item())
-            slot = int(base_slot_table[req_idx, logical_block].item())
+            slot = logical_block & 1
             if mode == 0:
                 k_pages.append(packed_k[physical])
                 v_pages.append(packed_v[physical])
@@ -408,7 +403,7 @@ def test_build_block_mode_tables_for_request():
         base_pair_ids_in_req=(1,),
         base_pair_block_ids=(17,),
     )
-    dense_block_table, block_mode_table, base_slot_table, has_base = (
+    dense_block_table, block_mode_table, has_base = (
         mod.build_block_mode_tables_for_request(
             native_block_table_row=[10, 11, 12, 13],
             num_logical_blocks=4,
@@ -418,7 +413,14 @@ def test_build_block_mode_tables_for_request():
     assert has_base is True
     assert dense_block_table == [10, 11, 17, 17]
     assert block_mode_table == [0, 0, 1, 1]
-    assert base_slot_table == [0, 0, 0, 1]
+    assert [(logical_block_idx & 1) for logical_block_idx in range(6)] == [
+        0,
+        1,
+        0,
+        1,
+        0,
+        1,
+    ]
 
 
 def test_base_reconstruct_bit_pattern_fp16_bf16():
@@ -748,9 +750,6 @@ def test_elastic_triton_kernel_mixed_native_base_matches_reference():
     block_mode_table = torch.tensor(
         [[1, 1, 0, 0], [0, 0, 0, 0]], device=device, dtype=torch.int32
     )
-    base_slot_table = torch.tensor(
-        [[0, 1, 0, 0], [0, 0, 0, 0]], device=device, dtype=torch.int32
-    )
     has_base_seq = torch.tensor([True, False], device=device, dtype=torch.bool)
     seq_lens = torch.tensor([48, 32], device=device, dtype=torch.int32)
     packed_k = original_k.clone()
@@ -780,7 +779,6 @@ def test_elastic_triton_kernel_mixed_native_base_matches_reference():
         window_size=(-1, -1),
         block_table=block_table,
         block_mode_table=block_mode_table,
-        base_slot_table=base_slot_table,
         has_base_seq=has_base_seq,
         softcap=0.0,
         q_descale=None,
@@ -867,17 +865,6 @@ def test_elastic_triton_kernel_native_majority_mixed_2d_matches_reference():
         device=device,
         dtype=torch.int32,
     )
-    base_slot_table = torch.tensor(
-        [
-            [0, 1, 0, 0],
-            [0, 0, 0, 0],
-            [0, 0, 0, 0],
-            [0, 0, 0, 0],
-            [0, 0, 0, 0],
-        ],
-        device=device,
-        dtype=torch.int32,
-    )
     has_base_seq = torch.tensor(
         [True, False, False, False, False], device=device, dtype=torch.bool
     )
@@ -913,7 +900,6 @@ def test_elastic_triton_kernel_native_majority_mixed_2d_matches_reference():
         window_size=(-1, -1),
         block_table=block_table,
         block_mode_table=block_mode_table,
-        base_slot_table=base_slot_table,
         has_base_seq=has_base_seq,
         softcap=0.0,
         q_descale=None,
@@ -982,9 +968,6 @@ def test_elastic_triton_kernel_mixed_native_base_matches_reference_3d():
     block_mode_table = torch.tensor(
         [[1, 1, 0, 0], [0, 0, 0, 0]], device=device, dtype=torch.int32
     )
-    base_slot_table = torch.tensor(
-        [[0, 1, 0, 0], [0, 0, 0, 0]], device=device, dtype=torch.int32
-    )
     has_base_seq = torch.tensor([True, False], device=device, dtype=torch.bool)
     seq_lens = torch.tensor([48, 32], device=device, dtype=torch.int32)
     packed_k = original_k.clone()
@@ -1018,7 +1001,6 @@ def test_elastic_triton_kernel_mixed_native_base_matches_reference_3d():
         window_size=(-1, -1),
         block_table=block_table,
         block_mode_table=block_mode_table,
-        base_slot_table=base_slot_table,
         has_base_seq=has_base_seq,
         softcap=0.0,
         q_descale=None,
@@ -1088,9 +1070,6 @@ def test_elastic_triton_kernel_non_decode_base_matches_reference():
     block_mode_table = torch.tensor(
         [[1, 1, 0, 0], [0, 0, 0, 0]], device=device, dtype=torch.int32
     )
-    base_slot_table = torch.tensor(
-        [[0, 1, 0, 0], [0, 0, 0, 0]], device=device, dtype=torch.int32
-    )
     has_base_seq = torch.tensor([True, False], device=device, dtype=torch.bool)
     seq_lens = torch.tensor([48, 32], device=device, dtype=torch.int32)
     cu_seqlens_q = torch.tensor([0, 2, 3], device=device, dtype=torch.int32)
@@ -1118,7 +1097,6 @@ def test_elastic_triton_kernel_non_decode_base_matches_reference():
         window_size=(-1, -1),
         block_table=block_table,
         block_mode_table=block_mode_table,
-        base_slot_table=base_slot_table,
         has_base_seq=has_base_seq,
         softcap=0.0,
         q_descale=None,
@@ -1143,7 +1121,6 @@ def test_elastic_triton_kernel_non_decode_base_matches_reference():
         packed_v=packed_v,
         block_table=block_table,
         block_mode_table=block_mode_table,
-        base_slot_table=base_slot_table,
         cu_seqlens_q=cu_seqlens_q,
         seq_lens=seq_lens,
         block_size=block_size,

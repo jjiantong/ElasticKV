@@ -1825,7 +1825,6 @@ class GPUModelRunner(
         slot_mapping_gid_0 = slot_mappings[0]
         elastic_block_table_gid_0: torch.Tensor | None = None
         block_mode_table_gid_0: torch.Tensor | None = None
-        base_slot_table_gid_0: torch.Tensor | None = None
         has_base_seq_gid_0: torch.Tensor | None = None
         batch_has_base = False
 
@@ -1862,7 +1861,6 @@ class GPUModelRunner(
             ].clone()
             block_table_cpu[num_reqs:num_reqs_padded].fill_(-1)
             block_mode_table_cpu = torch.zeros_like(block_table_cpu)
-            base_slot_table_cpu = torch.zeros_like(block_table_cpu)
             has_base_seq_cpu = torch.zeros(
                 (num_reqs_padded,), dtype=torch.bool, device="cpu"
             )
@@ -1876,7 +1874,7 @@ class GPUModelRunner(
                 num_logical_blocks = cdiv(
                     int(self.seq_lens.cpu[req_idx].item()), kernel_block_size
                 )
-                dense_block_table, block_mode_table, base_slot_table, has_base = (
+                dense_block_table, block_mode_table, has_base = (
                     build_block_mode_tables_for_request(
                         native_block_table_row=block_table_cpu[req_idx].tolist(),
                         num_logical_blocks=num_logical_blocks,
@@ -1893,18 +1891,12 @@ class GPUModelRunner(
                 block_mode_table_cpu[req_idx, :num_logical_blocks] = torch.tensor(
                     block_mode_table, dtype=torch.int32, device="cpu"
                 )
-                base_slot_table_cpu[req_idx, :num_logical_blocks] = torch.tensor(
-                    base_slot_table, dtype=torch.int32, device="cpu"
-                )
 
             if batch_has_base:
                 elastic_block_table_gid_0 = block_table_cpu.to(
                     self.device, non_blocking=True
                 )
                 block_mode_table_gid_0 = block_mode_table_cpu.to(
-                    self.device, non_blocking=True
-                )
-                base_slot_table_gid_0 = base_slot_table_cpu.to(
                     self.device, non_blocking=True
                 )
                 has_base_seq_gid_0 = has_base_seq_cpu.to(
@@ -1935,7 +1927,6 @@ class GPUModelRunner(
             slot_mapping=slot_mapping_gid_0,
             elastic_block_table_tensor=elastic_block_table_gid_0,
             block_mode_table=block_mode_table_gid_0,
-            base_slot_table=base_slot_table_gid_0,
             has_base_seq=has_base_seq_gid_0,
             batch_has_base=batch_has_base,
             causal=True,

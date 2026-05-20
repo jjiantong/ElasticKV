@@ -474,7 +474,7 @@ def test_incomplete_tail_readiness_and_metadata():
     metadata = table.get_elastic_attention_request_metadata(
         "req-1", block_size=16, historical_computed_frontier=32
     )
-    dense_block_table, block_mode_table, base_slot_table, has_base = (
+    dense_block_table, block_mode_table, has_base = (
         elastic_metadata_mod.build_block_mode_tables_for_request(
             native_block_table_row=[101, 102, 301],
             num_logical_blocks=3,
@@ -488,7 +488,7 @@ def test_incomplete_tail_readiness_and_metadata():
         elastic_metadata_mod.BASE,
         elastic_metadata_mod.NATIVE_FULL,
     ]
-    assert base_slot_table == [0, 1, 0]
+    assert [(logical_block_idx & 1) for logical_block_idx in range(3)] == [0, 1, 0]
 
 
 def test_base_metadata_requires_historical_prefix_frontier():

@@ -127,7 +127,6 @@ class ElasticTritonAttentionMetadata:
     block_table: torch.Tensor
     slot_mapping: torch.Tensor
     block_mode_table: torch.Tensor | None
-    base_slot_table: torch.Tensor | None
     has_base_seq: torch.Tensor | None
     batch_has_base: bool
 
@@ -290,7 +289,6 @@ class ElasticTritonAttentionMetadataBuilder(
         )
         slot_mapping = common_attn_metadata.slot_mapping
         block_mode_table = common_attn_metadata.block_mode_table
-        base_slot_table = common_attn_metadata.base_slot_table
         has_base_seq = common_attn_metadata.has_base_seq
         batch_has_base = common_attn_metadata.batch_has_base
 
@@ -321,7 +319,6 @@ class ElasticTritonAttentionMetadataBuilder(
             block_table=block_table_tensor,
             slot_mapping=slot_mapping,
             block_mode_table=block_mode_table,
-            base_slot_table=base_slot_table,
             has_base_seq=has_base_seq,
             batch_has_base=batch_has_base,
             use_cascade=use_cascade,
@@ -586,7 +583,6 @@ class ElasticTritonAttentionImpl(AttentionImpl):
         max_seqlen_k = attn_metadata.max_seq_len
         block_table = attn_metadata.block_table
         block_mode_table = attn_metadata.block_mode_table
-        base_slot_table = attn_metadata.base_slot_table
         has_base_seq = attn_metadata.has_base_seq
 
         seq_threshold_3D = attn_metadata.seq_threshold_3D
@@ -651,7 +647,6 @@ class ElasticTritonAttentionImpl(AttentionImpl):
             )
         if (
             block_mode_table is None
-            or base_slot_table is None
             or has_base_seq is None
         ):
             if max_seqlen_q != 1:
@@ -659,7 +654,7 @@ class ElasticTritonAttentionImpl(AttentionImpl):
             _bump_debug_counter("elastic_triton_fallback_failures")
             raise ValueError(
                 "ELASTIC_TRITON_ATTN base-ready path requires "
-                "block_mode_table/base_slot_table/has_base_seq metadata."
+                "block_mode_table/has_base_seq metadata."
             )
 
         if max_seqlen_q != 1:
@@ -707,7 +702,6 @@ class ElasticTritonAttentionImpl(AttentionImpl):
                     window_size=self.sliding_window,
                     block_table=block_table,
                     block_mode_table=block_mode_table,
-                    base_slot_table=base_slot_table,
                     has_base_seq=has_base_seq,
                     softcap=self.logits_soft_cap,
                     q_descale=None,  # Not supported

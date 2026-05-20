@@ -65,7 +65,6 @@ def kernel_unified_attention_2d(
     sink_ptr,  # [num_query_heads]
     block_tables_ptr,  # [num_seqs, max_num_blocks_per_seq]
     block_mode_table_ptr,  # [num_seqs, max_num_blocks_per_seq]
-    base_slot_table_ptr,  # [num_seqs, max_num_blocks_per_seq]
     has_base_seq_ptr,  # [num_seqs]
     seq_lens_ptr,  # [num_seqs]
     alibi_slopes_ptr,  # [num_query_heads]
@@ -241,7 +240,7 @@ def kernel_unified_attention_2d(
     # Mixed batches still land in this kernel, but seq_has_base is uniform per
     # program because each program resolves exactly one seq_idx. Split the tile
     # loop so native-compatible programs do not carry elastic-only byte-path
-    # state such as block_mode/base_slot/K_high/V_high.
+    # state such as block_mode/K_high/V_high.
     if seq_has_base == 0:
         for j in range(tile_start, tile_end):
             seq_offset = j * TILE_SIZE + offs_t
@@ -387,11 +386,7 @@ def kernel_unified_attention_2d(
                 mask=tile_mask & seq_has_base,
                 other=0,
             ).to(tl.int32)
-            base_slot = tl.load(
-                base_slot_table_ptr + block_table_offset + logical_block_idx,
-                mask=tile_mask & seq_has_base,
-                other=0,
-            ).to(tl.int64)
+            base_slot = (logical_block_idx & 1).to(tl.int64)
 
             v_offset = (
                 physical_block_idx[:, None] * stride_v_cache_0
@@ -587,7 +582,6 @@ def kernel_unified_attention_3d(
     sink_ptr,  # [num_query_heads]
     block_tables_ptr,  # [num_seqs, max_num_blocks_per_seq]
     block_mode_table_ptr,  # [num_seqs, max_num_blocks_per_seq]
-    base_slot_table_ptr,  # [num_seqs, max_num_blocks_per_seq]
     has_base_seq_ptr,  # [num_seqs]
     seq_lens_ptr,  # [num_seqs]
     alibi_slopes_ptr,  # [num_query_heads]
@@ -909,11 +903,7 @@ def kernel_unified_attention_3d(
                 mask=tile_mask & seq_has_base,
                 other=0,
             ).to(tl.int32)
-            base_slot = tl.load(
-                base_slot_table_ptr + block_table_offset + logical_block_idx,
-                mask=tile_mask & seq_has_base,
-                other=0,
-            ).to(tl.int64)
+            base_slot = (logical_block_idx & 1).to(tl.int64)
 
             v_offset = (
                 physical_block_idx[:, None] * stride_v_cache_0
@@ -1232,7 +1222,6 @@ def elastic_unified_attention(
     window_size,
     block_table,
     block_mode_table,
-    base_slot_table,
     has_base_seq,
     softcap,
     q_descale,
@@ -1255,7 +1244,6 @@ def elastic_unified_attention(
     assert causal, "Only causal attention is supported"
     assert q_descale is None, "Q scales not supported"
     assert block_mode_table is not None
-    assert base_slot_table is not None
     assert has_base_seq is not None
     if k.dtype not in (torch.float16, torch.bfloat16):
         raise NotImplementedError(
@@ -1348,7 +1336,6 @@ def elastic_unified_attention(
             sink_ptr=sinks,
             block_tables_ptr=block_table,
             block_mode_table_ptr=block_mode_table,
-            base_slot_table_ptr=base_slot_table,
             has_base_seq_ptr=has_base_seq,
             seq_lens_ptr=seqused_k,
             alibi_slopes_ptr=alibi_slopes,
@@ -1412,7 +1399,6 @@ def elastic_unified_attention(
             sink_ptr=sinks,
             block_tables_ptr=block_table,
             block_mode_table_ptr=block_mode_table,
-            base_slot_table_ptr=base_slot_table,
             has_base_seq_ptr=has_base_seq,
             seq_lens_ptr=seqused_k,
             alibi_slopes_ptr=alibi_slopes,
