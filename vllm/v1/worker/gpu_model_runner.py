@@ -99,7 +99,10 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.attention.elastic_metadata import (
     ElasticAttentionRequestMetadata,
+    base_exec_debug_enabled,
     build_pair_mode_table_for_request,
+    compute_base_exec_debug_row_stats,
+    record_base_exec_debug_step,
 )
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -1840,6 +1843,9 @@ class GPUModelRunner(
                 cdiv(int(self.seq_lens.cpu[req_idx].item()), kernel_block_size)
                 for req_idx in range(num_reqs)
             )
+        should_record_base_exec_debug = (
+            not for_cudagraph_capture and base_exec_debug_enabled()
+        )
         base_reqs = [
             req_id
             for req_id in scheduled_req_ids
@@ -1870,16 +1876,20 @@ class GPUModelRunner(
             has_base_seq_cpu = torch.zeros(
                 (num_reqs_padded,), dtype=torch.bool, device="cpu"
             )
+            active_rows_this_step = 0
+            base_row_pair_counts: list[tuple[int, int]] = []
 
             for req_idx, req_id in enumerate(scheduled_req_ids):
                 assert req_id is not None
                 req_state = self.requests[req_id]
                 elastic_metadata = req_state.elastic_attention_metadata
-                if elastic_metadata is None or not elastic_metadata.has_base:
-                    continue
                 num_logical_blocks = cdiv(
                     int(self.seq_lens.cpu[req_idx].item()), kernel_block_size
                 )
+                if should_record_base_exec_debug and num_logical_blocks > 0:
+                    active_rows_this_step += 1
+                if elastic_metadata is None or not elastic_metadata.has_base:
+                    continue
                 num_pairs = (num_logical_blocks + 1) // 2
                 dense_block_table, pair_mode_table, has_base = (
                     build_pair_mode_table_for_request(
@@ -1892,6 +1902,17 @@ class GPUModelRunner(
                     continue
                 batch_has_base = True
                 has_base_seq_cpu[req_idx] = True
+                if should_record_base_exec_debug:
+                    row_stats = compute_base_exec_debug_row_stats(
+                        num_logical_blocks=num_logical_blocks,
+                        base_pair_ids_in_req=elastic_metadata.base_pair_ids_in_req,
+                    )
+                    if row_stats is not None:
+                        num_visible_pairs, num_base_pairs, _ = row_stats
+                        if num_base_pairs > 0:
+                            base_row_pair_counts.append(
+                                (num_visible_pairs, num_base_pairs)
+                            )
                 block_table_cpu[req_idx, :num_logical_blocks] = torch.tensor(
                     dense_block_table, dtype=torch.int32, device="cpu"
                 )
@@ -1914,6 +1935,11 @@ class GPUModelRunner(
             record_elastic_attention_path_logical_blocks(
                 batch_has_base=batch_has_base,
                 total_logical_blocks=total_logical_blocks,
+            )
+        if should_record_base_exec_debug and base_reqs:
+            record_base_exec_debug_step(
+                active_rows=active_rows_this_step,
+                base_row_pair_counts=base_row_pair_counts,
             )
 
         if self.model_config.enable_return_routed_experts:

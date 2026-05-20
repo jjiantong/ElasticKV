@@ -445,6 +445,132 @@ def test_build_pair_mode_table_tail_shape_and_dtype():
     assert len(pair_mode_table) == 4
 
 
+def _parse_summary_fields(summary: str) -> dict[str, str]:
+    parts = summary.split()
+    fields: dict[str, str] = {}
+    for token in parts[1:]:
+        key, value = token.split("=", 1)
+        fields[key] = value
+    return fields
+
+
+def test_base_exec_debug_row_stats_visible_pairs_and_out_of_range():
+    mod = _load_module(
+        "elastic_metadata_test_base_exec_row_stats",
+        ROOT / "vllm/v1/attention/elastic_metadata.py",
+    )
+    row = mod.compute_base_exec_debug_row_stats(
+        num_logical_blocks=7,
+        base_pair_ids_in_req=(0, 2, 7),
+    )
+    assert row == (4, 2, 0.5)
+    assert (
+        mod.compute_base_exec_debug_row_stats(
+            num_logical_blocks=0,
+            base_pair_ids_in_req=(0,),
+        )
+        is None
+    )
+
+
+def test_base_exec_debug_disabled_by_default(monkeypatch):
+    monkeypatch.delenv("BASE_EXEC_DEBUG", raising=False)
+    mod = _load_module(
+        "elastic_metadata_test_base_exec_disabled",
+        ROOT / "vllm/v1/attention/elastic_metadata.py",
+    )
+    assert mod.base_exec_debug_enabled() is False
+    assert mod.format_base_exec_summary() is None
+    assert mod.drain_base_exec_summary() is None
+
+
+def test_base_exec_debug_cumulative_summary(monkeypatch):
+    monkeypatch.setenv("BASE_EXEC_DEBUG", "1")
+    mod = _load_module(
+        "elastic_metadata_test_base_exec_cumulative",
+        ROOT / "vllm/v1/attention/elastic_metadata.py",
+    )
+    mod.reset_base_exec_debug_state_for_test()
+
+    mod.record_base_exec_debug_step(
+        active_rows=10,
+        base_row_pair_counts=[(4, 2)],
+    )
+    mod.record_base_exec_debug_step(
+        active_rows=8,
+        base_row_pair_counts=[(10, 1), (10, 6)],
+    )
+    mod.record_base_exec_debug_step(
+        active_rows=7,
+        base_row_pair_counts=[],
+    )
+
+    summary = mod.format_base_exec_summary()
+    assert summary is not None
+    assert summary.startswith("[ElasticKV][BaseExecSummary] ")
+    fields = _parse_summary_fields(summary)
+    assert fields == {
+        "base_ready_steps": "2",
+        "base_ready_exec_rows_total": "3",
+        "base_rows": "3",
+        "visible_pairs_sum": "24",
+        "base_pairs_sum": "9",
+        "base_ratio_row_mean": "0.400000",
+        "base_ratio_pair_weighted": "0.375000",
+        "base_ratio_min": "0.100000",
+        "base_ratio_max": "0.600000",
+        "rows_ratio_le_1pct": "0",
+        "rows_ratio_le_5pct": "0",
+        "rows_ratio_le_10pct": "1",
+        "rows_ratio_le_20pct": "1",
+        "rows_ratio_ge_50pct": "2",
+        "rows_in_base_ready_steps": "18",
+        "full_rows_in_base_ready_steps": "15",
+        "base_rows_in_base_ready_steps": "3",
+        "full_row_ratio_step_mean": "0.825000",
+        "full_row_ratio_weighted": "0.833333",
+        "base_row_ratio_weighted": "0.166667",
+    }
+
+    drained = mod.drain_base_exec_summary()
+    assert drained == summary
+    reset_summary = mod.format_base_exec_summary()
+    assert reset_summary is not None
+    reset_fields = _parse_summary_fields(reset_summary)
+    assert reset_fields["base_rows"] == "0"
+    assert reset_fields["base_ready_steps"] == "0"
+
+
+def test_base_exec_debug_full_row_ratio_examples(monkeypatch):
+    monkeypatch.setenv("BASE_EXEC_DEBUG", "1")
+    mod = _load_module(
+        "elastic_metadata_test_base_exec_full_row_ratio_examples",
+        ROOT / "vllm/v1/attention/elastic_metadata.py",
+    )
+    mod.reset_base_exec_debug_state_for_test()
+
+    mod.record_base_exec_debug_step(
+        active_rows=10,
+        base_row_pair_counts=[(4, 1), (4, 1)],
+    )
+    mod.record_base_exec_debug_step(
+        active_rows=8,
+        base_row_pair_counts=[(4, 1), (4, 1), (4, 1), (4, 1)],
+    )
+
+    summary = mod.format_base_exec_summary()
+    assert summary is not None
+    fields = _parse_summary_fields(summary)
+    assert fields["base_ready_steps"] == "2"
+    assert fields["base_ready_exec_rows_total"] == "6"
+    assert fields["rows_in_base_ready_steps"] == "18"
+    assert fields["full_rows_in_base_ready_steps"] == "12"
+    assert fields["base_rows_in_base_ready_steps"] == "6"
+    assert fields["full_row_ratio_step_mean"] == "0.650000"
+    assert fields["full_row_ratio_weighted"] == "0.666667"
+    assert fields["base_row_ratio_weighted"] == "0.333333"
+
+
 def test_base_reconstruct_bit_pattern_fp16_bf16():
     for dtype in (torch.float16, torch.bfloat16):
         raw = torch.randint(

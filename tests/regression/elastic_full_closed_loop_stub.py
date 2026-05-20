@@ -2431,6 +2431,47 @@ def test_run_summary_logs_once_on_busy_to_idle_and_resets(monkeypatch):
         scheduler_mod.logger = scheduler_logger
 
 
+def test_run_summary_logs_base_exec_summary_when_enabled(monkeypatch):
+    monkeypatch.setenv("ELASTICKV_CLOSED_LOOP_DEBUG", "1")
+    monkeypatch.setenv("BASE_EXEC_DEBUG", "1")
+    scheduler_mod = _load_scheduler_module()
+    elastic_metadata_mod = _load_module(
+        "vllm.v1.attention.elastic_metadata_base_exec_summary_test",
+        ROOT / "vllm/v1/attention/elastic_metadata.py",
+    )
+    elastic_metadata_mod.reset_base_exec_debug_state_for_test()
+    elastic_metadata_mod.record_base_exec_debug_step(
+        active_rows=10,
+        base_row_pair_counts=[(4, 2)],
+    )
+
+    logged: list[str] = []
+
+    class FakeLogger:
+        def info(self, msg, *args):
+            logged.append(msg % args if args else msg)
+
+    scheduler_logger = scheduler_mod.logger
+    scheduler_mod.logger = FakeLogger()
+    try:
+        scheduler = object.__new__(scheduler_mod.Scheduler)
+        scheduler._closed_loop_debug_enabled = True
+        scheduler.running = []
+        scheduler.waiting = []
+        _init_run_summary_fields(scheduler)
+        scheduler._run_summary_scheduler_steps = 1
+        scheduler._run_summary_seen_activity = True
+        scheduler._run_summary_prev_busy = True
+
+        scheduler._observe_run_summary_queue_state()
+
+        assert len(logged) == 2
+        assert logged[0].startswith("[ElasticKV][RunSummary] ")
+        assert logged[1].startswith("[ElasticKV][BaseExecSummary] ")
+    finally:
+        scheduler_mod.logger = scheduler_logger
+
+
 def test_run_summary_emits_independent_lines_for_consecutive_runs(monkeypatch):
     monkeypatch.setenv("ELASTICKV_CLOSED_LOOP_DEBUG", "1")
     scheduler_mod = _load_scheduler_module()
