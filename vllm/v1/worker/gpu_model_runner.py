@@ -99,7 +99,7 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.attention.elastic_metadata import (
     ElasticAttentionRequestMetadata,
-    build_block_mode_tables_for_request,
+    build_pair_mode_table_for_request,
 )
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -1824,7 +1824,7 @@ class GPUModelRunner(
         block_table_gid_0 = _get_block_table(0)
         slot_mapping_gid_0 = slot_mappings[0]
         elastic_block_table_gid_0: torch.Tensor | None = None
-        block_mode_table_gid_0: torch.Tensor | None = None
+        pair_mode_table_gid_0: torch.Tensor | None = None
         has_base_seq_gid_0: torch.Tensor | None = None
         batch_has_base = False
 
@@ -1860,7 +1860,13 @@ class GPUModelRunner(
                 :num_reqs_padded
             ].clone()
             block_table_cpu[num_reqs:num_reqs_padded].fill_(-1)
-            block_mode_table_cpu = torch.zeros_like(block_table_cpu)
+            max_num_blocks = block_table_cpu.shape[1]
+            max_num_pairs = (max_num_blocks + 1) // 2
+            pair_mode_table_cpu = torch.zeros(
+                (num_reqs_padded, max_num_pairs),
+                dtype=torch.int32,
+                device="cpu",
+            )
             has_base_seq_cpu = torch.zeros(
                 (num_reqs_padded,), dtype=torch.bool, device="cpu"
             )
@@ -1874,8 +1880,9 @@ class GPUModelRunner(
                 num_logical_blocks = cdiv(
                     int(self.seq_lens.cpu[req_idx].item()), kernel_block_size
                 )
-                dense_block_table, block_mode_table, has_base = (
-                    build_block_mode_tables_for_request(
+                num_pairs = (num_logical_blocks + 1) // 2
+                dense_block_table, pair_mode_table, has_base = (
+                    build_pair_mode_table_for_request(
                         native_block_table_row=block_table_cpu[req_idx].tolist(),
                         num_logical_blocks=num_logical_blocks,
                         elastic_metadata=elastic_metadata,
@@ -1888,15 +1895,15 @@ class GPUModelRunner(
                 block_table_cpu[req_idx, :num_logical_blocks] = torch.tensor(
                     dense_block_table, dtype=torch.int32, device="cpu"
                 )
-                block_mode_table_cpu[req_idx, :num_logical_blocks] = torch.tensor(
-                    block_mode_table, dtype=torch.int32, device="cpu"
+                pair_mode_table_cpu[req_idx, :num_pairs] = torch.tensor(
+                    pair_mode_table, dtype=torch.int32, device="cpu"
                 )
 
             if batch_has_base:
                 elastic_block_table_gid_0 = block_table_cpu.to(
                     self.device, non_blocking=True
                 )
-                block_mode_table_gid_0 = block_mode_table_cpu.to(
+                pair_mode_table_gid_0 = pair_mode_table_cpu.to(
                     self.device, non_blocking=True
                 )
                 has_base_seq_gid_0 = has_base_seq_cpu.to(
@@ -1926,7 +1933,7 @@ class GPUModelRunner(
             block_table_tensor=block_table_gid_0,
             slot_mapping=slot_mapping_gid_0,
             elastic_block_table_tensor=elastic_block_table_gid_0,
-            block_mode_table=block_mode_table_gid_0,
+            pair_mode_table=pair_mode_table_gid_0,
             has_base_seq=has_base_seq_gid_0,
             batch_has_base=batch_has_base,
             causal=True,

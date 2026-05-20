@@ -237,8 +237,8 @@ def _make_metadata(
     query_start_loc: torch.Tensor | None = None,
 ):
     block_table = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
-    block_mode_table = (
-        torch.tensor([[1, 1], [0, 0]], dtype=torch.int32) if batch_has_base else None
+    pair_mode_table = (
+        torch.tensor([[1], [0]], dtype=torch.int32) if batch_has_base else None
     )
     has_base_seq = (
         torch.tensor([True, False], dtype=torch.bool) if batch_has_base else None
@@ -253,7 +253,7 @@ def _make_metadata(
         seq_lens=torch.tensor([4, 4], dtype=torch.int32),
         block_table=block_table,
         slot_mapping=torch.tensor([0, 4], dtype=torch.int64),
-        block_mode_table=block_mode_table,
+        pair_mode_table=pair_mode_table,
         has_base_seq=has_base_seq,
         batch_has_base=batch_has_base,
         seq_threshold_3D=8,
@@ -289,7 +289,7 @@ def _dense_reference(
     original_v: torch.Tensor,
     native_block_table: torch.Tensor,
     block_table: torch.Tensor,
-    block_mode_table: torch.Tensor,
+    pair_mode_table: torch.Tensor,
     seq_lens: torch.Tensor,
     block_size: int,
 ) -> torch.Tensor:
@@ -302,7 +302,7 @@ def _dense_reference(
         k_pages = []
         v_pages = []
         for logical_block in range(num_blocks):
-            mode = int(block_mode_table[b, logical_block].item())
+            mode = int(pair_mode_table[b, logical_block >> 1].item())
             if mode == 0:
                 physical = int(block_table[b, logical_block].item())
                 k_pages.append(original_k[physical])
@@ -340,7 +340,7 @@ def _batched_reference(
     packed_k: torch.Tensor,
     packed_v: torch.Tensor,
     block_table: torch.Tensor,
-    block_mode_table: torch.Tensor,
+    pair_mode_table: torch.Tensor,
     cu_seqlens_q: torch.Tensor,
     seq_lens: torch.Tensor,
     block_size: int,
@@ -359,7 +359,7 @@ def _batched_reference(
         v_pages = []
         for logical_block in range(num_blocks):
             physical = int(block_table[req_idx, logical_block].item())
-            mode = int(block_mode_table[req_idx, logical_block].item())
+            mode = int(pair_mode_table[req_idx, logical_block >> 1].item())
             slot = logical_block & 1
             if mode == 0:
                 k_pages.append(packed_k[physical])
@@ -394,7 +394,7 @@ def test_registry_contains_elastic_triton_backend():
     assert enum_cls["ELASTIC_FLASH_ATTN"].name == "ELASTIC_FLASH_ATTN"
 
 
-def test_build_block_mode_tables_for_request():
+def test_build_pair_mode_table_for_request():
     mod = _load_module(
         "elastic_metadata_test_runtime",
         ROOT / "vllm/v1/attention/elastic_metadata.py",
@@ -403,8 +403,8 @@ def test_build_block_mode_tables_for_request():
         base_pair_ids_in_req=(1,),
         base_pair_block_ids=(17,),
     )
-    dense_block_table, block_mode_table, has_base = (
-        mod.build_block_mode_tables_for_request(
+    dense_block_table, pair_mode_table, has_base = (
+        mod.build_pair_mode_table_for_request(
             native_block_table_row=[10, 11, 12, 13],
             num_logical_blocks=4,
             elastic_metadata=metadata,
@@ -412,7 +412,7 @@ def test_build_block_mode_tables_for_request():
     )
     assert has_base is True
     assert dense_block_table == [10, 11, 17, 17]
-    assert block_mode_table == [0, 0, 1, 1]
+    assert pair_mode_table == [0, 1]
     assert [(logical_block_idx & 1) for logical_block_idx in range(6)] == [
         0,
         1,
@@ -421,6 +421,28 @@ def test_build_block_mode_tables_for_request():
         0,
         1,
     ]
+
+
+def test_build_pair_mode_table_tail_shape_and_dtype():
+    mod = _load_module(
+        "elastic_metadata_test_runtime_pairs",
+        ROOT / "vllm/v1/attention/elastic_metadata.py",
+    )
+    metadata = mod.ElasticAttentionRequestMetadata(
+        base_pair_ids_in_req=(0,),
+        base_pair_block_ids=(17,),
+    )
+    dense_block_table, pair_mode_table, has_base = (
+        mod.build_pair_mode_table_for_request(
+            native_block_table_row=[10, 11, 12, 13, 14, 15, 16, -1],
+            num_logical_blocks=7,
+            elastic_metadata=metadata,
+        )
+    )
+    assert has_base is True
+    assert dense_block_table == [17, 17, 12, 13, 14, 15, 16]
+    assert pair_mode_table == [1, 0, 0, 0]
+    assert len(pair_mode_table) == 4
 
 
 def test_base_reconstruct_bit_pattern_fp16_bf16():
@@ -747,8 +769,8 @@ def test_elastic_triton_kernel_mixed_native_base_matches_reference():
     block_table = torch.tensor(
         [[6, 6, 2, -1], [3, 4, -1, -1]], device=device, dtype=torch.int32
     )
-    block_mode_table = torch.tensor(
-        [[1, 1, 0, 0], [0, 0, 0, 0]], device=device, dtype=torch.int32
+    pair_mode_table = torch.tensor(
+        [[1, 0], [0, 0]], device=device, dtype=torch.int32
     )
     has_base_seq = torch.tensor([True, False], device=device, dtype=torch.bool)
     seq_lens = torch.tensor([48, 32], device=device, dtype=torch.int32)
@@ -778,7 +800,7 @@ def test_elastic_triton_kernel_mixed_native_base_matches_reference():
         causal=True,
         window_size=(-1, -1),
         block_table=block_table,
-        block_mode_table=block_mode_table,
+        pair_mode_table=pair_mode_table,
         has_base_seq=has_base_seq,
         softcap=0.0,
         q_descale=None,
@@ -803,7 +825,7 @@ def test_elastic_triton_kernel_mixed_native_base_matches_reference():
         original_v=original_v,
         native_block_table=native_block_table,
         block_table=block_table,
-        block_mode_table=block_mode_table,
+        pair_mode_table=pair_mode_table,
         seq_lens=seq_lens,
         block_size=block_size,
     )
@@ -854,13 +876,13 @@ def test_elastic_triton_kernel_native_majority_mixed_2d_matches_reference():
         device=device,
         dtype=torch.int32,
     )
-    block_mode_table = torch.tensor(
+    pair_mode_table = torch.tensor(
         [
-            [1, 1, 0, 0],
-            [0, 0, 0, 0],
-            [0, 0, 0, 0],
-            [0, 0, 0, 0],
-            [0, 0, 0, 0],
+            [1, 0],
+            [0, 0],
+            [0, 0],
+            [0, 0],
+            [0, 0],
         ],
         device=device,
         dtype=torch.int32,
@@ -899,7 +921,7 @@ def test_elastic_triton_kernel_native_majority_mixed_2d_matches_reference():
         causal=True,
         window_size=(-1, -1),
         block_table=block_table,
-        block_mode_table=block_mode_table,
+        pair_mode_table=pair_mode_table,
         has_base_seq=has_base_seq,
         softcap=0.0,
         q_descale=None,
@@ -930,7 +952,7 @@ def test_elastic_triton_kernel_native_majority_mixed_2d_matches_reference():
         original_v=original_v,
         native_block_table=native_block_table,
         block_table=block_table,
-        block_mode_table=block_mode_table,
+        pair_mode_table=pair_mode_table,
         seq_lens=seq_lens,
         block_size=block_size,
     )
@@ -965,8 +987,8 @@ def test_elastic_triton_kernel_mixed_native_base_matches_reference_3d():
     block_table = torch.tensor(
         [[6, 6, 2, -1], [3, 4, -1, -1]], device=device, dtype=torch.int32
     )
-    block_mode_table = torch.tensor(
-        [[1, 1, 0, 0], [0, 0, 0, 0]], device=device, dtype=torch.int32
+    pair_mode_table = torch.tensor(
+        [[1, 0], [0, 0]], device=device, dtype=torch.int32
     )
     has_base_seq = torch.tensor([True, False], device=device, dtype=torch.bool)
     seq_lens = torch.tensor([48, 32], device=device, dtype=torch.int32)
@@ -1000,7 +1022,7 @@ def test_elastic_triton_kernel_mixed_native_base_matches_reference_3d():
         causal=True,
         window_size=(-1, -1),
         block_table=block_table,
-        block_mode_table=block_mode_table,
+        pair_mode_table=pair_mode_table,
         has_base_seq=has_base_seq,
         softcap=0.0,
         q_descale=None,
@@ -1031,7 +1053,7 @@ def test_elastic_triton_kernel_mixed_native_base_matches_reference_3d():
         original_v=original_v,
         native_block_table=native_block_table,
         block_table=block_table,
-        block_mode_table=block_mode_table,
+        pair_mode_table=pair_mode_table,
         seq_lens=seq_lens,
         block_size=block_size,
     )
@@ -1067,8 +1089,8 @@ def test_elastic_triton_kernel_non_decode_base_matches_reference():
     block_table = torch.tensor(
         [[6, 6, 2, -1], [3, 4, -1, -1]], device=device, dtype=torch.int32
     )
-    block_mode_table = torch.tensor(
-        [[1, 1, 0, 0], [0, 0, 0, 0]], device=device, dtype=torch.int32
+    pair_mode_table = torch.tensor(
+        [[1, 0], [0, 0]], device=device, dtype=torch.int32
     )
     has_base_seq = torch.tensor([True, False], device=device, dtype=torch.bool)
     seq_lens = torch.tensor([48, 32], device=device, dtype=torch.int32)
@@ -1096,7 +1118,7 @@ def test_elastic_triton_kernel_non_decode_base_matches_reference():
         causal=True,
         window_size=(-1, -1),
         block_table=block_table,
-        block_mode_table=block_mode_table,
+        pair_mode_table=pair_mode_table,
         has_base_seq=has_base_seq,
         softcap=0.0,
         q_descale=None,
@@ -1120,7 +1142,7 @@ def test_elastic_triton_kernel_non_decode_base_matches_reference():
         packed_k=packed_k,
         packed_v=packed_v,
         block_table=block_table,
-        block_mode_table=block_mode_table,
+        pair_mode_table=pair_mode_table,
         cu_seqlens_q=cu_seqlens_q,
         seq_lens=seq_lens,
         block_size=block_size,

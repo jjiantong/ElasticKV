@@ -66,7 +66,7 @@ def _make_common_metadata(backend_mod):
         elastic_block_table_tensor=torch.tensor(
             [[20, 21], [22, 23]], dtype=torch.int32
         ),
-        block_mode_table=torch.tensor([[1, 1], [0, 0]], dtype=torch.int32),
+        pair_mode_table=torch.tensor([[1], [0]], dtype=torch.int32),
         has_base_seq=torch.tensor([True, False], dtype=torch.bool),
         batch_has_base=True,
     )
@@ -86,7 +86,8 @@ def test_common_attention_metadata_unpadded_slices_without_base_slot_table():
 
     assert not hasattr(unpadded, "base_slot_table")
     assert torch.equal(unpadded.query_start_loc, torch.tensor([0, 2], dtype=torch.int32))
-    assert torch.equal(unpadded.block_mode_table, torch.tensor([[1, 1]], dtype=torch.int32))
+    assert torch.equal(unpadded.pair_mode_table, torch.tensor([[1]], dtype=torch.int32))
+    assert unpadded.pair_mode_table.dtype == torch.int32
     assert torch.equal(unpadded.has_base_seq, torch.tensor([True], dtype=torch.bool))
 
 
@@ -106,5 +107,6 @@ def test_ubatch_slice_metadata_without_base_slot_table():
         sliced.elastic_block_table_tensor,
         torch.tensor([[20, 21]], dtype=torch.int32),
     )
-    assert torch.equal(sliced.block_mode_table, torch.tensor([[1, 1]], dtype=torch.int32))
+    assert torch.equal(sliced.pair_mode_table, torch.tensor([[1]], dtype=torch.int32))
+    assert sliced.pair_mode_table.dtype == torch.int32
     assert torch.equal(sliced.has_base_seq, torch.tensor([True], dtype=torch.bool))

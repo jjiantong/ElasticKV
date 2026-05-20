@@ -29,12 +29,12 @@ class ElasticAttentionRequestMetadata:
         return bool(self.base_pair_ids_in_req)
 
 
-def build_block_mode_tables_for_request(
+def build_pair_mode_table_for_request(
     native_block_table_row: Sequence[int],
     num_logical_blocks: int,
     elastic_metadata: ElasticAttentionRequestMetadata | None,
 ) -> tuple[list[int], list[int], bool]:
-    """Build dense block/mode tables for a single request.
+    """Build dense block/pair-mode tables for a single request.
 
     BASE slot selection is implicit in the paired-container layout:
     logical block 2p maps to slot 0 and logical block 2p + 1 maps to slot 1.
@@ -42,26 +42,28 @@ def build_block_mode_tables_for_request(
     """
 
     dense_block_table = list(native_block_table_row[:num_logical_blocks])
-    block_mode_table = [NATIVE_FULL] * num_logical_blocks
+    num_pairs = (num_logical_blocks + 1) // 2
+    pair_mode_table = [NATIVE_FULL] * num_pairs
     has_base = False
 
     if elastic_metadata is None or not elastic_metadata.has_base:
-        return dense_block_table, block_mode_table, has_base
+        return dense_block_table, pair_mode_table, has_base
 
     for pair_id_in_req, pair_gpu_block_id1 in zip(
         elastic_metadata.base_pair_ids_in_req,
         elastic_metadata.base_pair_block_ids,
     ):
+        if pair_id_in_req >= num_pairs:
+            continue
         logical_block_a = pair_id_in_req * 2
         if logical_block_a >= num_logical_blocks:
             continue
         dense_block_table[logical_block_a] = pair_gpu_block_id1
-        block_mode_table[logical_block_a] = BASE
+        pair_mode_table[pair_id_in_req] = BASE
         has_base = True
 
         logical_block_b = logical_block_a + 1
         if logical_block_b < num_logical_blocks:
             dense_block_table[logical_block_b] = pair_gpu_block_id1
-            block_mode_table[logical_block_b] = BASE
 
-    return dense_block_table, block_mode_table, has_base
+    return dense_block_table, pair_mode_table, has_base

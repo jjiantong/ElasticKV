@@ -64,7 +64,7 @@ def kernel_unified_attention_2d(
     value_cache_byte_ptr,  # [num_blks, block_bytes]
     sink_ptr,  # [num_query_heads]
     block_tables_ptr,  # [num_seqs, max_num_blocks_per_seq]
-    block_mode_table_ptr,  # [num_seqs, max_num_blocks_per_seq]
+    pair_mode_table_ptr,  # [num_seqs, max_num_pairs_per_seq]
     has_base_seq_ptr,  # [num_seqs]
     seq_lens_ptr,  # [num_seqs]
     alibi_slopes_ptr,  # [num_query_heads]
@@ -77,6 +77,7 @@ def kernel_unified_attention_2d(
     num_query_heads: tl.constexpr,  # int
     num_queries_per_kv: tl.constexpr,  # int
     block_table_stride: tl.int64,  # int
+    pair_mode_table_stride: tl.int64,  # int
     query_stride_0: tl.int64,  # int
     query_stride_1: tl.int64,  # int, should be equal to head_size
     output_stride_0: tl.int64,  # int
@@ -159,6 +160,7 @@ def kernel_unified_attention_2d(
     )
 
     block_table_offset = seq_idx * block_table_stride
+    pair_mode_offset = seq_idx * pair_mode_table_stride
     seq_has_base = tl.load(has_base_seq_ptr + seq_idx).to(tl.int1)
 
     if not USE_SINKS:
@@ -381,8 +383,8 @@ def kernel_unified_attention_2d(
             physical_block_idx = tl.load(
                 block_tables_ptr + block_table_offset + logical_block_idx
             ).to(tl.int64)
-            block_mode = tl.load(
-                block_mode_table_ptr + block_table_offset + logical_block_idx,
+            pair_mode = tl.load(
+                pair_mode_table_ptr + pair_mode_offset + (logical_block_idx >> 1),
                 mask=tile_mask & seq_has_base,
                 other=0,
             ).to(tl.int32)
@@ -430,11 +432,11 @@ def kernel_unified_attention_2d(
                 mask=dim_mask[:, None]
                 & tile_mask[None, :]
                 & seq_has_base
-                & (block_mode[None, :] == BASE_MODE),
+                & (pair_mode[None, :] == BASE_MODE),
                 other=0,
             ).to(tl.uint16)
             K_base = (K_high << 8).to(Q.dtype, bitcast=True)
-            K = tl.where(block_mode[None, :] == BASE_MODE, K_base, K)
+            K = tl.where(pair_mode[None, :] == BASE_MODE, K_base, K)
 
             V_load = tl.load(
                 value_cache_ptr + v_offset,
@@ -461,11 +463,11 @@ def kernel_unified_attention_2d(
                 mask=dim_mask[None, :]
                 & tile_mask[:, None]
                 & seq_has_base
-                & (block_mode[:, None] == BASE_MODE),
+                & (pair_mode[:, None] == BASE_MODE),
                 other=0,
             ).to(tl.uint16)
             V_base = (V_high << 8).to(Q.dtype, bitcast=True)
-            V = tl.where(block_mode[:, None] == BASE_MODE, V_base, V)
+            V = tl.where(pair_mode[:, None] == BASE_MODE, V_base, V)
 
             query_abs_pos = context_len + query_pos[:, None]
             seq_mask = seq_offset[None, :] <= query_abs_pos
@@ -581,7 +583,7 @@ def kernel_unified_attention_3d(
     value_cache_byte_ptr,  # [num_blks, block_bytes]
     sink_ptr,  # [num_query_heads]
     block_tables_ptr,  # [num_seqs, max_num_blocks_per_seq]
-    block_mode_table_ptr,  # [num_seqs, max_num_blocks_per_seq]
+    pair_mode_table_ptr,  # [num_seqs, max_num_pairs_per_seq]
     has_base_seq_ptr,  # [num_seqs]
     seq_lens_ptr,  # [num_seqs]
     alibi_slopes_ptr,  # [num_query_heads]
@@ -593,6 +595,7 @@ def kernel_unified_attention_3d(
     num_query_heads: tl.constexpr,  # int
     num_queries_per_kv: tl.constexpr,  # int
     block_table_stride: tl.int64,  # int
+    pair_mode_table_stride: tl.int64,  # int
     query_stride_0: tl.int64,  # int
     query_stride_1: tl.int64,  # int, should be equal to head_size
     qq_bias_stride_0: tl.int64,  # int
@@ -682,6 +685,7 @@ def kernel_unified_attention_3d(
     )
 
     block_table_offset = seq_idx * block_table_stride
+    pair_mode_offset = seq_idx * pair_mode_table_stride
     seq_has_base = tl.load(has_base_seq_ptr + seq_idx).to(tl.int1)
 
     if USE_SINKS:
@@ -898,8 +902,8 @@ def kernel_unified_attention_3d(
             physical_block_idx = tl.load(
                 block_tables_ptr + block_table_offset + logical_block_idx
             ).to(tl.int64)
-            block_mode = tl.load(
-                block_mode_table_ptr + block_table_offset + logical_block_idx,
+            pair_mode = tl.load(
+                pair_mode_table_ptr + pair_mode_offset + (logical_block_idx >> 1),
                 mask=tile_mask & seq_has_base,
                 other=0,
             ).to(tl.int32)
@@ -947,11 +951,11 @@ def kernel_unified_attention_3d(
                 mask=dim_mask[:, None]
                 & tile_mask[None, :]
                 & seq_has_base
-                & (block_mode[None, :] == BASE_MODE),
+                & (pair_mode[None, :] == BASE_MODE),
                 other=0,
             ).to(tl.uint16)
             K_base = (K_high << 8).to(Q.dtype, bitcast=True)
-            K = tl.where(block_mode[None, :] == BASE_MODE, K_base, K)
+            K = tl.where(pair_mode[None, :] == BASE_MODE, K_base, K)
 
             V_load = tl.load(
                 value_cache_ptr + v_offset,
@@ -978,11 +982,11 @@ def kernel_unified_attention_3d(
                 mask=dim_mask[None, :]
                 & tile_mask[:, None]
                 & seq_has_base
-                & (block_mode[:, None] == BASE_MODE),
+                & (pair_mode[:, None] == BASE_MODE),
                 other=0,
             ).to(tl.uint16)
             V_base = (V_high << 8).to(Q.dtype, bitcast=True)
-            V = tl.where(block_mode[:, None] == BASE_MODE, V_base, V)
+            V = tl.where(pair_mode[:, None] == BASE_MODE, V_base, V)
 
             query_abs_pos = context_len + query_pos[:, None]
             seq_mask = seq_offset[None, :] <= query_abs_pos
@@ -1221,7 +1225,7 @@ def elastic_unified_attention(
     causal,
     window_size,
     block_table,
-    block_mode_table,
+    pair_mode_table,
     has_base_seq,
     softcap,
     q_descale,
@@ -1243,7 +1247,7 @@ def elastic_unified_attention(
 ):
     assert causal, "Only causal attention is supported"
     assert q_descale is None, "Q scales not supported"
-    assert block_mode_table is not None
+    assert pair_mode_table is not None
     assert has_base_seq is not None
     if k.dtype not in (torch.float16, torch.bfloat16):
         raise NotImplementedError(
@@ -1335,7 +1339,7 @@ def elastic_unified_attention(
             value_cache_byte_ptr=v_bytes,
             sink_ptr=sinks,
             block_tables_ptr=block_table,
-            block_mode_table_ptr=block_mode_table,
+            pair_mode_table_ptr=pair_mode_table,
             has_base_seq_ptr=has_base_seq,
             seq_lens_ptr=seqused_k,
             alibi_slopes_ptr=alibi_slopes,
@@ -1348,6 +1352,7 @@ def elastic_unified_attention(
             num_query_heads=num_query_heads,
             num_queries_per_kv=num_queries_per_kv,
             block_table_stride=block_table.stride(0),
+            pair_mode_table_stride=pair_mode_table.stride(0),
             query_stride_0=q.stride(0),
             query_stride_1=q.stride(1),
             output_stride_0=out.stride(0),
@@ -1398,7 +1403,7 @@ def elastic_unified_attention(
             value_cache_byte_ptr=v_bytes,
             sink_ptr=sinks,
             block_tables_ptr=block_table,
-            block_mode_table_ptr=block_mode_table,
+            pair_mode_table_ptr=pair_mode_table,
             has_base_seq_ptr=has_base_seq,
             seq_lens_ptr=seqused_k,
             alibi_slopes_ptr=alibi_slopes,
@@ -1410,6 +1415,7 @@ def elastic_unified_attention(
             num_query_heads=num_query_heads,
             num_queries_per_kv=num_queries_per_kv,
             block_table_stride=block_table.stride(0),
+            pair_mode_table_stride=pair_mode_table.stride(0),
             query_stride_0=q.stride(0),
             query_stride_1=q.stride(1),
             qq_bias_stride_0=qq_bias.stride(0) if use_qq_bias else 0,

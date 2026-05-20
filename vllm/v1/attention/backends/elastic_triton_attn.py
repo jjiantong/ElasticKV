@@ -126,7 +126,7 @@ class ElasticTritonAttentionMetadata:
     seq_lens: torch.Tensor
     block_table: torch.Tensor
     slot_mapping: torch.Tensor
-    block_mode_table: torch.Tensor | None
+    pair_mode_table: torch.Tensor | None
     has_base_seq: torch.Tensor | None
     batch_has_base: bool
 
@@ -288,7 +288,7 @@ class ElasticTritonAttentionMetadataBuilder(
             else common_attn_metadata.block_table_tensor
         )
         slot_mapping = common_attn_metadata.slot_mapping
-        block_mode_table = common_attn_metadata.block_mode_table
+        pair_mode_table = common_attn_metadata.pair_mode_table
         has_base_seq = common_attn_metadata.has_base_seq
         batch_has_base = common_attn_metadata.batch_has_base
 
@@ -318,7 +318,7 @@ class ElasticTritonAttentionMetadataBuilder(
             seq_lens=seq_lens,
             block_table=block_table_tensor,
             slot_mapping=slot_mapping,
-            block_mode_table=block_mode_table,
+            pair_mode_table=pair_mode_table,
             has_base_seq=has_base_seq,
             batch_has_base=batch_has_base,
             use_cascade=use_cascade,
@@ -582,7 +582,7 @@ class ElasticTritonAttentionImpl(AttentionImpl):
         max_seqlen_q = attn_metadata.max_query_len
         max_seqlen_k = attn_metadata.max_seq_len
         block_table = attn_metadata.block_table
-        block_mode_table = attn_metadata.block_mode_table
+        pair_mode_table = attn_metadata.pair_mode_table
         has_base_seq = attn_metadata.has_base_seq
 
         seq_threshold_3D = attn_metadata.seq_threshold_3D
@@ -646,7 +646,7 @@ class ElasticTritonAttentionImpl(AttentionImpl):
                 "KV cache."
             )
         if (
-            block_mode_table is None
+            pair_mode_table is None
             or has_base_seq is None
         ):
             if max_seqlen_q != 1:
@@ -654,7 +654,7 @@ class ElasticTritonAttentionImpl(AttentionImpl):
             _bump_debug_counter("elastic_triton_fallback_failures")
             raise ValueError(
                 "ELASTIC_TRITON_ATTN base-ready path requires "
-                "block_mode_table/has_base_seq metadata."
+                "pair_mode_table/has_base_seq metadata."
             )
 
         if max_seqlen_q != 1:
@@ -670,15 +670,17 @@ class ElasticTritonAttentionImpl(AttentionImpl):
         _bump_debug_counter("elastic_triton_base_ready_tokens", num_actual_tokens)
         if (
             block_table.device.type == "cpu"
-            and block_mode_table is not None
-            and block_mode_table.device.type == "cpu"
+            and pair_mode_table is not None
+            and pair_mode_table.device.type == "cpu"
         ):
-            base_blocks = int(torch.count_nonzero(block_mode_table == BASE).item())
+            base_pairs = int(torch.count_nonzero(pair_mode_table == BASE).item())
             valid_blocks = int(torch.count_nonzero(block_table >= 0).item())
-            _bump_debug_counter("elastic_triton_base_ready_base_blocks", base_blocks)
+            _bump_debug_counter(
+                "elastic_triton_base_ready_base_blocks", base_pairs * 2
+            )
             _bump_debug_counter(
                 "elastic_triton_base_ready_native_blocks",
-                valid_blocks - base_blocks,
+                valid_blocks - base_pairs * 2,
             )
 
         try:
@@ -701,7 +703,7 @@ class ElasticTritonAttentionImpl(AttentionImpl):
                     use_alibi_sqrt=self.use_alibi_sqrt,
                     window_size=self.sliding_window,
                     block_table=block_table,
-                    block_mode_table=block_mode_table,
+                    pair_mode_table=pair_mode_table,
                     has_base_seq=has_base_seq,
                     softcap=self.logits_soft_cap,
                     q_descale=None,  # Not supported
