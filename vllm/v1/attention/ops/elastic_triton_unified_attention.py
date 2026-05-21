@@ -402,8 +402,8 @@ def kernel_unified_attention_2d(
                 for j in range(tile_start, base_tile_end):
                     seq_offset = j * TILE_SIZE + offs_t
                     tile_mask = seq_offset < max_seq_prefix_len
-                    token_in_block = seq_offset % BLOCK_SIZE
                     if TILE_SIZE == BLOCK_SIZE:
+                        token_in_block = offs_t
                         logical_block_idx_scalar = j
                         physical_block_idx_scalar = tl.load(
                             block_tables_ptr
@@ -417,6 +417,7 @@ def kernel_unified_attention_2d(
                             [TILE_SIZE], logical_block_idx_scalar & 1, tl.int64
                         )
                     else:
+                        token_in_block = seq_offset % BLOCK_SIZE
                         logical_block_idx = seq_offset // BLOCK_SIZE
                         physical_block_idx = tl.load(
                             block_tables_ptr + block_table_offset + logical_block_idx
@@ -1268,8 +1269,8 @@ def kernel_unified_attention_3d(
             for j in range(tile_loop_start, base_tile_end):
                 seq_offset = j * TILE_SIZE + offs_t
                 tile_mask = seq_offset < max_seq_prefix_len
-                token_in_block = seq_offset % BLOCK_SIZE
                 if TILE_SIZE == BLOCK_SIZE:
+                    token_in_block = offs_t
                     logical_block_idx_scalar = j
                     physical_block_idx_scalar = tl.load(
                         block_tables_ptr + block_table_offset + logical_block_idx_scalar
@@ -1281,6 +1282,7 @@ def kernel_unified_attention_3d(
                         [TILE_SIZE], logical_block_idx_scalar & 1, tl.int64
                     )
                 else:
+                    token_in_block = seq_offset % BLOCK_SIZE
                     logical_block_idx = seq_offset // BLOCK_SIZE
                     physical_block_idx = tl.load(
                         block_tables_ptr + block_table_offset + logical_block_idx

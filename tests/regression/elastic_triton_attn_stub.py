@@ -714,6 +714,13 @@ def test_kernel_source_has_no_break_or_continue_in_triton_kernels():
     assert "continue" not in source
 
 
+def test_single_tail_base_prefix_uses_offs_t_for_block_sized_tiles():
+    source = (
+        ROOT / "vllm/v1/attention/ops/elastic_triton_unified_attention.py"
+    ).read_text()
+    assert source.count("token_in_block = offs_t") >= 2
+
+
 def test_gpu_model_runner_keeps_pair_mode_metadata_without_base_dense_fields():
     source = (ROOT / "vllm/v1/worker/gpu_model_runner.py").read_text()
     assert "pair_mode_table_cpu" in source
