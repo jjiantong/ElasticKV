@@ -69,7 +69,6 @@ def _make_common_metadata(backend_mod):
         pair_mode_table=torch.tensor([[1], [0]], dtype=torch.int32),
         has_base_seq=torch.tensor([True, False], dtype=torch.bool),
         prefix_tail_seq=torch.tensor([True, False], dtype=torch.bool),
-        base_prefix_pair_count=torch.tensor([1, 0], dtype=torch.int32),
         batch_has_base=True,
     )
 
@@ -92,10 +91,6 @@ def test_common_attention_metadata_unpadded_slices_without_base_slot_table():
     assert unpadded.pair_mode_table.dtype == torch.int32
     assert torch.equal(unpadded.has_base_seq, torch.tensor([True], dtype=torch.bool))
     assert torch.equal(unpadded.prefix_tail_seq, torch.tensor([True], dtype=torch.bool))
-    assert torch.equal(
-        unpadded.base_prefix_pair_count,
-        torch.tensor([1], dtype=torch.int32),
-    )
 
 
 def test_ubatch_slice_metadata_without_base_slot_table():
@@ -118,7 +113,3 @@ def test_ubatch_slice_metadata_without_base_slot_table():
     assert sliced.pair_mode_table.dtype == torch.int32
     assert torch.equal(sliced.has_base_seq, torch.tensor([True], dtype=torch.bool))
     assert torch.equal(sliced.prefix_tail_seq, torch.tensor([True], dtype=torch.bool))
-    assert torch.equal(
-        sliced.base_prefix_pair_count,
-        torch.tensor([1], dtype=torch.int32),
-    )

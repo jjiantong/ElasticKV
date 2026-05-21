@@ -1834,7 +1834,6 @@ class GPUModelRunner(
         pair_mode_table_gid_0: torch.Tensor | None = None
         has_base_seq_gid_0: torch.Tensor | None = None
         prefix_tail_seq_gid_0: torch.Tensor | None = None
-        base_prefix_pair_count_gid_0: torch.Tensor | None = None
         batch_has_base = False
 
         canonical_block_table = self.input_batch.block_table[0]
@@ -1884,9 +1883,6 @@ class GPUModelRunner(
             )
             prefix_tail_seq_cpu = torch.zeros(
                 (num_reqs_padded,), dtype=torch.bool, device="cpu"
-            )
-            base_prefix_pair_count_cpu = torch.zeros(
-                (num_reqs_padded,), dtype=torch.int32, device="cpu"
             )
             active_rows_this_step = 0
             base_row_stats = []
@@ -1954,11 +1950,8 @@ class GPUModelRunner(
                             all_base_rows_fallback_this_step += 1
                     if prefix_tail_row_stats is not None:
                         prefix_tail_candidate_rows_this_step += 1
-                        split_token = (
-                            prefix_tail_row_stats.base_prefix_pair_count
-                            * 2
-                            * kernel_block_size
-                        )
+                        split_pair = prefix_tail_row_stats.num_visible_pairs - 1
+                        split_token = split_pair * 2 * kernel_block_size
                         split_is_tile_aligned = (split_token % 32) == 0
                         if split_is_tile_aligned:
                             prefix_tail_path_rows_this_step += 1
@@ -1975,17 +1968,11 @@ class GPUModelRunner(
                     )
                     split_is_tile_aligned = False
                     if prefix_tail_row_stats is not None:
-                        split_token = (
-                            prefix_tail_row_stats.base_prefix_pair_count
-                            * 2
-                            * kernel_block_size
-                        )
+                        split_pair = prefix_tail_row_stats.num_visible_pairs - 1
+                        split_token = split_pair * 2 * kernel_block_size
                         split_is_tile_aligned = (split_token % 32) == 0
                 if prefix_tail_row_stats is not None and split_is_tile_aligned:
                     prefix_tail_seq_cpu[req_idx] = True
-                    base_prefix_pair_count_cpu[req_idx] = (
-                        prefix_tail_row_stats.base_prefix_pair_count
-                    )
                 block_table_cpu[req_idx, :num_logical_blocks] = torch.tensor(
                     dense_block_table, dtype=torch.int32, device="cpu"
                 )
@@ -2004,9 +1991,6 @@ class GPUModelRunner(
                     self.device, non_blocking=True
                 )
                 prefix_tail_seq_gid_0 = prefix_tail_seq_cpu.to(
-                    self.device, non_blocking=True
-                )
-                base_prefix_pair_count_gid_0 = base_prefix_pair_count_cpu.to(
                     self.device, non_blocking=True
                 )
 
@@ -2052,7 +2036,6 @@ class GPUModelRunner(
             pair_mode_table=pair_mode_table_gid_0,
             has_base_seq=has_base_seq_gid_0,
             prefix_tail_seq=prefix_tail_seq_gid_0,
-            base_prefix_pair_count=base_prefix_pair_count_gid_0,
             batch_has_base=batch_has_base,
             causal=True,
         )

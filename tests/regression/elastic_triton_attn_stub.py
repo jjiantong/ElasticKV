@@ -246,9 +246,6 @@ def _make_metadata(
     prefix_tail_seq = (
         torch.tensor([True, False], dtype=torch.bool) if batch_has_base else None
     )
-    base_prefix_pair_count = (
-        torch.tensor([1, 0], dtype=torch.int32) if batch_has_base else None
-    )
     if query_start_loc is None:
         query_start_loc = torch.tensor([0, 1, 2], dtype=torch.int32)
     return module.ElasticTritonAttentionMetadata(
@@ -262,7 +259,6 @@ def _make_metadata(
         pair_mode_table=pair_mode_table,
         has_base_seq=has_base_seq,
         prefix_tail_seq=prefix_tail_seq,
-        base_prefix_pair_count=base_prefix_pair_count,
         batch_has_base=batch_has_base,
         seq_threshold_3D=8,
         num_par_softmax_segments=2,
@@ -466,7 +462,6 @@ def test_build_prefix_tail_exec_metadata_single_full_tail():
     assert row.num_visible_pairs == 10
     assert row.num_base_pairs == 9
     assert row.num_full_pairs == 1
-    assert row.base_prefix_pair_count == 9
 
 
 def test_build_prefix_tail_exec_metadata_multi_full_tail():
@@ -572,7 +567,6 @@ def test_build_prefix_tail_exec_metadata_odd_visible_tail():
     assert row.num_visible_pairs == 10
     assert row.num_base_pairs == 9
     assert row.num_full_pairs == 1
-    assert row.base_prefix_pair_count == 9
 
 
 def _parse_summary_fields(summary: str) -> dict[str, str]:
@@ -728,7 +722,7 @@ def test_gpu_model_runner_keeps_pair_mode_metadata_without_base_dense_fields():
     assert "full_exception_count" not in source
     assert "full_exception_pair_ids" not in source
     assert "prefix_tail_seq_cpu" in source
-    assert "base_prefix_pair_count_cpu" in source
+    assert "base_prefix_pair_count" not in source
 
 
 def test_base_exec_debug_disabled_by_default(monkeypatch):
@@ -910,7 +904,6 @@ def test_prefix_tail_exec_summary(monkeypatch):
                 num_visible_pairs=10,
                 num_base_pairs=9,
                 num_full_pairs=1,
-                base_prefix_pair_count=9,
             ),
         ],
     )

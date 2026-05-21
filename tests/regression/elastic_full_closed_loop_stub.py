@@ -2462,7 +2462,6 @@ def test_run_summary_logs_base_exec_summary_when_enabled(monkeypatch):
                 num_visible_pairs=4,
                 num_base_pairs=3,
                 num_full_pairs=1,
-                base_prefix_pair_count=3,
             )
         ],
     )

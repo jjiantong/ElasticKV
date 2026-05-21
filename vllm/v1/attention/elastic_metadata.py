@@ -98,7 +98,6 @@ class PrefixTailExecRowStats:
     num_visible_pairs: int
     num_base_pairs: int
     num_full_pairs: int
-    base_prefix_pair_count: int
 
 
 @dataclass(frozen=True)
@@ -106,7 +105,6 @@ class PrefixTailExecCandidateStats:
     num_visible_pairs: int
     num_base_pairs: int
     num_full_pairs: int
-    base_prefix_pair_count: int
     is_single_tail: bool
     is_multi_tail: bool
     is_all_base: bool
@@ -202,15 +200,14 @@ def compute_prefix_tail_exec_candidate_stats(
             return None
         expected += 1
 
-    base_prefix_pair_count = expected
-    if base_prefix_pair_count <= 0:
+    num_base_pairs = expected
+    if num_base_pairs <= 0:
         return None
-    num_full_pairs = num_visible_pairs - base_prefix_pair_count
+    num_full_pairs = num_visible_pairs - num_base_pairs
     return PrefixTailExecCandidateStats(
         num_visible_pairs=num_visible_pairs,
-        num_base_pairs=base_prefix_pair_count,
+        num_base_pairs=num_base_pairs,
         num_full_pairs=num_full_pairs,
-        base_prefix_pair_count=base_prefix_pair_count,
         is_single_tail=(num_visible_pairs >= 2 and num_full_pairs == 1),
         is_multi_tail=num_full_pairs > 1,
         is_all_base=num_full_pairs == 0,
@@ -233,7 +230,6 @@ def build_prefix_tail_exec_metadata_for_request(
         num_visible_pairs=candidate.num_visible_pairs,
         num_base_pairs=candidate.num_base_pairs,
         num_full_pairs=candidate.num_full_pairs,
-        base_prefix_pair_count=candidate.base_prefix_pair_count,
     )
 
 

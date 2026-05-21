@@ -129,7 +129,6 @@ class ElasticTritonAttentionMetadata:
     pair_mode_table: torch.Tensor | None
     has_base_seq: torch.Tensor | None
     prefix_tail_seq: torch.Tensor | None
-    base_prefix_pair_count: torch.Tensor | None
     batch_has_base: bool
 
     seq_threshold_3D: int
@@ -293,7 +292,6 @@ class ElasticTritonAttentionMetadataBuilder(
         pair_mode_table = common_attn_metadata.pair_mode_table
         has_base_seq = common_attn_metadata.has_base_seq
         prefix_tail_seq = common_attn_metadata.prefix_tail_seq
-        base_prefix_pair_count = common_attn_metadata.base_prefix_pair_count
         batch_has_base = common_attn_metadata.batch_has_base
 
         use_cascade = common_prefix_len > 0
@@ -325,7 +323,6 @@ class ElasticTritonAttentionMetadataBuilder(
             pair_mode_table=pair_mode_table,
             has_base_seq=has_base_seq,
             prefix_tail_seq=prefix_tail_seq,
-            base_prefix_pair_count=base_prefix_pair_count,
             batch_has_base=batch_has_base,
             use_cascade=use_cascade,
             common_prefix_len=common_prefix_len,
