@@ -2440,12 +2440,27 @@ def test_run_summary_logs_base_exec_summary_when_enabled(monkeypatch):
         ROOT / "vllm/v1/attention/elastic_metadata.py",
     )
     elastic_metadata_mod.reset_base_exec_debug_state_for_test()
+    elastic_metadata_mod.reset_prefix_tail_exec_state_for_test()
     elastic_metadata_mod.record_base_exec_debug_step(
         active_rows=10,
         base_row_stats=[
             elastic_metadata_mod.compute_base_exec_debug_row_pattern_stats(
                 num_logical_blocks=8,
                 base_pair_ids_in_req=(0, 1),
+            )
+        ],
+    )
+    elastic_metadata_mod.record_prefix_tail_exec_step(
+        prefix_tail_candidate_rows=1,
+        prefix_tail_path_rows=1,
+        prefix_tail_fallback_rows=0,
+        prefix_tail_split_not_aligned_rows=0,
+        prefix_tail_path_row_stats=[
+            elastic_metadata_mod.PrefixTailExecRowStats(
+                num_visible_pairs=4,
+                num_base_pairs=2,
+                num_full_pairs=2,
+                base_prefix_pair_count=2,
             )
         ],
     )
@@ -2470,9 +2485,10 @@ def test_run_summary_logs_base_exec_summary_when_enabled(monkeypatch):
 
         scheduler._observe_run_summary_queue_state()
 
-        assert len(logged) == 2
+        assert len(logged) == 3
         assert logged[0].startswith("[ElasticKV][RunSummary] ")
         assert logged[1].startswith("[ElasticKV][BaseExecSummary] ")
+        assert logged[2].startswith("[ElasticKV][PrefixTailExecSummary] ")
     finally:
         scheduler_mod.logger = scheduler_logger
 

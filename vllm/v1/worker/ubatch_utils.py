@@ -225,6 +225,16 @@ def _make_metadata_with_slice(
         if attn_metadata.has_base_seq is not None
         else None
     )
+    prefix_tail_seq = (
+        attn_metadata.prefix_tail_seq[request_slice]
+        if attn_metadata.prefix_tail_seq is not None
+        else None
+    )
+    base_prefix_pair_count = (
+        attn_metadata.base_prefix_pair_count[request_slice]
+        if attn_metadata.base_prefix_pair_count is not None
+        else None
+    )
 
     return CommonAttentionMetadata(
         query_start_loc=query_start_loc,
@@ -239,6 +249,8 @@ def _make_metadata_with_slice(
         elastic_block_table_tensor=elastic_block_table_tensor,
         pair_mode_table=pair_mode_table,
         has_base_seq=has_base_seq,
+        prefix_tail_seq=prefix_tail_seq,
+        base_prefix_pair_count=base_prefix_pair_count,
         batch_has_base=attn_metadata.batch_has_base,
         _seq_lens_cpu=seq_lens_cpu,
         _num_computed_tokens_cpu=num_computed_tokens_cpu,

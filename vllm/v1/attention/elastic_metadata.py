@@ -67,6 +67,25 @@ class BaseExecDebugCumulativeStats:
 _base_exec_debug_cumulative_stats = BaseExecDebugCumulativeStats()
 
 
+@dataclass
+class PrefixTailExecCumulativeStats:
+    prefix_tail_candidate_rows: int = 0
+    prefix_tail_path_rows: int = 0
+    prefix_tail_fallback_rows: int = 0
+    prefix_tail_base_pairs_sum: int = 0
+    prefix_tail_full_pairs_sum: int = 0
+    prefix_tail_base_ratio_row_sum: float = 0.0
+    prefix_tail_split_not_aligned_rows: int = 0
+    prefix_tail_max_full_tail_len: int = 0
+    rows_prefix_tail_full_len_le_1: int = 0
+    rows_prefix_tail_full_len_le_2: int = 0
+    rows_prefix_tail_full_len_le_4: int = 0
+    rows_prefix_tail_full_len_gt_4: int = 0
+
+
+_prefix_tail_exec_cumulative_stats = PrefixTailExecCumulativeStats()
+
+
 @dataclass(frozen=True)
 class BaseExecDebugRowPatternStats:
     num_visible_pairs: int
@@ -76,6 +95,14 @@ class BaseExecDebugRowPatternStats:
     single_full_pair_non_tail: bool
     full_pairs_all_tail: bool
     tail_full_run_len: int
+
+
+@dataclass(frozen=True)
+class PrefixTailExecRowStats:
+    num_visible_pairs: int
+    num_base_pairs: int
+    num_full_pairs: int
+    base_prefix_pair_count: int
 
 
 def compute_base_exec_debug_row_stats(
@@ -144,6 +171,39 @@ def compute_base_exec_debug_row_pattern_stats(
         single_full_pair_non_tail=single_full_pair_non_tail,
         full_pairs_all_tail=full_pairs_all_tail,
         tail_full_run_len=tail_full_run_len,
+    )
+
+
+def build_prefix_tail_exec_metadata_for_request(
+    *,
+    num_logical_blocks: int,
+    base_pair_ids_in_req: Sequence[int],
+) -> PrefixTailExecRowStats | None:
+    num_visible_pairs = (num_logical_blocks + 1) // 2
+    if num_visible_pairs <= 0:
+        return None
+
+    visible_base_pair_ids = sorted(
+        pair_id for pair_id in base_pair_ids_in_req if pair_id < num_visible_pairs
+    )
+    if not visible_base_pair_ids:
+        return None
+
+    expected = 0
+    for pair_id in visible_base_pair_ids:
+        if pair_id != expected:
+            return None
+        expected += 1
+
+    base_prefix_pair_count = expected
+    if base_prefix_pair_count <= 0 or base_prefix_pair_count >= num_visible_pairs:
+        return None
+
+    return PrefixTailExecRowStats(
+        num_visible_pairs=num_visible_pairs,
+        num_base_pairs=base_prefix_pair_count,
+        num_full_pairs=num_visible_pairs - base_prefix_pair_count,
+        base_prefix_pair_count=base_prefix_pair_count,
     )
 
 
@@ -380,6 +440,106 @@ def drain_base_exec_summary() -> str | None:
 def reset_base_exec_debug_state_for_test() -> None:
     global _base_exec_debug_cumulative_stats
     _base_exec_debug_cumulative_stats = BaseExecDebugCumulativeStats()
+
+
+def record_prefix_tail_exec_step(
+    *,
+    prefix_tail_candidate_rows: int,
+    prefix_tail_path_rows: int,
+    prefix_tail_fallback_rows: int,
+    prefix_tail_split_not_aligned_rows: int,
+    prefix_tail_path_row_stats: Sequence[PrefixTailExecRowStats],
+) -> None:
+    if not _BASE_EXEC_DEBUG_ENABLED:
+        return
+
+    global _prefix_tail_exec_cumulative_stats
+    stats = _prefix_tail_exec_cumulative_stats
+    stats.prefix_tail_candidate_rows += prefix_tail_candidate_rows
+    stats.prefix_tail_path_rows += prefix_tail_path_rows
+    stats.prefix_tail_fallback_rows += prefix_tail_fallback_rows
+    stats.prefix_tail_split_not_aligned_rows += prefix_tail_split_not_aligned_rows
+
+    for row_stats in prefix_tail_path_row_stats:
+        num_visible_pairs = row_stats.num_visible_pairs
+        num_base_pairs = row_stats.num_base_pairs
+        num_full_pairs = row_stats.num_full_pairs
+        if num_visible_pairs <= 0:
+            continue
+        stats.prefix_tail_base_pairs_sum += num_base_pairs
+        stats.prefix_tail_full_pairs_sum += num_full_pairs
+        stats.prefix_tail_base_ratio_row_sum += num_base_pairs / num_visible_pairs
+        stats.prefix_tail_max_full_tail_len = max(
+            stats.prefix_tail_max_full_tail_len, num_full_pairs
+        )
+        if num_full_pairs <= 1:
+            stats.rows_prefix_tail_full_len_le_1 += 1
+        if num_full_pairs <= 2:
+            stats.rows_prefix_tail_full_len_le_2 += 1
+        if num_full_pairs <= 4:
+            stats.rows_prefix_tail_full_len_le_4 += 1
+        if num_full_pairs > 4:
+            stats.rows_prefix_tail_full_len_gt_4 += 1
+
+
+def format_prefix_tail_exec_summary() -> str | None:
+    if not _BASE_EXEC_DEBUG_ENABLED:
+        return None
+
+    stats = _prefix_tail_exec_cumulative_stats
+    base_ratio_row_mean = (
+        stats.prefix_tail_base_ratio_row_sum / stats.prefix_tail_path_rows
+        if stats.prefix_tail_path_rows > 0
+        else 0.0
+    )
+    full_tail_len_mean = (
+        stats.prefix_tail_full_pairs_sum / stats.prefix_tail_path_rows
+        if stats.prefix_tail_path_rows > 0
+        else 0.0
+    )
+    return (
+        "[ElasticKV][PrefixTailExecSummary] "
+        "prefix_tail_candidate_rows=%d "
+        "prefix_tail_path_rows=%d "
+        "prefix_tail_fallback_rows=%d "
+        "prefix_tail_base_pairs_sum=%d "
+        "prefix_tail_full_pairs_sum=%d "
+        "prefix_tail_base_ratio_row_mean=%.6f "
+        "prefix_tail_full_tail_len_mean=%.6f "
+        "prefix_tail_max_full_tail_len=%d "
+        "rows_prefix_tail_full_len_le_1=%d "
+        "rows_prefix_tail_full_len_le_2=%d "
+        "rows_prefix_tail_full_len_le_4=%d "
+        "rows_prefix_tail_full_len_gt_4=%d "
+        "prefix_tail_split_not_aligned_rows=%d"
+    ) % (
+        stats.prefix_tail_candidate_rows,
+        stats.prefix_tail_path_rows,
+        stats.prefix_tail_fallback_rows,
+        stats.prefix_tail_base_pairs_sum,
+        stats.prefix_tail_full_pairs_sum,
+        base_ratio_row_mean,
+        full_tail_len_mean,
+        stats.prefix_tail_max_full_tail_len,
+        stats.rows_prefix_tail_full_len_le_1,
+        stats.rows_prefix_tail_full_len_le_2,
+        stats.rows_prefix_tail_full_len_le_4,
+        stats.rows_prefix_tail_full_len_gt_4,
+        stats.prefix_tail_split_not_aligned_rows,
+    )
+
+
+def drain_prefix_tail_exec_summary() -> str | None:
+    if not _BASE_EXEC_DEBUG_ENABLED:
+        return None
+    summary = format_prefix_tail_exec_summary()
+    reset_prefix_tail_exec_state_for_test()
+    return summary
+
+
+def reset_prefix_tail_exec_state_for_test() -> None:
+    global _prefix_tail_exec_cumulative_stats
+    _prefix_tail_exec_cumulative_stats = PrefixTailExecCumulativeStats()
 
 
 @dataclass(frozen=True)

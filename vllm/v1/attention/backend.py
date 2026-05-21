@@ -314,6 +314,8 @@ class CommonAttentionMetadata:
     elastic_block_table_tensor: torch.Tensor | None = None
     pair_mode_table: torch.Tensor | None = None
     has_base_seq: torch.Tensor | None = None
+    prefix_tail_seq: torch.Tensor | None = None
+    base_prefix_pair_count: torch.Tensor | None = None
     batch_has_base: bool = False
 
     causal: bool = True
@@ -407,6 +409,8 @@ class CommonAttentionMetadata:
             elastic_block_table_tensor=maybe_slice_reqs(self.elastic_block_table_tensor),
             pair_mode_table=maybe_slice_reqs(self.pair_mode_table),
             has_base_seq=maybe_slice_reqs(self.has_base_seq),
+            prefix_tail_seq=maybe_slice_reqs(self.prefix_tail_seq),
+            base_prefix_pair_count=maybe_slice_reqs(self.base_prefix_pair_count),
             batch_has_base=self.batch_has_base,
             causal=self.causal,
             logits_indices_padded=self.logits_indices_padded,

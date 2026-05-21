@@ -101,9 +101,11 @@ from vllm.v1.attention.elastic_metadata import (
     ElasticAttentionRequestMetadata,
     base_exec_debug_enabled,
     compute_base_exec_debug_row_pattern_stats,
+    build_prefix_tail_exec_metadata_for_request,
     build_pair_mode_table_for_request,
     compute_base_exec_debug_row_stats,
     record_base_exec_debug_step,
+    record_prefix_tail_exec_step,
 )
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -1830,6 +1832,8 @@ class GPUModelRunner(
         elastic_block_table_gid_0: torch.Tensor | None = None
         pair_mode_table_gid_0: torch.Tensor | None = None
         has_base_seq_gid_0: torch.Tensor | None = None
+        prefix_tail_seq_gid_0: torch.Tensor | None = None
+        base_prefix_pair_count_gid_0: torch.Tensor | None = None
         batch_has_base = False
 
         canonical_block_table = self.input_batch.block_table[0]
@@ -1877,8 +1881,19 @@ class GPUModelRunner(
             has_base_seq_cpu = torch.zeros(
                 (num_reqs_padded,), dtype=torch.bool, device="cpu"
             )
+            prefix_tail_seq_cpu = torch.zeros(
+                (num_reqs_padded,), dtype=torch.bool, device="cpu"
+            )
+            base_prefix_pair_count_cpu = torch.zeros(
+                (num_reqs_padded,), dtype=torch.int32, device="cpu"
+            )
             active_rows_this_step = 0
             base_row_stats = []
+            prefix_tail_candidate_rows_this_step = 0
+            prefix_tail_path_rows_this_step = 0
+            prefix_tail_fallback_rows_this_step = 0
+            prefix_tail_split_not_aligned_rows_this_step = 0
+            prefix_tail_path_row_stats = []
 
             for req_idx, req_id in enumerate(scheduled_req_ids):
                 assert req_id is not None
@@ -1919,6 +1934,44 @@ class GPUModelRunner(
                             )
                             if pattern_stats is not None:
                                 base_row_stats.append(pattern_stats)
+                    prefix_tail_row_stats = build_prefix_tail_exec_metadata_for_request(
+                        num_logical_blocks=num_logical_blocks,
+                        base_pair_ids_in_req=elastic_metadata.base_pair_ids_in_req,
+                    )
+                    if prefix_tail_row_stats is not None:
+                        prefix_tail_candidate_rows_this_step += 1
+                        split_token = (
+                            prefix_tail_row_stats.base_prefix_pair_count
+                            * 2
+                            * kernel_block_size
+                        )
+                        split_is_tile_aligned = (split_token % 32) == 0
+                        if split_is_tile_aligned:
+                            prefix_tail_path_rows_this_step += 1
+                            prefix_tail_path_row_stats.append(
+                                prefix_tail_row_stats
+                            )
+                        else:
+                            prefix_tail_fallback_rows_this_step += 1
+                            prefix_tail_split_not_aligned_rows_this_step += 1
+                else:
+                    prefix_tail_row_stats = build_prefix_tail_exec_metadata_for_request(
+                        num_logical_blocks=num_logical_blocks,
+                        base_pair_ids_in_req=elastic_metadata.base_pair_ids_in_req,
+                    )
+                    split_is_tile_aligned = False
+                    if prefix_tail_row_stats is not None:
+                        split_token = (
+                            prefix_tail_row_stats.base_prefix_pair_count
+                            * 2
+                            * kernel_block_size
+                        )
+                        split_is_tile_aligned = (split_token % 32) == 0
+                if prefix_tail_row_stats is not None and split_is_tile_aligned:
+                    prefix_tail_seq_cpu[req_idx] = True
+                    base_prefix_pair_count_cpu[req_idx] = (
+                        prefix_tail_row_stats.base_prefix_pair_count
+                    )
                 block_table_cpu[req_idx, :num_logical_blocks] = torch.tensor(
                     dense_block_table, dtype=torch.int32, device="cpu"
                 )
@@ -1936,6 +1989,12 @@ class GPUModelRunner(
                 has_base_seq_gid_0 = has_base_seq_cpu.to(
                     self.device, non_blocking=True
                 )
+                prefix_tail_seq_gid_0 = prefix_tail_seq_cpu.to(
+                    self.device, non_blocking=True
+                )
+                base_prefix_pair_count_gid_0 = base_prefix_pair_count_cpu.to(
+                    self.device, non_blocking=True
+                )
 
         if should_record_logical_blocks:
             record_elastic_attention_path_logical_blocks(
@@ -1946,6 +2005,15 @@ class GPUModelRunner(
             record_base_exec_debug_step(
                 active_rows=active_rows_this_step,
                 base_row_stats=base_row_stats,
+            )
+            record_prefix_tail_exec_step(
+                prefix_tail_candidate_rows=prefix_tail_candidate_rows_this_step,
+                prefix_tail_path_rows=prefix_tail_path_rows_this_step,
+                prefix_tail_fallback_rows=prefix_tail_fallback_rows_this_step,
+                prefix_tail_split_not_aligned_rows=(
+                    prefix_tail_split_not_aligned_rows_this_step
+                ),
+                prefix_tail_path_row_stats=prefix_tail_path_row_stats,
             )
 
         if self.model_config.enable_return_routed_experts:
@@ -1967,6 +2035,8 @@ class GPUModelRunner(
             elastic_block_table_tensor=elastic_block_table_gid_0,
             pair_mode_table=pair_mode_table_gid_0,
             has_base_seq=has_base_seq_gid_0,
+            prefix_tail_seq=prefix_tail_seq_gid_0,
+            base_prefix_pair_count=base_prefix_pair_count_gid_0,
             batch_has_base=batch_has_base,
             causal=True,
         )

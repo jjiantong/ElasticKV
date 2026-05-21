@@ -32,7 +32,10 @@ from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
     RoutedExpertsReader,
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
-from vllm.v1.attention.elastic_metadata import drain_base_exec_summary
+from vllm.v1.attention.elastic_metadata import (
+    drain_base_exec_summary,
+    drain_prefix_tail_exec_summary,
+)
 from vllm.v1.core.encoder_cache_manager import (
     EncoderCacheManager,
     EncoderDecoderCacheManager,
@@ -754,6 +757,9 @@ class Scheduler(SchedulerInterface):
             base_exec_summary = drain_base_exec_summary()
             if base_exec_summary is not None:
                 logger.info("%s", base_exec_summary)
+            prefix_tail_exec_summary = drain_prefix_tail_exec_summary()
+            if prefix_tail_exec_summary is not None:
+                logger.info("%s", prefix_tail_exec_summary)
             self._reset_run_summary_counters()
             self._run_summary_seen_activity = False
         self._run_summary_prev_busy = False

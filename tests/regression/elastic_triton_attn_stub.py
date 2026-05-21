@@ -243,6 +243,12 @@ def _make_metadata(
     has_base_seq = (
         torch.tensor([True, False], dtype=torch.bool) if batch_has_base else None
     )
+    prefix_tail_seq = (
+        torch.tensor([True, False], dtype=torch.bool) if batch_has_base else None
+    )
+    base_prefix_pair_count = (
+        torch.tensor([1, 0], dtype=torch.int32) if batch_has_base else None
+    )
     if query_start_loc is None:
         query_start_loc = torch.tensor([0, 1, 2], dtype=torch.int32)
     return module.ElasticTritonAttentionMetadata(
@@ -255,6 +261,8 @@ def _make_metadata(
         slot_mapping=torch.tensor([0, 4], dtype=torch.int64),
         pair_mode_table=pair_mode_table,
         has_base_seq=has_base_seq,
+        prefix_tail_seq=prefix_tail_seq,
+        base_prefix_pair_count=base_prefix_pair_count,
         batch_has_base=batch_has_base,
         seq_threshold_3D=8,
         num_par_softmax_segments=2,
@@ -445,6 +453,83 @@ def test_build_pair_mode_table_tail_shape_and_dtype():
     assert len(pair_mode_table) == 4
 
 
+def test_build_prefix_tail_exec_metadata_single_full_tail():
+    mod = _load_module(
+        "elastic_metadata_test_prefix_tail_single",
+        ROOT / "vllm/v1/attention/elastic_metadata.py",
+    )
+    row = mod.build_prefix_tail_exec_metadata_for_request(
+        num_logical_blocks=20,
+        base_pair_ids_in_req=tuple(range(9)),
+    )
+    assert row is not None
+    assert row.num_visible_pairs == 10
+    assert row.num_base_pairs == 9
+    assert row.num_full_pairs == 1
+    assert row.base_prefix_pair_count == 9
+
+
+def test_build_prefix_tail_exec_metadata_multi_full_tail():
+    mod = _load_module(
+        "elastic_metadata_test_prefix_tail_multi",
+        ROOT / "vllm/v1/attention/elastic_metadata.py",
+    )
+    row = mod.build_prefix_tail_exec_metadata_for_request(
+        num_logical_blocks=20,
+        base_pair_ids_in_req=tuple(range(8)),
+    )
+    assert row is not None
+    assert row.num_visible_pairs == 10
+    assert row.num_base_pairs == 8
+    assert row.num_full_pairs == 2
+    assert row.base_prefix_pair_count == 8
+
+
+def test_build_prefix_tail_exec_metadata_rejects_non_tail_gap():
+    mod = _load_module(
+        "elastic_metadata_test_prefix_tail_gap",
+        ROOT / "vllm/v1/attention/elastic_metadata.py",
+    )
+    row = mod.build_prefix_tail_exec_metadata_for_request(
+        num_logical_blocks=20,
+        base_pair_ids_in_req=(0, 1, 2, 3, 5, 6, 7, 8, 9),
+    )
+    assert row is None
+
+
+def test_build_prefix_tail_exec_metadata_rejects_all_base_and_zero_base():
+    mod = _load_module(
+        "elastic_metadata_test_prefix_tail_extremes",
+        ROOT / "vllm/v1/attention/elastic_metadata.py",
+    )
+    assert (
+        mod.build_prefix_tail_exec_metadata_for_request(
+            num_logical_blocks=20,
+            base_pair_ids_in_req=tuple(range(10)),
+        )
+        is None
+    )
+    assert (
+        mod.build_prefix_tail_exec_metadata_for_request(
+            num_logical_blocks=20,
+            base_pair_ids_in_req=(),
+        )
+        is None
+    )
+
+
+def test_build_prefix_tail_exec_metadata_filters_out_of_range_pairs():
+    mod = _load_module(
+        "elastic_metadata_test_prefix_tail_visible_range",
+        ROOT / "vllm/v1/attention/elastic_metadata.py",
+    )
+    row = mod.build_prefix_tail_exec_metadata_for_request(
+        num_logical_blocks=7,
+        base_pair_ids_in_req=(0, 1, 2, 3, 4, 7),
+    )
+    assert row is None
+
+
 def _parse_summary_fields(summary: str) -> dict[str, str]:
     parts = summary.split()
     fields: dict[str, str] = {}
@@ -571,6 +656,8 @@ def test_kernel_source_has_no_base_dense_or_full_exception_residual_paths():
     assert "base_dense" not in source
     assert "full_exception" not in source
     assert "base_only" not in source
+    assert "prefix_tail_seq_ptr" in source
+    assert "base_prefix_pair_count_ptr" in source
 
 
 def test_kernel_source_has_no_break_or_continue_in_triton_kernels():
@@ -587,6 +674,8 @@ def test_gpu_model_runner_keeps_pair_mode_metadata_without_base_dense_fields():
     assert "base_dense_seq" not in source
     assert "full_exception_count" not in source
     assert "full_exception_pair_ids" not in source
+    assert "prefix_tail_seq_cpu" in source
+    assert "base_prefix_pair_count_cpu" in source
 
 
 def test_base_exec_debug_disabled_by_default(monkeypatch):
@@ -746,6 +835,59 @@ def test_base_exec_debug_full_row_ratio_examples(monkeypatch):
     assert fields["full_row_ratio_step_mean"] == "0.650000"
     assert fields["full_row_ratio_weighted"] == "0.666667"
     assert fields["base_row_ratio_weighted"] == "0.333333"
+
+
+def test_prefix_tail_exec_summary(monkeypatch):
+    monkeypatch.setenv("BASE_EXEC_DEBUG", "1")
+    mod = _load_module(
+        "elastic_metadata_test_prefix_tail_summary",
+        ROOT / "vllm/v1/attention/elastic_metadata.py",
+    )
+    mod.reset_prefix_tail_exec_state_for_test()
+
+    mod.record_prefix_tail_exec_step(
+        prefix_tail_candidate_rows=3,
+        prefix_tail_path_rows=2,
+        prefix_tail_fallback_rows=1,
+        prefix_tail_split_not_aligned_rows=1,
+        prefix_tail_path_row_stats=[
+            mod.PrefixTailExecRowStats(
+                num_visible_pairs=10,
+                num_base_pairs=9,
+                num_full_pairs=1,
+                base_prefix_pair_count=9,
+            ),
+            mod.PrefixTailExecRowStats(
+                num_visible_pairs=10,
+                num_base_pairs=8,
+                num_full_pairs=2,
+                base_prefix_pair_count=8,
+            ),
+        ],
+    )
+
+    summary = mod.format_prefix_tail_exec_summary()
+    assert summary is not None
+    assert summary.startswith("[ElasticKV][PrefixTailExecSummary] ")
+    fields = _parse_summary_fields(summary)
+    assert fields == {
+        "prefix_tail_candidate_rows": "3",
+        "prefix_tail_path_rows": "2",
+        "prefix_tail_fallback_rows": "1",
+        "prefix_tail_base_pairs_sum": "17",
+        "prefix_tail_full_pairs_sum": "3",
+        "prefix_tail_base_ratio_row_mean": "0.850000",
+        "prefix_tail_full_tail_len_mean": "1.500000",
+        "prefix_tail_max_full_tail_len": "2",
+        "rows_prefix_tail_full_len_le_1": "1",
+        "rows_prefix_tail_full_len_le_2": "2",
+        "rows_prefix_tail_full_len_le_4": "2",
+        "rows_prefix_tail_full_len_gt_4": "0",
+        "prefix_tail_split_not_aligned_rows": "1",
+    }
+
+    drained = mod.drain_prefix_tail_exec_summary()
+    assert drained == summary
 
 
 def test_base_reconstruct_bit_pattern_fp16_bf16():
@@ -1105,6 +1247,8 @@ def test_elastic_triton_kernel_mixed_native_base_matches_reference():
         block_table=block_table,
         pair_mode_table=pair_mode_table,
         has_base_seq=has_base_seq,
+        prefix_tail_seq=torch.zeros_like(has_base_seq),
+        base_prefix_pair_count=torch.zeros_like(seq_lens),
         softcap=0.0,
         q_descale=None,
         k_descale=torch.ones((batch, num_heads), device=device, dtype=torch.float32),
@@ -1226,6 +1370,8 @@ def test_elastic_triton_kernel_native_majority_mixed_2d_matches_reference():
         block_table=block_table,
         pair_mode_table=pair_mode_table,
         has_base_seq=has_base_seq,
+        prefix_tail_seq=torch.zeros_like(has_base_seq),
+        base_prefix_pair_count=torch.zeros_like(seq_lens),
         softcap=0.0,
         q_descale=None,
         k_descale=torch.ones((batch, num_heads), device=device, dtype=torch.float32),
@@ -1327,6 +1473,8 @@ def test_elastic_triton_kernel_mixed_native_base_matches_reference_3d():
         block_table=block_table,
         pair_mode_table=pair_mode_table,
         has_base_seq=has_base_seq,
+        prefix_tail_seq=torch.zeros_like(has_base_seq),
+        base_prefix_pair_count=torch.zeros_like(seq_lens),
         softcap=0.0,
         q_descale=None,
         k_descale=torch.ones((batch, num_heads), device=device, dtype=torch.float32),
@@ -1423,6 +1571,8 @@ def test_elastic_triton_kernel_non_decode_base_matches_reference():
         block_table=block_table,
         pair_mode_table=pair_mode_table,
         has_base_seq=has_base_seq,
+        prefix_tail_seq=torch.zeros_like(has_base_seq),
+        base_prefix_pair_count=torch.zeros_like(seq_lens),
         softcap=0.0,
         q_descale=None,
         k_descale=torch.ones((2, num_heads), device=device, dtype=torch.float32),
