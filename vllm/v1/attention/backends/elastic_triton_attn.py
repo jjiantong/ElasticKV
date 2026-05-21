@@ -591,7 +591,6 @@ class ElasticTritonAttentionImpl(AttentionImpl):
         pair_mode_table = attn_metadata.pair_mode_table
         has_base_seq = attn_metadata.has_base_seq
         prefix_tail_seq = attn_metadata.prefix_tail_seq
-        base_prefix_pair_count = attn_metadata.base_prefix_pair_count
 
         seq_threshold_3D = attn_metadata.seq_threshold_3D
         num_par_softmax_segments = attn_metadata.num_par_softmax_segments
@@ -604,8 +603,6 @@ class ElasticTritonAttentionImpl(AttentionImpl):
 
         if prefix_tail_seq is None:
             prefix_tail_seq = torch.zeros_like(seqused_k, dtype=torch.bool)
-        if base_prefix_pair_count is None:
-            base_prefix_pair_count = torch.zeros_like(seqused_k, dtype=torch.int32)
 
         if not attn_metadata.batch_has_base:
             _bump_debug_counter("elastic_triton_fast_path_calls")
@@ -719,7 +716,6 @@ class ElasticTritonAttentionImpl(AttentionImpl):
                     pair_mode_table=pair_mode_table,
                     has_base_seq=has_base_seq,
                     prefix_tail_seq=prefix_tail_seq,
-                    base_prefix_pair_count=base_prefix_pair_count,
                     softcap=self.logits_soft_cap,
                     q_descale=None,  # Not supported
                     k_descale=layer._k_scale.expand(descale_shape),

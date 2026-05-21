@@ -69,18 +69,14 @@ _base_exec_debug_cumulative_stats = BaseExecDebugCumulativeStats()
 
 @dataclass
 class PrefixTailExecCumulativeStats:
-    prefix_tail_candidate_rows: int = 0
-    prefix_tail_path_rows: int = 0
-    prefix_tail_fallback_rows: int = 0
-    prefix_tail_base_pairs_sum: int = 0
-    prefix_tail_full_pairs_sum: int = 0
-    prefix_tail_base_ratio_row_sum: float = 0.0
-    prefix_tail_split_not_aligned_rows: int = 0
-    prefix_tail_max_full_tail_len: int = 0
-    rows_prefix_tail_full_len_le_1: int = 0
-    rows_prefix_tail_full_len_le_2: int = 0
-    rows_prefix_tail_full_len_le_4: int = 0
-    rows_prefix_tail_full_len_gt_4: int = 0
+    single_tail_candidate_rows: int = 0
+    single_tail_path_rows: int = 0
+    single_tail_fallback_rows: int = 0
+    single_tail_base_pairs_sum: int = 0
+    single_tail_full_pairs_sum: int = 0
+    single_tail_split_not_aligned_rows: int = 0
+    multi_tail_rows_fallback: int = 0
+    all_base_rows_fallback: int = 0
 
 
 _prefix_tail_exec_cumulative_stats = PrefixTailExecCumulativeStats()
@@ -103,6 +99,17 @@ class PrefixTailExecRowStats:
     num_base_pairs: int
     num_full_pairs: int
     base_prefix_pair_count: int
+
+
+@dataclass(frozen=True)
+class PrefixTailExecCandidateStats:
+    num_visible_pairs: int
+    num_base_pairs: int
+    num_full_pairs: int
+    base_prefix_pair_count: int
+    is_single_tail: bool
+    is_multi_tail: bool
+    is_all_base: bool
 
 
 def compute_base_exec_debug_row_stats(
@@ -174,11 +181,11 @@ def compute_base_exec_debug_row_pattern_stats(
     )
 
 
-def build_prefix_tail_exec_metadata_for_request(
+def compute_prefix_tail_exec_candidate_stats(
     *,
     num_logical_blocks: int,
     base_pair_ids_in_req: Sequence[int],
-) -> PrefixTailExecRowStats | None:
+) -> PrefixTailExecCandidateStats | None:
     num_visible_pairs = (num_logical_blocks + 1) // 2
     if num_visible_pairs <= 0:
         return None
@@ -196,14 +203,37 @@ def build_prefix_tail_exec_metadata_for_request(
         expected += 1
 
     base_prefix_pair_count = expected
-    if base_prefix_pair_count <= 0 or base_prefix_pair_count >= num_visible_pairs:
+    if base_prefix_pair_count <= 0:
+        return None
+    num_full_pairs = num_visible_pairs - base_prefix_pair_count
+    return PrefixTailExecCandidateStats(
+        num_visible_pairs=num_visible_pairs,
+        num_base_pairs=base_prefix_pair_count,
+        num_full_pairs=num_full_pairs,
+        base_prefix_pair_count=base_prefix_pair_count,
+        is_single_tail=(num_visible_pairs >= 2 and num_full_pairs == 1),
+        is_multi_tail=num_full_pairs > 1,
+        is_all_base=num_full_pairs == 0,
+    )
+
+
+def build_prefix_tail_exec_metadata_for_request(
+    *,
+    num_logical_blocks: int,
+    base_pair_ids_in_req: Sequence[int],
+) -> PrefixTailExecRowStats | None:
+    candidate = compute_prefix_tail_exec_candidate_stats(
+        num_logical_blocks=num_logical_blocks,
+        base_pair_ids_in_req=base_pair_ids_in_req,
+    )
+    if candidate is None or not candidate.is_single_tail:
         return None
 
     return PrefixTailExecRowStats(
-        num_visible_pairs=num_visible_pairs,
-        num_base_pairs=base_prefix_pair_count,
-        num_full_pairs=num_visible_pairs - base_prefix_pair_count,
-        base_prefix_pair_count=base_prefix_pair_count,
+        num_visible_pairs=candidate.num_visible_pairs,
+        num_base_pairs=candidate.num_base_pairs,
+        num_full_pairs=candidate.num_full_pairs,
+        base_prefix_pair_count=candidate.base_prefix_pair_count,
     )
 
 
@@ -444,42 +474,36 @@ def reset_base_exec_debug_state_for_test() -> None:
 
 def record_prefix_tail_exec_step(
     *,
-    prefix_tail_candidate_rows: int,
-    prefix_tail_path_rows: int,
-    prefix_tail_fallback_rows: int,
-    prefix_tail_split_not_aligned_rows: int,
-    prefix_tail_path_row_stats: Sequence[PrefixTailExecRowStats],
+    single_tail_candidate_rows: int,
+    single_tail_path_rows: int,
+    single_tail_fallback_rows: int,
+    single_tail_split_not_aligned_rows: int,
+    multi_tail_rows_fallback: int,
+    all_base_rows_fallback: int,
+    single_tail_path_row_stats: Sequence[PrefixTailExecRowStats],
 ) -> None:
     if not _BASE_EXEC_DEBUG_ENABLED:
         return
 
     global _prefix_tail_exec_cumulative_stats
     stats = _prefix_tail_exec_cumulative_stats
-    stats.prefix_tail_candidate_rows += prefix_tail_candidate_rows
-    stats.prefix_tail_path_rows += prefix_tail_path_rows
-    stats.prefix_tail_fallback_rows += prefix_tail_fallback_rows
-    stats.prefix_tail_split_not_aligned_rows += prefix_tail_split_not_aligned_rows
+    stats.single_tail_candidate_rows += single_tail_candidate_rows
+    stats.single_tail_path_rows += single_tail_path_rows
+    stats.single_tail_fallback_rows += single_tail_fallback_rows
+    stats.single_tail_split_not_aligned_rows += (
+        single_tail_split_not_aligned_rows
+    )
+    stats.multi_tail_rows_fallback += multi_tail_rows_fallback
+    stats.all_base_rows_fallback += all_base_rows_fallback
 
-    for row_stats in prefix_tail_path_row_stats:
+    for row_stats in single_tail_path_row_stats:
         num_visible_pairs = row_stats.num_visible_pairs
         num_base_pairs = row_stats.num_base_pairs
         num_full_pairs = row_stats.num_full_pairs
         if num_visible_pairs <= 0:
             continue
-        stats.prefix_tail_base_pairs_sum += num_base_pairs
-        stats.prefix_tail_full_pairs_sum += num_full_pairs
-        stats.prefix_tail_base_ratio_row_sum += num_base_pairs / num_visible_pairs
-        stats.prefix_tail_max_full_tail_len = max(
-            stats.prefix_tail_max_full_tail_len, num_full_pairs
-        )
-        if num_full_pairs <= 1:
-            stats.rows_prefix_tail_full_len_le_1 += 1
-        if num_full_pairs <= 2:
-            stats.rows_prefix_tail_full_len_le_2 += 1
-        if num_full_pairs <= 4:
-            stats.rows_prefix_tail_full_len_le_4 += 1
-        if num_full_pairs > 4:
-            stats.rows_prefix_tail_full_len_gt_4 += 1
+        stats.single_tail_base_pairs_sum += num_base_pairs
+        stats.single_tail_full_pairs_sum += num_full_pairs
 
 
 def format_prefix_tail_exec_summary() -> str | None:
@@ -487,45 +511,25 @@ def format_prefix_tail_exec_summary() -> str | None:
         return None
 
     stats = _prefix_tail_exec_cumulative_stats
-    base_ratio_row_mean = (
-        stats.prefix_tail_base_ratio_row_sum / stats.prefix_tail_path_rows
-        if stats.prefix_tail_path_rows > 0
-        else 0.0
-    )
-    full_tail_len_mean = (
-        stats.prefix_tail_full_pairs_sum / stats.prefix_tail_path_rows
-        if stats.prefix_tail_path_rows > 0
-        else 0.0
-    )
     return (
         "[ElasticKV][PrefixTailExecSummary] "
-        "prefix_tail_candidate_rows=%d "
-        "prefix_tail_path_rows=%d "
-        "prefix_tail_fallback_rows=%d "
-        "prefix_tail_base_pairs_sum=%d "
-        "prefix_tail_full_pairs_sum=%d "
-        "prefix_tail_base_ratio_row_mean=%.6f "
-        "prefix_tail_full_tail_len_mean=%.6f "
-        "prefix_tail_max_full_tail_len=%d "
-        "rows_prefix_tail_full_len_le_1=%d "
-        "rows_prefix_tail_full_len_le_2=%d "
-        "rows_prefix_tail_full_len_le_4=%d "
-        "rows_prefix_tail_full_len_gt_4=%d "
-        "prefix_tail_split_not_aligned_rows=%d"
+        "single_tail_candidate_rows=%d "
+        "single_tail_path_rows=%d "
+        "single_tail_fallback_rows=%d "
+        "single_tail_base_pairs_sum=%d "
+        "single_tail_full_pairs_sum=%d "
+        "single_tail_split_not_aligned_rows=%d "
+        "multi_tail_rows_fallback=%d "
+        "all_base_rows_fallback=%d"
     ) % (
-        stats.prefix_tail_candidate_rows,
-        stats.prefix_tail_path_rows,
-        stats.prefix_tail_fallback_rows,
-        stats.prefix_tail_base_pairs_sum,
-        stats.prefix_tail_full_pairs_sum,
-        base_ratio_row_mean,
-        full_tail_len_mean,
-        stats.prefix_tail_max_full_tail_len,
-        stats.rows_prefix_tail_full_len_le_1,
-        stats.rows_prefix_tail_full_len_le_2,
-        stats.rows_prefix_tail_full_len_le_4,
-        stats.rows_prefix_tail_full_len_gt_4,
-        stats.prefix_tail_split_not_aligned_rows,
+        stats.single_tail_candidate_rows,
+        stats.single_tail_path_rows,
+        stats.single_tail_fallback_rows,
+        stats.single_tail_base_pairs_sum,
+        stats.single_tail_full_pairs_sum,
+        stats.single_tail_split_not_aligned_rows,
+        stats.multi_tail_rows_fallback,
+        stats.all_base_rows_fallback,
     )
 
 

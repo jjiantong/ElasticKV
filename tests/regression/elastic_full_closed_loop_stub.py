@@ -2451,16 +2451,18 @@ def test_run_summary_logs_base_exec_summary_when_enabled(monkeypatch):
         ],
     )
     elastic_metadata_mod.record_prefix_tail_exec_step(
-        prefix_tail_candidate_rows=1,
-        prefix_tail_path_rows=1,
-        prefix_tail_fallback_rows=0,
-        prefix_tail_split_not_aligned_rows=0,
-        prefix_tail_path_row_stats=[
+        single_tail_candidate_rows=1,
+        single_tail_path_rows=1,
+        single_tail_fallback_rows=0,
+        single_tail_split_not_aligned_rows=0,
+        multi_tail_rows_fallback=0,
+        all_base_rows_fallback=0,
+        single_tail_path_row_stats=[
             elastic_metadata_mod.PrefixTailExecRowStats(
                 num_visible_pairs=4,
-                num_base_pairs=2,
-                num_full_pairs=2,
-                base_prefix_pair_count=2,
+                num_base_pairs=3,
+                num_full_pairs=1,
+                base_prefix_pair_count=3,
             )
         ],
     )

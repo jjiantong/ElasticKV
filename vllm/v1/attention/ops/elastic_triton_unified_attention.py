@@ -67,7 +67,6 @@ def kernel_unified_attention_2d(
     pair_mode_table_ptr,  # [num_seqs, max_num_pairs_per_seq]
     has_base_seq_ptr,  # [num_seqs]
     prefix_tail_seq_ptr,  # [num_seqs]
-    base_prefix_pair_count_ptr,  # [num_seqs]
     seq_lens_ptr,  # [num_seqs]
     alibi_slopes_ptr,  # [num_query_heads]
     qq_bias_ptr,  # [num_query_tokens, num_query_tokens]
@@ -382,15 +381,18 @@ def kernel_unified_attention_2d(
         token_head_span = num_kv_heads * HEAD_SIZE
         base_block_bytes = BLOCK_SIZE * token_head_span
         base_head_linear_offset = kv_head_idx * HEAD_SIZE
-        seq_prefix_tail = tl.load(prefix_tail_seq_ptr + seq_idx).to(tl.int1)
-        split_pair = tl.load(base_prefix_pair_count_ptr + seq_idx).to(tl.int32)
         num_logical_blocks = cdiv_fn(seq_len, BLOCK_SIZE)
         num_visible_pairs = cdiv_fn(num_logical_blocks, 2)
+        seq_prefix_tail = tl.load(prefix_tail_seq_ptr + seq_idx).to(tl.int1)
+        split_pair = num_visible_pairs - 1
         split_token = split_pair * (2 * BLOCK_SIZE)
+        full_tail_token_len = max_seq_prefix_len - split_token
         prefix_tail_safe = (
             (split_pair > 0)
-            & (split_pair < num_visible_pairs)
+            & (split_pair == (num_visible_pairs - 1))
             & ((split_token % TILE_SIZE) == 0)
+            & (full_tail_token_len > 0)
+            & (full_tail_token_len <= 2 * BLOCK_SIZE)
         )
 
         if seq_prefix_tail != 0:
@@ -540,8 +542,10 @@ def kernel_unified_attention_2d(
 
                     acc += tl.dot(P.to(V.dtype), V)
 
+                full_tail_tile_end = split_tile + cdiv_fn(full_tail_token_len, TILE_SIZE)
                 full_tile_start = tl.maximum(tile_start, split_tile)
-                for j in range(full_tile_start, tile_end):
+                full_tile_stop = tl.minimum(tile_end, full_tail_tile_end)
+                for j in range(full_tile_start, full_tile_stop):
                     seq_offset = j * TILE_SIZE + offs_t
                     tile_mask = seq_offset < max_seq_prefix_len
                     token_in_block = seq_offset % BLOCK_SIZE
@@ -931,7 +935,6 @@ def kernel_unified_attention_3d(
     pair_mode_table_ptr,  # [num_seqs, max_num_pairs_per_seq]
     has_base_seq_ptr,  # [num_seqs]
     prefix_tail_seq_ptr,  # [num_seqs]
-    base_prefix_pair_count_ptr,  # [num_seqs]
     seq_lens_ptr,  # [num_seqs]
     alibi_slopes_ptr,  # [num_query_heads]
     qq_bias_ptr,  # [num_query_tokens, num_query_tokens]
@@ -1246,15 +1249,18 @@ def kernel_unified_attention_3d(
         token_head_span = num_kv_heads * HEAD_SIZE
         base_block_bytes = BLOCK_SIZE * token_head_span
         base_head_linear_offset = kv_head_idx * HEAD_SIZE
-        seq_prefix_tail = tl.load(prefix_tail_seq_ptr + seq_idx).to(tl.int1)
         num_logical_blocks = cdiv_fn(seq_len, BLOCK_SIZE)
         num_visible_pairs = cdiv_fn(num_logical_blocks, 2)
-        split_pair = tl.load(base_prefix_pair_count_ptr + seq_idx).to(tl.int32)
+        seq_prefix_tail = tl.load(prefix_tail_seq_ptr + seq_idx).to(tl.int1)
+        split_pair = num_visible_pairs - 1
         split_token = split_pair * (2 * BLOCK_SIZE)
+        full_tail_token_len = max_seq_prefix_len - split_token
         prefix_tail_safe = (
             (split_pair > 0)
-            & (split_pair < num_visible_pairs)
+            & (split_pair == (num_visible_pairs - 1))
             & ((split_token % TILE_SIZE) == 0)
+            & (full_tail_token_len > 0)
+            & (full_tail_token_len <= 2 * BLOCK_SIZE)
         )
         if seq_prefix_tail != 0 and prefix_tail_safe:
             split_tile = split_token // TILE_SIZE
@@ -1397,8 +1403,10 @@ def kernel_unified_attention_3d(
 
                 acc += tl.dot(P.to(V.dtype), V)
 
+            full_tail_tile_end = split_tile + cdiv_fn(full_tail_token_len, TILE_SIZE)
             full_tile_start = tl.maximum(tile_loop_start, split_tile)
-            for j in range(full_tile_start, tile_loop_end):
+            full_tile_stop = tl.minimum(tile_loop_end, full_tail_tile_end)
+            for j in range(full_tile_start, full_tile_stop):
                 seq_offset = j * TILE_SIZE + offs_t
                 tile_mask = seq_offset < max_seq_prefix_len
                 token_in_block = seq_offset % BLOCK_SIZE
@@ -1902,7 +1910,6 @@ def elastic_unified_attention(
     pair_mode_table,
     has_base_seq,
     prefix_tail_seq,
-    base_prefix_pair_count,
     softcap,
     q_descale,
     k_descale,
@@ -1926,7 +1933,6 @@ def elastic_unified_attention(
     assert pair_mode_table is not None
     assert has_base_seq is not None
     assert prefix_tail_seq is not None
-    assert base_prefix_pair_count is not None
     if k.dtype not in (torch.float16, torch.bfloat16):
         raise NotImplementedError(
             "elastic_unified_attention only supports fp16/bf16 KV caches"
@@ -2020,7 +2026,6 @@ def elastic_unified_attention(
             pair_mode_table_ptr=pair_mode_table,
             has_base_seq_ptr=has_base_seq,
             prefix_tail_seq_ptr=prefix_tail_seq,
-            base_prefix_pair_count_ptr=base_prefix_pair_count,
             seq_lens_ptr=seqused_k,
             alibi_slopes_ptr=alibi_slopes,
             qq_bias_ptr=qq_bias,
@@ -2086,7 +2091,6 @@ def elastic_unified_attention(
             pair_mode_table_ptr=pair_mode_table,
             has_base_seq_ptr=has_base_seq,
             prefix_tail_seq_ptr=prefix_tail_seq,
-            base_prefix_pair_count_ptr=base_prefix_pair_count,
             seq_lens_ptr=seqused_k,
             alibi_slopes_ptr=alibi_slopes,
             qq_bias_ptr=qq_bias,

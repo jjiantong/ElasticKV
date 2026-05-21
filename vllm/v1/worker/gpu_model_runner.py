@@ -103,6 +103,7 @@ from vllm.v1.attention.elastic_metadata import (
     compute_base_exec_debug_row_pattern_stats,
     build_prefix_tail_exec_metadata_for_request,
     build_pair_mode_table_for_request,
+    compute_prefix_tail_exec_candidate_stats,
     compute_base_exec_debug_row_stats,
     record_base_exec_debug_step,
     record_prefix_tail_exec_step,
@@ -1894,6 +1895,8 @@ class GPUModelRunner(
             prefix_tail_fallback_rows_this_step = 0
             prefix_tail_split_not_aligned_rows_this_step = 0
             prefix_tail_path_row_stats = []
+            multi_tail_rows_fallback_this_step = 0
+            all_base_rows_fallback_this_step = 0
 
             for req_idx, req_id in enumerate(scheduled_req_ids):
                 assert req_id is not None
@@ -1934,10 +1937,21 @@ class GPUModelRunner(
                             )
                             if pattern_stats is not None:
                                 base_row_stats.append(pattern_stats)
+                    prefix_tail_candidate_stats = (
+                        compute_prefix_tail_exec_candidate_stats(
+                            num_logical_blocks=num_logical_blocks,
+                            base_pair_ids_in_req=elastic_metadata.base_pair_ids_in_req,
+                        )
+                    )
                     prefix_tail_row_stats = build_prefix_tail_exec_metadata_for_request(
                         num_logical_blocks=num_logical_blocks,
                         base_pair_ids_in_req=elastic_metadata.base_pair_ids_in_req,
                     )
+                    if prefix_tail_candidate_stats is not None:
+                        if prefix_tail_candidate_stats.is_multi_tail:
+                            multi_tail_rows_fallback_this_step += 1
+                        if prefix_tail_candidate_stats.is_all_base:
+                            all_base_rows_fallback_this_step += 1
                     if prefix_tail_row_stats is not None:
                         prefix_tail_candidate_rows_this_step += 1
                         split_token = (
@@ -2007,13 +2021,15 @@ class GPUModelRunner(
                 base_row_stats=base_row_stats,
             )
             record_prefix_tail_exec_step(
-                prefix_tail_candidate_rows=prefix_tail_candidate_rows_this_step,
-                prefix_tail_path_rows=prefix_tail_path_rows_this_step,
-                prefix_tail_fallback_rows=prefix_tail_fallback_rows_this_step,
-                prefix_tail_split_not_aligned_rows=(
+                single_tail_candidate_rows=prefix_tail_candidate_rows_this_step,
+                single_tail_path_rows=prefix_tail_path_rows_this_step,
+                single_tail_fallback_rows=prefix_tail_fallback_rows_this_step,
+                single_tail_split_not_aligned_rows=(
                     prefix_tail_split_not_aligned_rows_this_step
                 ),
-                prefix_tail_path_row_stats=prefix_tail_path_row_stats,
+                multi_tail_rows_fallback=multi_tail_rows_fallback_this_step,
+                all_base_rows_fallback=all_base_rows_fallback_this_step,
+                single_tail_path_row_stats=prefix_tail_path_row_stats,
             )
 
         if self.model_config.enable_return_routed_experts:
