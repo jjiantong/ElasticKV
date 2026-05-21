@@ -96,6 +96,14 @@ class ActiveKVConnector(KVConnector):
             output.elastic_restore_completed_events = (
                 self.kv_connector.get_elastic_restore_events()
             )
+        if (
+            hasattr(self.kv_connector, "backup_restore_debug_enabled")
+            and self.kv_connector.backup_restore_debug_enabled()
+            and hasattr(self.kv_connector, "get_transfer_debug_snapshot")
+        ):
+            output.elastic_restore_debug_snapshot = (
+                self.kv_connector.get_transfer_debug_snapshot()
+            )
         self.kv_connector.clear_connector_metadata()
         return output
 

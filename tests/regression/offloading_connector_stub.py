@@ -391,7 +391,10 @@ class _FakeMediumSpec:
         return "fake"
 
 
-def test_start_kv_transfers_prioritizes_restore_before_deferred_store():
+def test_start_kv_transfers_prioritizes_restore_before_deferred_store(
+    monkeypatch,
+):
+    monkeypatch.setenv("BACKUP_RESTORE_DEBUG", "1")
     module = _install_offloading_connector_stubs()
     worker = module.OffloadingConnectorWorker(_make_spec(manager=None))
 
@@ -432,8 +435,9 @@ def test_start_kv_transfers_prioritizes_restore_before_deferred_store():
     load_job_id, load_job_spec = submitted[1]
     store_job_id, store_job_spec = submitted[2]
 
-    assert worker._jobs[restore_job_id].elastic_restore_target == restore_target
+    assert worker._jobs[restore_job_id].elastic_restore_targets == (restore_target,)
     assert restore_spec[0].block_ids == [11, 12]
+    assert restore_spec[0].block_sub_indices == [0, 1]
     assert restore_spec[1].block_ids == [101, 102]
     assert worker._jobs[load_job_id].req_id == "req-load"
     assert load_job_spec == load_spec
@@ -444,4 +448,289 @@ def test_start_kv_transfers_prioritizes_restore_before_deferred_store():
         "deferred_store_submitted_before_restore_count": 0,
         "restore_prioritized_steps": 1,
         "deferred_store_limited_steps": 0,
+        "elastic_restore_tasks_total": 1,
+        "elastic_restore_jobs_submitted": 1,
+        "elastic_restore_blocks_submitted": 2,
+        "elastic_restore_avg_blocks_per_job": 2.0,
+        "elastic_restore_max_blocks_per_job": 2,
+        "elastic_restore_completion_events_total": 0,
+        "elastic_restore_batched_jobs_completed": 0,
+        "elastic_restore_batched_jobs_failed": 0,
+    }
+
+
+def test_start_kv_transfers_batches_multiple_restore_pairs_into_one_job(
+    monkeypatch,
+):
+    monkeypatch.setenv("BACKUP_RESTORE_DEBUG", "1")
+    module = _install_offloading_connector_stubs()
+    worker = module.OffloadingConnectorWorker(_make_spec(manager=None))
+
+    restore_targets = [
+        module.ElasticKVRestoreTarget(
+            request_id="req-a",
+            pair_id=1,
+            pair_id_in_req=0,
+            pair_cpu_block_id1=10,
+            pair_cpu_block_sub_index1=0,
+            pair_cpu_block_id2=11,
+            pair_cpu_block_sub_index2=1,
+            target_gpu_block_id1=100,
+            target_gpu_block_id2=101,
+        ),
+        module.ElasticKVRestoreTarget(
+            request_id="req-b",
+            pair_id=2,
+            pair_id_in_req=1,
+            pair_cpu_block_id1=20,
+            pair_cpu_block_sub_index1=0,
+            pair_cpu_block_id2=21,
+            pair_cpu_block_sub_index2=1,
+            target_gpu_block_id1=200,
+            target_gpu_block_id2=201,
+        ),
+    ]
+
+    worker.start_kv_transfers(
+        module.OffloadingConnectorMetadata(
+            reqs_to_load={},
+            reqs_to_store={},
+            elastic_backup_targets={},
+            elastic_restore_tasks=restore_targets,
+        )
+    )
+
+    submitted = worker.worker.submissions
+    assert len(submitted) == 1
+    restore_job_id, restore_spec = submitted[0]
+    assert worker._jobs[restore_job_id].elastic_restore_targets == tuple(
+        restore_targets
+    )
+    assert restore_spec[0].block_ids == [10, 11, 20, 21]
+    assert restore_spec[0].block_sub_indices == [0, 1, 0, 1]
+    assert restore_spec[1].block_ids == [100, 101, 200, 201]
+    assert worker.get_transfer_debug_snapshot() == {
+        "deferred_store_submitted_before_restore_count": 0,
+        "restore_prioritized_steps": 0,
+        "deferred_store_limited_steps": 0,
+        "elastic_restore_tasks_total": 2,
+        "elastic_restore_jobs_submitted": 1,
+        "elastic_restore_blocks_submitted": 4,
+        "elastic_restore_avg_blocks_per_job": 4.0,
+        "elastic_restore_max_blocks_per_job": 4,
+        "elastic_restore_completion_events_total": 0,
+        "elastic_restore_batched_jobs_completed": 0,
+        "elastic_restore_batched_jobs_failed": 0,
+    }
+
+
+def test_start_kv_transfers_chunks_large_restore_batches(monkeypatch):
+    monkeypatch.setenv("BACKUP_RESTORE_DEBUG", "1")
+    module = _install_offloading_connector_stubs()
+    worker = module.OffloadingConnectorWorker(_make_spec(manager=None))
+    worker.MAX_RESTORE_BLOCKS_PER_JOB = 4
+
+    restore_targets = [
+        module.ElasticKVRestoreTarget(
+            request_id=f"req-{idx}",
+            pair_id=idx,
+            pair_id_in_req=idx,
+            pair_cpu_block_id1=idx * 10,
+            pair_cpu_block_sub_index1=0,
+            pair_cpu_block_id2=idx * 10 + 1,
+            pair_cpu_block_sub_index2=1,
+            target_gpu_block_id1=idx * 100,
+            target_gpu_block_id2=idx * 100 + 1,
+        )
+        for idx in range(3)
+    ]
+
+    worker.start_kv_transfers(
+        module.OffloadingConnectorMetadata(
+            reqs_to_load={},
+            reqs_to_store={},
+            elastic_backup_targets={},
+            elastic_restore_tasks=restore_targets,
+        )
+    )
+
+    submitted = worker.worker.submissions
+    assert len(submitted) == 2
+    assert submitted[0][1][0].block_ids == [0, 1, 10, 11]
+    assert submitted[0][1][1].block_ids == [0, 1, 100, 101]
+    assert submitted[1][1][0].block_ids == [20, 21]
+    assert submitted[1][1][1].block_ids == [200, 201]
+    assert worker.get_transfer_debug_snapshot() == {
+        "deferred_store_submitted_before_restore_count": 0,
+        "restore_prioritized_steps": 0,
+        "deferred_store_limited_steps": 0,
+        "elastic_restore_tasks_total": 3,
+        "elastic_restore_jobs_submitted": 2,
+        "elastic_restore_blocks_submitted": 6,
+        "elastic_restore_avg_blocks_per_job": 3.0,
+        "elastic_restore_max_blocks_per_job": 4,
+        "elastic_restore_completion_events_total": 0,
+        "elastic_restore_batched_jobs_completed": 0,
+        "elastic_restore_batched_jobs_failed": 0,
+    }
+
+
+def test_get_finished_fanouts_batched_restore_completion_events(monkeypatch):
+    monkeypatch.setenv("BACKUP_RESTORE_DEBUG", "1")
+    module = _install_offloading_connector_stubs()
+    worker = module.OffloadingConnectorWorker(_make_spec(manager=None))
+
+    restore_targets = [
+        module.ElasticKVRestoreTarget(
+            request_id="req-a",
+            pair_id=1,
+            pair_id_in_req=0,
+            pair_cpu_block_id1=10,
+            pair_cpu_block_sub_index1=0,
+            pair_cpu_block_id2=11,
+            pair_cpu_block_sub_index2=1,
+            target_gpu_block_id1=100,
+            target_gpu_block_id2=101,
+        ),
+        module.ElasticKVRestoreTarget(
+            request_id="req-b",
+            pair_id=2,
+            pair_id_in_req=1,
+            pair_cpu_block_id1=20,
+            pair_cpu_block_sub_index1=0,
+            pair_cpu_block_id2=21,
+            pair_cpu_block_sub_index2=1,
+            target_gpu_block_id1=200,
+            target_gpu_block_id2=201,
+        ),
+    ]
+
+    worker.start_kv_transfers(
+        module.OffloadingConnectorMetadata(
+            reqs_to_load={},
+            reqs_to_store={},
+            elastic_backup_targets={},
+            elastic_restore_tasks=restore_targets,
+        )
+    )
+
+    restore_job_id, _ = worker.worker.submissions[0]
+    worker.worker.get_finished = lambda: [(restore_job_id, True)]
+
+    finished_sending, finished_recving = worker.get_finished(set())
+    events = worker.get_elastic_restore_events()
+
+    assert finished_sending == set()
+    assert finished_recving == set()
+    assert [
+        (event.request_id, event.pair_id, event.success, event.error_message)
+        for event in events
+    ] == [
+        ("req-a", 1, True, None),
+        ("req-b", 2, True, None),
+    ]
+    assert worker.get_transfer_debug_snapshot() == {
+        "deferred_store_submitted_before_restore_count": 0,
+        "restore_prioritized_steps": 0,
+        "deferred_store_limited_steps": 0,
+        "elastic_restore_tasks_total": 2,
+        "elastic_restore_jobs_submitted": 1,
+        "elastic_restore_blocks_submitted": 4,
+        "elastic_restore_avg_blocks_per_job": 4.0,
+        "elastic_restore_max_blocks_per_job": 4,
+        "elastic_restore_completion_events_total": 2,
+        "elastic_restore_batched_jobs_completed": 1,
+        "elastic_restore_batched_jobs_failed": 0,
+    }
+
+
+def test_restore_debug_counters_are_disabled_by_default(monkeypatch):
+    monkeypatch.delenv("BACKUP_RESTORE_DEBUG", raising=False)
+    module = _install_offloading_connector_stubs()
+    worker = module.OffloadingConnectorWorker(_make_spec(manager=None))
+
+    restore_target = module.ElasticKVRestoreTarget(
+        request_id="req-a",
+        pair_id=1,
+        pair_id_in_req=0,
+        pair_cpu_block_id1=10,
+        pair_cpu_block_sub_index1=0,
+        pair_cpu_block_id2=11,
+        pair_cpu_block_sub_index2=1,
+        target_gpu_block_id1=100,
+        target_gpu_block_id2=101,
+    )
+
+    worker.start_kv_transfers(
+        module.OffloadingConnectorMetadata(
+            reqs_to_load={},
+            reqs_to_store={},
+            elastic_backup_targets={},
+            elastic_restore_tasks=[restore_target],
+        )
+    )
+    restore_job_id, _ = worker.worker.submissions[0]
+    worker.worker.get_finished = lambda: [(restore_job_id, True)]
+    worker.get_finished(set())
+
+    assert worker.backup_restore_debug_enabled() is False
+    assert worker.get_transfer_debug_snapshot() is None
+    assert worker._elastic_restore_tasks_total == 0
+    assert worker._elastic_restore_jobs_submitted == 0
+    assert worker._elastic_restore_blocks_submitted == 0
+    assert worker._elastic_restore_max_blocks_per_job == 0
+    assert worker._elastic_restore_completion_events_total == 0
+    assert worker._elastic_restore_batched_jobs_completed == 0
+    assert worker._elastic_restore_batched_jobs_failed == 0
+
+
+def test_restore_debug_counters_track_submit_failures_when_enabled(monkeypatch):
+    monkeypatch.setenv("BACKUP_RESTORE_DEBUG", "1")
+    module = _install_offloading_connector_stubs()
+    worker = module.OffloadingConnectorWorker(_make_spec(manager=None))
+    worker.worker.transfer_async = lambda job_id, spec: False
+
+    restore_target = module.ElasticKVRestoreTarget(
+        request_id="req-a",
+        pair_id=1,
+        pair_id_in_req=0,
+        pair_cpu_block_id1=10,
+        pair_cpu_block_sub_index1=0,
+        pair_cpu_block_id2=11,
+        pair_cpu_block_sub_index2=1,
+        target_gpu_block_id1=100,
+        target_gpu_block_id2=101,
+    )
+
+    worker.start_kv_transfers(
+        module.OffloadingConnectorMetadata(
+            reqs_to_load={},
+            reqs_to_store={},
+            elastic_backup_targets={},
+            elastic_restore_tasks=[restore_target],
+        )
+    )
+
+    assert worker.get_elastic_restore_events() == [
+        module.ElasticKVRestoreCompletedEvent(
+            request_id="req-a",
+            pair_id=1,
+            target_gpu_block_id1=100,
+            target_gpu_block_id2=101,
+            success=False,
+            error_message="restore_transfer_submit_failed",
+        )
+    ]
+    assert worker.get_transfer_debug_snapshot() == {
+        "deferred_store_submitted_before_restore_count": 0,
+        "restore_prioritized_steps": 0,
+        "deferred_store_limited_steps": 0,
+        "elastic_restore_tasks_total": 1,
+        "elastic_restore_jobs_submitted": 0,
+        "elastic_restore_blocks_submitted": 0,
+        "elastic_restore_avg_blocks_per_job": 0.0,
+        "elastic_restore_max_blocks_per_job": 0,
+        "elastic_restore_completion_events_total": 1,
+        "elastic_restore_batched_jobs_completed": 0,
+        "elastic_restore_batched_jobs_failed": 1,
     }

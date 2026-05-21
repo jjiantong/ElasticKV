@@ -2942,6 +2942,11 @@ class Scheduler(SchedulerInterface):
             schedule the request during the next step.
         """
 
+        if kv_connector_output.elastic_restore_debug_snapshot:
+            self.kv_cache_manager.observe_restore_worker_debug_snapshot(
+                kv_connector_output.elastic_restore_debug_snapshot
+            )
+
         if kv_connector_output.elastic_transition_completed_events:
             self.kv_cache_manager.apply_elastic_transition_events(
                 kv_connector_output.elastic_transition_completed_events

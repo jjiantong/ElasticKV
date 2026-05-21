@@ -313,7 +313,52 @@ class KVCacheManager:
             self.restore_skipped_no_gpu_blocks = 0
         if not hasattr(self, "restore_old_base_blocks_freed"):
             self.restore_old_base_blocks_freed = 0
+        if not hasattr(self, "_restore_worker_debug_snapshot"):
+            self._restore_worker_debug_snapshot = {
+                "elastic_restore_tasks_total": 0,
+                "elastic_restore_jobs_submitted": 0,
+                "elastic_restore_blocks_submitted": 0,
+                "elastic_restore_avg_blocks_per_job": 0.0,
+                "elastic_restore_max_blocks_per_job": 0,
+                "elastic_restore_completion_events_total": 0,
+                "elastic_restore_batched_jobs_completed": 0,
+                "elastic_restore_batched_jobs_failed": 0,
+            }
         self._reset_restore_debug_interval_stats()
+
+    def observe_restore_worker_debug_snapshot(
+        self,
+        snapshot: Mapping[str, int | float] | None,
+    ) -> None:
+        if not self._restore_debug_enabled or snapshot is None:
+            return
+        self._ensure_restore_debug_fields_initialized()
+        self._restore_worker_debug_snapshot = {
+            "elastic_restore_tasks_total": int(
+                snapshot.get("elastic_restore_tasks_total", 0)
+            ),
+            "elastic_restore_jobs_submitted": int(
+                snapshot.get("elastic_restore_jobs_submitted", 0)
+            ),
+            "elastic_restore_blocks_submitted": int(
+                snapshot.get("elastic_restore_blocks_submitted", 0)
+            ),
+            "elastic_restore_avg_blocks_per_job": float(
+                snapshot.get("elastic_restore_avg_blocks_per_job", 0.0)
+            ),
+            "elastic_restore_max_blocks_per_job": int(
+                snapshot.get("elastic_restore_max_blocks_per_job", 0)
+            ),
+            "elastic_restore_completion_events_total": int(
+                snapshot.get("elastic_restore_completion_events_total", 0)
+            ),
+            "elastic_restore_batched_jobs_completed": int(
+                snapshot.get("elastic_restore_batched_jobs_completed", 0)
+            ),
+            "elastic_restore_batched_jobs_failed": int(
+                snapshot.get("elastic_restore_batched_jobs_failed", 0)
+            ),
+        }
 
     def _reset_restore_debug_interval_stats(self) -> None:
         self._restore_debug_free_blocks_before_sum = 0
@@ -354,6 +399,7 @@ class KVCacheManager:
         )
         min_free = self._restore_debug_free_blocks_before_min if steps > 0 else 0
         max_free = self._restore_debug_free_blocks_before_max if steps > 0 else 0
+        restore_worker_snapshot = self._restore_worker_debug_snapshot
         return (
             "[ElasticKV][BackupRestoreDebug] "
             f"free_blocks_before_restore_sum={self._restore_debug_free_blocks_before_sum} "
@@ -375,7 +421,15 @@ class KVCacheManager:
             f"restore_events_completed={self.restore_events_completed} "
             f"restore_events_applied_success={self.restore_events_applied_success} "
             f"restore_events_dropped_invalid={self.restore_events_dropped_invalid} "
-            f"restore_old_base_blocks_freed={self.restore_old_base_blocks_freed}"
+            f"restore_old_base_blocks_freed={self.restore_old_base_blocks_freed} "
+            f"elastic_restore_tasks_total={restore_worker_snapshot['elastic_restore_tasks_total']} "
+            f"elastic_restore_jobs_submitted={restore_worker_snapshot['elastic_restore_jobs_submitted']} "
+            f"elastic_restore_blocks_submitted={restore_worker_snapshot['elastic_restore_blocks_submitted']} "
+            f"elastic_restore_avg_blocks_per_job={restore_worker_snapshot['elastic_restore_avg_blocks_per_job']:.3f} "
+            f"elastic_restore_max_blocks_per_job={restore_worker_snapshot['elastic_restore_max_blocks_per_job']} "
+            f"elastic_restore_completion_events_total={restore_worker_snapshot['elastic_restore_completion_events_total']} "
+            f"elastic_restore_batched_jobs_completed={restore_worker_snapshot['elastic_restore_batched_jobs_completed']} "
+            f"elastic_restore_batched_jobs_failed={restore_worker_snapshot['elastic_restore_batched_jobs_failed']}"
         )
 
     def _maybe_log_restore_debug_summary(self, *, force: bool = False) -> None:

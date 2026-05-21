@@ -141,6 +141,7 @@ class KVConnectorOutput:
     elastic_restore_completed_events: list[ElasticKVRestoreCompletedEvent] = field(
         default_factory=list
     )
+    elastic_restore_debug_snapshot: dict[str, int | float] | None = None
     # IDs of externally computed KV blocks that failed to load.
     # Requests referencing these blocks should be rescheduled to recompute them
     invalid_block_ids: set[int] = field(default_factory=set)
@@ -160,6 +161,7 @@ class KVConnectorOutput:
             and not self.elastic_backup_events
             and not self.elastic_transition_completed_events
             and not self.elastic_restore_completed_events
+            and not self.elastic_restore_debug_snapshot
             and not self.invalid_block_ids
         )
 

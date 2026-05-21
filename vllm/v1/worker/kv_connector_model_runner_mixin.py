@@ -112,6 +112,14 @@ class KVConnectorModelRunnerMixin:
                 output.elastic_restore_completed_events = (
                     kv_connector.get_elastic_restore_events()
                 )
+            if (
+                hasattr(kv_connector, "backup_restore_debug_enabled")
+                and kv_connector.backup_restore_debug_enabled()
+                and hasattr(kv_connector, "get_transfer_debug_snapshot")
+            ):
+                output.elastic_restore_debug_snapshot = (
+                    kv_connector.get_transfer_debug_snapshot()
+                )
 
             kv_connector.clear_connector_metadata()
 

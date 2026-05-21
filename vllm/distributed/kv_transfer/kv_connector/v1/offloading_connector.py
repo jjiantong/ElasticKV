@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -48,6 +49,17 @@ ReqId = str
 logger = init_logger(__name__)
 
 
+def _backup_restore_debug_enabled_from_env() -> bool:
+    return os.environ.get("BACKUP_RESTORE_DEBUG", "") in {
+        "1",
+        "true",
+        "True",
+        "TRUE",
+        "yes",
+        "on",
+    }
+
+
 @dataclass
 class OffloadingConnectorMetadata(KVConnectorMetadata):
     reqs_to_load: dict[ReqId, TransferSpec]
@@ -62,6 +74,7 @@ class OffloadingJob:
     store: bool
     elastic_backup_targets: tuple[ElasticKVBackupTarget, ...] = ()
     elastic_restore_target: ElasticKVRestoreTarget | None = None
+    elastic_restore_targets: tuple[ElasticKVRestoreTarget, ...] = ()
 
 
 class OffloadingConnector(KVConnectorBase_V1):
@@ -133,6 +146,14 @@ class OffloadingConnector(KVConnectorBase_V1):
     def get_elastic_restore_events(self) -> list[ElasticKVRestoreCompletedEvent]:
         assert self.connector_worker is not None
         return self.connector_worker.get_elastic_restore_events()
+
+    def backup_restore_debug_enabled(self) -> bool:
+        assert self.connector_worker is not None
+        return self.connector_worker.backup_restore_debug_enabled()
+
+    def get_transfer_debug_snapshot(self) -> dict[str, int | float] | None:
+        assert self.connector_worker is not None
+        return self.connector_worker.get_transfer_debug_snapshot()
 
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
@@ -534,9 +555,12 @@ class OffloadingConnectorScheduler:
 class OffloadingConnectorWorker:
     """Implementation of Worker side methods"""
 
+    MAX_RESTORE_BLOCKS_PER_JOB = 1024
+
     def __init__(self, spec: OffloadingSpec):
         self.spec = spec
         self.worker = OffloadingWorker()
+        self._backup_restore_debug_enabled = _backup_restore_debug_enabled_from_env()
         self._elastic_backup_enabled = (
             self.spec.vllm_config.parallel_config.world_size == 1
         )
@@ -563,14 +587,48 @@ class OffloadingConnectorWorker:
         self._deferred_store_submitted_before_restore_count = 0
         self._restore_prioritized_steps = 0
         self._deferred_store_limited_steps = 0
+        self._elastic_restore_tasks_total = 0
+        self._elastic_restore_jobs_submitted = 0
+        self._elastic_restore_blocks_submitted = 0
+        self._elastic_restore_max_blocks_per_job = 0
+        self._elastic_restore_completion_events_total = 0
+        self._elastic_restore_batched_jobs_completed = 0
+        self._elastic_restore_batched_jobs_failed = 0
 
-    def get_transfer_debug_snapshot(self) -> dict[str, int]:
+    def backup_restore_debug_enabled(self) -> bool:
+        return self._backup_restore_debug_enabled
+
+    def get_transfer_debug_snapshot(self) -> dict[str, int | float] | None:
+        if not self._backup_restore_debug_enabled:
+            return None
+        avg_blocks_per_job = (
+            self._elastic_restore_blocks_submitted
+            / self._elastic_restore_jobs_submitted
+            if self._elastic_restore_jobs_submitted > 0
+            else 0.0
+        )
         return {
             "deferred_store_submitted_before_restore_count": (
                 self._deferred_store_submitted_before_restore_count
             ),
             "restore_prioritized_steps": self._restore_prioritized_steps,
             "deferred_store_limited_steps": self._deferred_store_limited_steps,
+            "elastic_restore_tasks_total": self._elastic_restore_tasks_total,
+            "elastic_restore_jobs_submitted": self._elastic_restore_jobs_submitted,
+            "elastic_restore_blocks_submitted": self._elastic_restore_blocks_submitted,
+            "elastic_restore_avg_blocks_per_job": avg_blocks_per_job,
+            "elastic_restore_max_blocks_per_job": (
+                self._elastic_restore_max_blocks_per_job
+            ),
+            "elastic_restore_completion_events_total": (
+                self._elastic_restore_completion_events_total
+            ),
+            "elastic_restore_batched_jobs_completed": (
+                self._elastic_restore_batched_jobs_completed
+            ),
+            "elastic_restore_batched_jobs_failed": (
+                self._elastic_restore_batched_jobs_failed
+            ),
         }
 
     def _generate_job_id(self) -> int:
@@ -618,44 +676,113 @@ class OffloadingConnectorWorker:
             if job_ids:
                 self.worker.wait(job_ids)
 
-    def start_kv_transfers(self, metadata: OffloadingConnectorMetadata):
-        has_pending_deferred_store = bool(self._unsubmitted_store_jobs)
-        has_restore_tasks = bool(metadata.elastic_restore_tasks)
-        if has_pending_deferred_store and has_restore_tasks:
-            self._restore_prioritized_steps += 1
+    def _iter_restore_target_chunks(
+        self, restore_targets: list[ElasticKVRestoreTarget]
+    ) -> Iterable[tuple[ElasticKVRestoreTarget, ...]]:
+        if not restore_targets:
+            return
+        max_blocks_per_job = max(2, self.MAX_RESTORE_BLOCKS_PER_JOB)
+        max_targets_per_job = max(1, max_blocks_per_job // 2)
+        for start_idx in range(0, len(restore_targets), max_targets_per_job):
+            yield tuple(restore_targets[start_idx : start_idx + max_targets_per_job])
 
-        for restore_target in metadata.elastic_restore_tasks:
-            job_id = self._generate_job_id()
-            self._jobs[job_id] = OffloadingJob(
-                req_id=restore_target.request_id,
-                store=False,
-                elastic_restore_target=restore_target,
+    def _emit_restore_completion_events(
+        self,
+        restore_targets: tuple[ElasticKVRestoreTarget, ...],
+        *,
+        success: bool,
+        error_message: str | None = None,
+    ) -> None:
+        self._completed_elastic_restore_events.extend(
+            ElasticKVRestoreCompletedEvent(
+                request_id=target.request_id,
+                pair_id=target.pair_id,
+                target_gpu_block_id1=target.target_gpu_block_id1,
+                target_gpu_block_id2=target.target_gpu_block_id2,
+                success=success,
+                error_message=error_message,
             )
-            src_spec = CPUBlockSubIndicesLoadStoreSpec(
-                [restore_target.pair_cpu_block_id1, restore_target.pair_cpu_block_id2],
+            for target in restore_targets
+        )
+        if self._backup_restore_debug_enabled:
+            self._elastic_restore_completion_events_total += len(restore_targets)
+
+    def _submit_restore_target_batch(
+        self, restore_targets: tuple[ElasticKVRestoreTarget, ...]
+    ) -> None:
+        if not restore_targets:
+            return
+
+        cpu_block_ids: list[int] = []
+        cpu_block_sub_indices: list[int] = []
+        target_gpu_block_ids: list[int] = []
+        for restore_target in restore_targets:
+            cpu_block_ids.extend(
+                [
+                    restore_target.pair_cpu_block_id1,
+                    restore_target.pair_cpu_block_id2,
+                ]
+            )
+            cpu_block_sub_indices.extend(
                 [
                     restore_target.pair_cpu_block_sub_index1,
                     restore_target.pair_cpu_block_sub_index2,
-                ],
+                ]
             )
-            dst_spec = GPULoadStoreSpec(
+            target_gpu_block_ids.extend(
                 [
                     restore_target.target_gpu_block_id1,
                     restore_target.target_gpu_block_id2,
                 ]
             )
-            success = self.worker.transfer_async(job_id, (src_spec, dst_spec))
-            if not success:
-                self._completed_elastic_restore_events.append(
-                    ElasticKVRestoreCompletedEvent(
-                        request_id=restore_target.request_id,
-                        pair_id=restore_target.pair_id,
-                        target_gpu_block_id1=restore_target.target_gpu_block_id1,
-                        target_gpu_block_id2=restore_target.target_gpu_block_id2,
-                        success=False,
-                        error_message="restore_transfer_submit_failed",
-                    )
-                )
+
+        src_spec = CPUBlockSubIndicesLoadStoreSpec(
+            cpu_block_ids,
+            cpu_block_sub_indices,
+        )
+        dst_spec = GPULoadStoreSpec(target_gpu_block_ids)
+        job_id = self._generate_job_id()
+        job = OffloadingJob(
+            req_id=restore_targets[0].request_id,
+            store=False,
+            elastic_restore_targets=restore_targets,
+        )
+        success = self.worker.transfer_async(job_id, (src_spec, dst_spec))
+        if not success:
+            if self._backup_restore_debug_enabled:
+                self._elastic_restore_batched_jobs_failed += 1
+            self._emit_restore_completion_events(
+                restore_targets,
+                success=False,
+                error_message="restore_transfer_submit_failed",
+            )
+            return
+
+        self._jobs[job_id] = job
+        if self._backup_restore_debug_enabled:
+            block_count = len(target_gpu_block_ids)
+            self._elastic_restore_jobs_submitted += 1
+            self._elastic_restore_blocks_submitted += block_count
+            self._elastic_restore_max_blocks_per_job = max(
+                self._elastic_restore_max_blocks_per_job,
+                block_count,
+            )
+
+    def start_kv_transfers(self, metadata: OffloadingConnectorMetadata):
+        has_pending_deferred_store = bool(self._unsubmitted_store_jobs)
+        has_restore_tasks = bool(metadata.elastic_restore_tasks)
+        if (
+            self._backup_restore_debug_enabled
+            and has_pending_deferred_store
+            and has_restore_tasks
+        ):
+            self._restore_prioritized_steps += 1
+
+        restore_targets = list(metadata.elastic_restore_tasks)
+        if self._backup_restore_debug_enabled:
+            self._elastic_restore_tasks_total += len(restore_targets)
+        for restore_target_chunk in self._iter_restore_target_chunks(restore_targets):
+            self._submit_restore_target_batch(restore_target_chunk)
 
         for req_id, transfer_spec in metadata.reqs_to_load.items():
             job_id = self._generate_job_id()
@@ -703,18 +830,15 @@ class OffloadingConnectorWorker:
     def _complete_elastic_restore_job(
         self, job: OffloadingJob, *, success: bool, error_message: str | None = None
     ) -> None:
-        target = job.elastic_restore_target
-        if target is None:
+        restore_targets = job.elastic_restore_targets
+        if not restore_targets and job.elastic_restore_target is not None:
+            restore_targets = (job.elastic_restore_target,)
+        if not restore_targets:
             return
-        self._completed_elastic_restore_events.append(
-            ElasticKVRestoreCompletedEvent(
-                request_id=target.request_id,
-                pair_id=target.pair_id,
-                target_gpu_block_id1=target.target_gpu_block_id1,
-                target_gpu_block_id2=target.target_gpu_block_id2,
-                success=success,
-                error_message=error_message,
-            )
+        self._emit_restore_completion_events(
+            restore_targets,
+            success=success,
+            error_message=error_message,
         )
 
     def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str], set[str]]:
@@ -744,7 +868,12 @@ class OffloadingConnectorWorker:
                     self._finished_reqs_waiting_for_store.remove(req_id)
                     finished_sending.add(req_id)
                     del self._store_jobs[req_id]
-            elif job.elastic_restore_target is not None:
+            elif job.elastic_restore_target is not None or job.elastic_restore_targets:
+                if self._backup_restore_debug_enabled:
+                    if success:
+                        self._elastic_restore_batched_jobs_completed += 1
+                    else:
+                        self._elastic_restore_batched_jobs_failed += 1
                 self._complete_elastic_restore_job(
                     job,
                     success=success,

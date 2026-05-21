@@ -84,6 +84,7 @@ class KVOutputAggregator:
         combined_kv_cache_events = None
         elastic_backup_events = []
         elastic_transition_completed_events = []
+        elastic_restore_debug_snapshot = None
         invalid_block_ids = set[int]()
         for model_runner_output in outputs:
             assert model_runner_output is not None
@@ -142,6 +143,13 @@ class KVOutputAggregator:
             elastic_transition_completed_events.extend(
                 kv_output.elastic_transition_completed_events
             )
+            if kv_output.elastic_restore_debug_snapshot:
+                elastic_restore_debug_snapshot = (
+                    self._aggregate_restore_debug_snapshots(
+                        elastic_restore_debug_snapshot,
+                        kv_output.elastic_restore_debug_snapshot,
+                    )
+                )
             invalid_block_ids |= kv_output.invalid_block_ids
 
         # select output of the worker specified by output_rank
@@ -155,11 +163,47 @@ class KVOutputAggregator:
             kv_cache_events=combined_kv_cache_events or None,
             elastic_backup_events=elastic_backup_events,
             elastic_transition_completed_events=elastic_transition_completed_events,
+            elastic_restore_debug_snapshot=elastic_restore_debug_snapshot,
             invalid_block_ids=invalid_block_ids,
             expected_finished_count=self._expected_finished_count,
         )
 
         return output
+
+    @staticmethod
+    def _aggregate_restore_debug_snapshots(
+        aggregate: dict[str, int | float] | None,
+        snapshot: dict[str, int | float] | None,
+    ) -> dict[str, int | float] | None:
+        if snapshot is None:
+            return aggregate
+        if aggregate is None:
+            return dict(snapshot)
+
+        for key in (
+            "deferred_store_submitted_before_restore_count",
+            "restore_prioritized_steps",
+            "deferred_store_limited_steps",
+            "elastic_restore_tasks_total",
+            "elastic_restore_jobs_submitted",
+            "elastic_restore_blocks_submitted",
+            "elastic_restore_completion_events_total",
+            "elastic_restore_batched_jobs_completed",
+            "elastic_restore_batched_jobs_failed",
+        ):
+            aggregate[key] = aggregate.get(key, 0) + snapshot.get(key, 0)
+
+        aggregate["elastic_restore_max_blocks_per_job"] = max(
+            aggregate.get("elastic_restore_max_blocks_per_job", 0),
+            snapshot.get("elastic_restore_max_blocks_per_job", 0),
+        )
+
+        jobs_submitted = aggregate.get("elastic_restore_jobs_submitted", 0)
+        blocks_submitted = aggregate.get("elastic_restore_blocks_submitted", 0)
+        aggregate["elastic_restore_avg_blocks_per_job"] = (
+            blocks_submitted / jobs_submitted if jobs_submitted else 0.0
+        )
+        return aggregate
 
 
 def _make_src_and_dst_indices(
