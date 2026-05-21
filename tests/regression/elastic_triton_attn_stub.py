@@ -473,6 +473,122 @@ def test_base_exec_debug_row_stats_visible_pairs_and_out_of_range():
     )
 
 
+def test_base_exec_debug_row_pattern_single_full_pair_tail():
+    mod = _load_module(
+        "elastic_metadata_test_base_exec_pattern_single_tail",
+        ROOT / "vllm/v1/attention/elastic_metadata.py",
+    )
+    row = mod.compute_base_exec_debug_row_pattern_stats(
+        num_logical_blocks=20,
+        base_pair_ids_in_req=tuple(range(9)),
+    )
+    assert row is not None
+    assert row.num_visible_pairs == 10
+    assert row.num_base_pairs == 9
+    assert row.num_full_pairs == 1
+    assert row.single_full_pair_tail is True
+    assert row.single_full_pair_non_tail is False
+    assert row.full_pairs_all_tail is True
+    assert row.tail_full_run_len == 1
+
+
+def test_base_exec_debug_row_pattern_single_full_pair_non_tail():
+    mod = _load_module(
+        "elastic_metadata_test_base_exec_pattern_single_non_tail",
+        ROOT / "vllm/v1/attention/elastic_metadata.py",
+    )
+    row = mod.compute_base_exec_debug_row_pattern_stats(
+        num_logical_blocks=20,
+        base_pair_ids_in_req=(0, 1, 2, 3, 4, 6, 7, 8, 9),
+    )
+    assert row is not None
+    assert row.num_visible_pairs == 10
+    assert row.num_base_pairs == 9
+    assert row.num_full_pairs == 1
+    assert row.single_full_pair_tail is False
+    assert row.single_full_pair_non_tail is True
+    assert row.full_pairs_all_tail is False
+    assert row.tail_full_run_len == 0
+
+
+def test_base_exec_debug_row_pattern_multi_full_pair_tail():
+    mod = _load_module(
+        "elastic_metadata_test_base_exec_pattern_multi_tail",
+        ROOT / "vllm/v1/attention/elastic_metadata.py",
+    )
+    row = mod.compute_base_exec_debug_row_pattern_stats(
+        num_logical_blocks=20,
+        base_pair_ids_in_req=tuple(range(8)),
+    )
+    assert row is not None
+    assert row.num_full_pairs == 2
+    assert row.full_pairs_all_tail is True
+    assert row.tail_full_run_len == 2
+
+
+def test_base_exec_debug_row_pattern_multi_full_pair_non_tail():
+    mod = _load_module(
+        "elastic_metadata_test_base_exec_pattern_multi_non_tail",
+        ROOT / "vllm/v1/attention/elastic_metadata.py",
+    )
+    row = mod.compute_base_exec_debug_row_pattern_stats(
+        num_logical_blocks=20,
+        base_pair_ids_in_req=(0, 1, 2, 3, 5, 6, 7, 8),
+    )
+    assert row is not None
+    assert row.num_full_pairs == 2
+    assert row.full_pairs_all_tail is False
+    assert row.tail_full_run_len == 0
+
+
+def test_base_exec_debug_row_pattern_zero_full_pairs():
+    mod = _load_module(
+        "elastic_metadata_test_base_exec_pattern_zero_full",
+        ROOT / "vllm/v1/attention/elastic_metadata.py",
+    )
+    row = mod.compute_base_exec_debug_row_pattern_stats(
+        num_logical_blocks=20,
+        base_pair_ids_in_req=tuple(range(10)),
+    )
+    assert row is not None
+    assert row.num_full_pairs == 0
+    assert row.full_pairs_all_tail is False
+    assert row.tail_full_run_len == 0
+
+
+def test_kernel_source_has_no_bare_is_full_block_or_is_base_block_names():
+    source = (
+        ROOT / "vllm/v1/attention/ops/elastic_triton_unified_attention.py"
+    ).read_text()
+    assert "is_full_block" not in source
+    assert "is_base_block" not in source
+
+
+def test_kernel_source_has_no_base_dense_or_full_exception_residual_paths():
+    source = (
+        ROOT / "vllm/v1/attention/ops/elastic_triton_unified_attention.py"
+    ).read_text()
+    assert "base_dense" not in source
+    assert "full_exception" not in source
+    assert "base_only" not in source
+
+
+def test_kernel_source_has_no_break_or_continue_in_triton_kernels():
+    source = (
+        ROOT / "vllm/v1/attention/ops/elastic_triton_unified_attention.py"
+    ).read_text()
+    assert "break" not in source
+    assert "continue" not in source
+
+
+def test_gpu_model_runner_keeps_pair_mode_metadata_without_base_dense_fields():
+    source = (ROOT / "vllm/v1/worker/gpu_model_runner.py").read_text()
+    assert "pair_mode_table_cpu" in source
+    assert "base_dense_seq" not in source
+    assert "full_exception_count" not in source
+    assert "full_exception_pair_ids" not in source
+
+
 def test_base_exec_debug_disabled_by_default(monkeypatch):
     monkeypatch.delenv("BASE_EXEC_DEBUG", raising=False)
     mod = _load_module(
@@ -494,15 +610,29 @@ def test_base_exec_debug_cumulative_summary(monkeypatch):
 
     mod.record_base_exec_debug_step(
         active_rows=10,
-        base_row_pair_counts=[(4, 2)],
+        base_row_stats=[
+            mod.compute_base_exec_debug_row_pattern_stats(
+                num_logical_blocks=8,
+                base_pair_ids_in_req=(0, 1),
+            )
+        ],
     )
     mod.record_base_exec_debug_step(
         active_rows=8,
-        base_row_pair_counts=[(10, 1), (10, 6)],
+        base_row_stats=[
+            mod.compute_base_exec_debug_row_pattern_stats(
+                num_logical_blocks=20,
+                base_pair_ids_in_req=(5,),
+            ),
+            mod.compute_base_exec_debug_row_pattern_stats(
+                num_logical_blocks=20,
+                base_pair_ids_in_req=(0, 1, 2, 3, 4, 5),
+            ),
+        ],
     )
     mod.record_base_exec_debug_step(
         active_rows=7,
-        base_row_pair_counts=[],
+        base_row_stats=[],
     )
 
     summary = mod.format_base_exec_summary()
@@ -515,8 +645,10 @@ def test_base_exec_debug_cumulative_summary(monkeypatch):
         "base_rows": "3",
         "visible_pairs_sum": "24",
         "base_pairs_sum": "9",
+        "full_pairs_sum": "15",
         "base_ratio_row_mean": "0.400000",
         "base_ratio_pair_weighted": "0.375000",
+        "full_pair_count_mean": "5.000000",
         "base_ratio_min": "0.100000",
         "base_ratio_max": "0.600000",
         "rows_ratio_le_1pct": "0",
@@ -530,6 +662,25 @@ def test_base_exec_debug_cumulative_summary(monkeypatch):
         "full_row_ratio_step_mean": "0.825000",
         "full_row_ratio_weighted": "0.833333",
         "base_row_ratio_weighted": "0.166667",
+        "zero_full_pair_rows": "0",
+        "single_full_pair_rows": "0",
+        "single_full_pair_tail_rows": "0",
+        "single_full_pair_non_tail_rows": "0",
+        "single_full_pair_tail_ratio": "0.000000",
+        "full_pairs_all_tail_rows": "2",
+        "full_pairs_all_tail_ratio": "0.666667",
+        "tail_full_run_len_sum": "6",
+        "tail_full_run_len_mean": "3.000000",
+        "max_tail_full_run_len": "4",
+        "rows_tail_full_run_len_le_1": "0",
+        "rows_tail_full_run_len_le_2": "1",
+        "rows_tail_full_run_len_le_4": "2",
+        "rows_tail_full_run_len_gt_4": "0",
+        "rows_full_pair_count_le_1": "0",
+        "rows_full_pair_count_le_2": "1",
+        "rows_full_pair_count_le_4": "2",
+        "rows_full_pair_count_le_8": "2",
+        "rows_full_pair_count_gt_8": "1",
     }
 
     drained = mod.drain_base_exec_summary()
@@ -551,11 +702,37 @@ def test_base_exec_debug_full_row_ratio_examples(monkeypatch):
 
     mod.record_base_exec_debug_step(
         active_rows=10,
-        base_row_pair_counts=[(4, 1), (4, 1)],
+        base_row_stats=[
+            mod.compute_base_exec_debug_row_pattern_stats(
+                num_logical_blocks=8,
+                base_pair_ids_in_req=(0,),
+            ),
+            mod.compute_base_exec_debug_row_pattern_stats(
+                num_logical_blocks=8,
+                base_pair_ids_in_req=(1,),
+            ),
+        ],
     )
     mod.record_base_exec_debug_step(
         active_rows=8,
-        base_row_pair_counts=[(4, 1), (4, 1), (4, 1), (4, 1)],
+        base_row_stats=[
+            mod.compute_base_exec_debug_row_pattern_stats(
+                num_logical_blocks=8,
+                base_pair_ids_in_req=(0,),
+            ),
+            mod.compute_base_exec_debug_row_pattern_stats(
+                num_logical_blocks=8,
+                base_pair_ids_in_req=(1,),
+            ),
+            mod.compute_base_exec_debug_row_pattern_stats(
+                num_logical_blocks=8,
+                base_pair_ids_in_req=(2,),
+            ),
+            mod.compute_base_exec_debug_row_pattern_stats(
+                num_logical_blocks=8,
+                base_pair_ids_in_req=(3,),
+            ),
+        ],
     )
 
     summary = mod.format_base_exec_summary()

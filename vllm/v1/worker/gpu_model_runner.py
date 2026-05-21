@@ -100,6 +100,7 @@ from vllm.utils.torch_utils import (
 from vllm.v1.attention.elastic_metadata import (
     ElasticAttentionRequestMetadata,
     base_exec_debug_enabled,
+    compute_base_exec_debug_row_pattern_stats,
     build_pair_mode_table_for_request,
     compute_base_exec_debug_row_stats,
     record_base_exec_debug_step,
@@ -1877,7 +1878,7 @@ class GPUModelRunner(
                 (num_reqs_padded,), dtype=torch.bool, device="cpu"
             )
             active_rows_this_step = 0
-            base_row_pair_counts: list[tuple[int, int]] = []
+            base_row_stats = []
 
             for req_idx, req_id in enumerate(scheduled_req_ids):
                 assert req_id is not None
@@ -1910,9 +1911,14 @@ class GPUModelRunner(
                     if row_stats is not None:
                         num_visible_pairs, num_base_pairs, _ = row_stats
                         if num_base_pairs > 0:
-                            base_row_pair_counts.append(
-                                (num_visible_pairs, num_base_pairs)
+                            pattern_stats = compute_base_exec_debug_row_pattern_stats(
+                                num_logical_blocks=num_logical_blocks,
+                                base_pair_ids_in_req=(
+                                    elastic_metadata.base_pair_ids_in_req
+                                ),
                             )
+                            if pattern_stats is not None:
+                                base_row_stats.append(pattern_stats)
                 block_table_cpu[req_idx, :num_logical_blocks] = torch.tensor(
                     dense_block_table, dtype=torch.int32, device="cpu"
                 )
@@ -1939,7 +1945,7 @@ class GPUModelRunner(
         if should_record_base_exec_debug and base_reqs:
             record_base_exec_debug_step(
                 active_rows=active_rows_this_step,
-                base_row_pair_counts=base_row_pair_counts,
+                base_row_stats=base_row_stats,
             )
 
         if self.model_config.enable_return_routed_experts:

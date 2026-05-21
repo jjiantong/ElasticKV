@@ -2442,7 +2442,12 @@ def test_run_summary_logs_base_exec_summary_when_enabled(monkeypatch):
     elastic_metadata_mod.reset_base_exec_debug_state_for_test()
     elastic_metadata_mod.record_base_exec_debug_step(
         active_rows=10,
-        base_row_pair_counts=[(4, 2)],
+        base_row_stats=[
+            elastic_metadata_mod.compute_base_exec_debug_row_pattern_stats(
+                num_logical_blocks=8,
+                base_pair_ids_in_req=(0, 1),
+            )
+        ],
     )
 
     logged: list[str] = []

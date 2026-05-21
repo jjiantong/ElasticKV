@@ -30,6 +30,7 @@ class BaseExecDebugCumulativeStats:
     base_rows: int = 0
     visible_pairs_sum: int = 0
     base_pairs_sum: int = 0
+    full_pairs_sum: int = 0
     base_ratio_row_sum: float = 0.0
     base_ratio_min: float = 1.0
     base_ratio_max: float = 0.0
@@ -44,9 +45,37 @@ class BaseExecDebugCumulativeStats:
     full_rows_in_base_ready_steps: int = 0
     base_rows_in_base_ready_steps: int = 0
     full_row_ratio_step_sum: float = 0.0
+    rows_with_full_pairs: int = 0
+    zero_full_pair_rows: int = 0
+    single_full_pair_rows: int = 0
+    single_full_pair_tail_rows: int = 0
+    single_full_pair_non_tail_rows: int = 0
+    full_pairs_all_tail_rows: int = 0
+    tail_full_run_len_sum: int = 0
+    max_tail_full_run_len: int = 0
+    rows_tail_full_run_len_le_1: int = 0
+    rows_tail_full_run_len_le_2: int = 0
+    rows_tail_full_run_len_le_4: int = 0
+    rows_tail_full_run_len_gt_4: int = 0
+    rows_full_pair_count_le_1: int = 0
+    rows_full_pair_count_le_2: int = 0
+    rows_full_pair_count_le_4: int = 0
+    rows_full_pair_count_le_8: int = 0
+    rows_full_pair_count_gt_8: int = 0
 
 
 _base_exec_debug_cumulative_stats = BaseExecDebugCumulativeStats()
+
+
+@dataclass(frozen=True)
+class BaseExecDebugRowPatternStats:
+    num_visible_pairs: int
+    num_base_pairs: int
+    num_full_pairs: int
+    single_full_pair_tail: bool
+    single_full_pair_non_tail: bool
+    full_pairs_all_tail: bool
+    tail_full_run_len: int
 
 
 def compute_base_exec_debug_row_stats(
@@ -65,10 +94,63 @@ def compute_base_exec_debug_row_stats(
     return num_visible_pairs, num_base_pairs, base_ratio
 
 
+def compute_base_exec_debug_row_pattern_stats(
+    *,
+    num_logical_blocks: int,
+    base_pair_ids_in_req: Sequence[int],
+) -> BaseExecDebugRowPatternStats | None:
+    num_visible_pairs = (num_logical_blocks + 1) // 2
+    if num_visible_pairs <= 0:
+        return None
+
+    visible_base_pair_ids = sorted(
+        pair_id for pair_id in base_pair_ids_in_req if pair_id < num_visible_pairs
+    )
+    num_base_pairs = len(visible_base_pair_ids)
+    num_full_pairs = num_visible_pairs - num_base_pairs
+    if num_full_pairs <= 0:
+        return BaseExecDebugRowPatternStats(
+            num_visible_pairs=num_visible_pairs,
+            num_base_pairs=num_base_pairs,
+            num_full_pairs=0,
+            single_full_pair_tail=False,
+            single_full_pair_non_tail=False,
+            full_pairs_all_tail=False,
+            tail_full_run_len=0,
+        )
+
+    base_pair_set = set(visible_base_pair_ids)
+    full_pairs = [
+        pair_id
+        for pair_id in range(num_visible_pairs)
+        if pair_id not in base_pair_set
+    ]
+    single_full_pair_tail = (
+        num_full_pairs == 1 and full_pairs[0] == num_visible_pairs - 1
+    )
+    single_full_pair_non_tail = (
+        num_full_pairs == 1 and full_pairs[0] != num_visible_pairs - 1
+    )
+    expected_tail_start = num_visible_pairs - num_full_pairs
+    full_pairs_all_tail = full_pairs == list(
+        range(expected_tail_start, num_visible_pairs)
+    )
+    tail_full_run_len = num_full_pairs if full_pairs_all_tail else 0
+    return BaseExecDebugRowPatternStats(
+        num_visible_pairs=num_visible_pairs,
+        num_base_pairs=num_base_pairs,
+        num_full_pairs=num_full_pairs,
+        single_full_pair_tail=single_full_pair_tail,
+        single_full_pair_non_tail=single_full_pair_non_tail,
+        full_pairs_all_tail=full_pairs_all_tail,
+        tail_full_run_len=tail_full_run_len,
+    )
+
+
 def record_base_exec_debug_step(
     *,
     active_rows: int,
-    base_row_pair_counts: Sequence[tuple[int, int]],
+    base_row_stats: Sequence[BaseExecDebugRowPatternStats],
 ) -> None:
     if not _BASE_EXEC_DEBUG_ENABLED:
         return
@@ -77,13 +159,17 @@ def record_base_exec_debug_step(
     stats = _base_exec_debug_cumulative_stats
     base_rows_this_step = 0
 
-    for num_visible_pairs, num_base_pairs in base_row_pair_counts:
+    for row_stats in base_row_stats:
+        num_visible_pairs = row_stats.num_visible_pairs
+        num_base_pairs = row_stats.num_base_pairs
+        num_full_pairs = row_stats.num_full_pairs
         if num_visible_pairs <= 0 or num_base_pairs <= 0:
             continue
         ratio = num_base_pairs / num_visible_pairs
         stats.base_rows += 1
         stats.visible_pairs_sum += num_visible_pairs
         stats.base_pairs_sum += num_base_pairs
+        stats.full_pairs_sum += num_full_pairs
         stats.base_ratio_row_sum += ratio
         stats.base_ratio_min = min(stats.base_ratio_min, ratio)
         stats.base_ratio_max = max(stats.base_ratio_max, ratio)
@@ -99,6 +185,40 @@ def record_base_exec_debug_step(
             stats.rows_ratio_le_20pct += 1
         if ratio >= 0.50:
             stats.rows_ratio_ge_50pct += 1
+        if num_full_pairs == 0:
+            stats.zero_full_pair_rows += 1
+        else:
+            stats.rows_with_full_pairs += 1
+            if num_full_pairs <= 1:
+                stats.rows_full_pair_count_le_1 += 1
+            if num_full_pairs <= 2:
+                stats.rows_full_pair_count_le_2 += 1
+            if num_full_pairs <= 4:
+                stats.rows_full_pair_count_le_4 += 1
+            if num_full_pairs <= 8:
+                stats.rows_full_pair_count_le_8 += 1
+            if num_full_pairs > 8:
+                stats.rows_full_pair_count_gt_8 += 1
+        if num_full_pairs == 1:
+            stats.single_full_pair_rows += 1
+            if row_stats.single_full_pair_tail:
+                stats.single_full_pair_tail_rows += 1
+            if row_stats.single_full_pair_non_tail:
+                stats.single_full_pair_non_tail_rows += 1
+        if row_stats.full_pairs_all_tail:
+            stats.full_pairs_all_tail_rows += 1
+            stats.tail_full_run_len_sum += row_stats.tail_full_run_len
+            stats.max_tail_full_run_len = max(
+                stats.max_tail_full_run_len, row_stats.tail_full_run_len
+            )
+            if row_stats.tail_full_run_len <= 1:
+                stats.rows_tail_full_run_len_le_1 += 1
+            if row_stats.tail_full_run_len <= 2:
+                stats.rows_tail_full_run_len_le_2 += 1
+            if row_stats.tail_full_run_len <= 4:
+                stats.rows_tail_full_run_len_le_4 += 1
+            if row_stats.tail_full_run_len > 4:
+                stats.rows_tail_full_run_len_gt_4 += 1
 
     if base_rows_this_step <= 0:
         return
@@ -125,6 +245,9 @@ def format_base_exec_summary() -> str | None:
         if stats.visible_pairs_sum > 0
         else 0.0
     )
+    full_pair_count_mean = (
+        stats.full_pairs_sum / stats.base_rows if stats.base_rows > 0 else 0.0
+    )
     full_row_ratio_step_mean = (
         stats.full_row_ratio_step_sum / stats.base_ready_steps
         if stats.base_ready_steps > 0
@@ -142,6 +265,21 @@ def format_base_exec_summary() -> str | None:
     )
     base_ratio_min = stats.base_ratio_min if stats.base_rows > 0 else 0.0
     base_ratio_max = stats.base_ratio_max if stats.base_rows > 0 else 0.0
+    single_full_pair_tail_ratio = (
+        stats.single_full_pair_tail_rows / stats.single_full_pair_rows
+        if stats.single_full_pair_rows > 0
+        else 0.0
+    )
+    full_pairs_all_tail_ratio = (
+        stats.full_pairs_all_tail_rows / stats.rows_with_full_pairs
+        if stats.rows_with_full_pairs > 0
+        else 0.0
+    )
+    tail_full_run_len_mean = (
+        stats.tail_full_run_len_sum / stats.full_pairs_all_tail_rows
+        if stats.full_pairs_all_tail_rows > 0
+        else 0.0
+    )
 
     return (
         "[ElasticKV][BaseExecSummary] "
@@ -150,8 +288,10 @@ def format_base_exec_summary() -> str | None:
         "base_rows=%d "
         "visible_pairs_sum=%d "
         "base_pairs_sum=%d "
+        "full_pairs_sum=%d "
         "base_ratio_row_mean=%.6f "
         "base_ratio_pair_weighted=%.6f "
+        "full_pair_count_mean=%.6f "
         "base_ratio_min=%.6f "
         "base_ratio_max=%.6f "
         "rows_ratio_le_1pct=%d "
@@ -164,15 +304,36 @@ def format_base_exec_summary() -> str | None:
         "base_rows_in_base_ready_steps=%d "
         "full_row_ratio_step_mean=%.6f "
         "full_row_ratio_weighted=%.6f "
-        "base_row_ratio_weighted=%.6f"
+        "base_row_ratio_weighted=%.6f "
+        "zero_full_pair_rows=%d "
+        "single_full_pair_rows=%d "
+        "single_full_pair_tail_rows=%d "
+        "single_full_pair_non_tail_rows=%d "
+        "single_full_pair_tail_ratio=%.6f "
+        "full_pairs_all_tail_rows=%d "
+        "full_pairs_all_tail_ratio=%.6f "
+        "tail_full_run_len_sum=%d "
+        "tail_full_run_len_mean=%.6f "
+        "max_tail_full_run_len=%d "
+        "rows_tail_full_run_len_le_1=%d "
+        "rows_tail_full_run_len_le_2=%d "
+        "rows_tail_full_run_len_le_4=%d "
+        "rows_tail_full_run_len_gt_4=%d "
+        "rows_full_pair_count_le_1=%d "
+        "rows_full_pair_count_le_2=%d "
+        "rows_full_pair_count_le_4=%d "
+        "rows_full_pair_count_le_8=%d "
+        "rows_full_pair_count_gt_8=%d"
     ) % (
         stats.base_ready_steps,
         stats.base_ready_exec_rows_total,
         stats.base_rows,
         stats.visible_pairs_sum,
         stats.base_pairs_sum,
+        stats.full_pairs_sum,
         base_ratio_row_mean,
         base_ratio_pair_weighted,
+        full_pair_count_mean,
         base_ratio_min,
         base_ratio_max,
         stats.rows_ratio_le_1pct,
@@ -186,6 +347,25 @@ def format_base_exec_summary() -> str | None:
         full_row_ratio_step_mean,
         full_row_ratio_weighted,
         base_row_ratio_weighted,
+        stats.zero_full_pair_rows,
+        stats.single_full_pair_rows,
+        stats.single_full_pair_tail_rows,
+        stats.single_full_pair_non_tail_rows,
+        single_full_pair_tail_ratio,
+        stats.full_pairs_all_tail_rows,
+        full_pairs_all_tail_ratio,
+        stats.tail_full_run_len_sum,
+        tail_full_run_len_mean,
+        stats.max_tail_full_run_len,
+        stats.rows_tail_full_run_len_le_1,
+        stats.rows_tail_full_run_len_le_2,
+        stats.rows_tail_full_run_len_le_4,
+        stats.rows_tail_full_run_len_gt_4,
+        stats.rows_full_pair_count_le_1,
+        stats.rows_full_pair_count_le_2,
+        stats.rows_full_pair_count_le_4,
+        stats.rows_full_pair_count_le_8,
+        stats.rows_full_pair_count_gt_8,
     )
 
 

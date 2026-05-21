@@ -375,33 +375,56 @@ def kernel_unified_attention_2d(
 
             acc += tl.dot(P.to(V.dtype), V)
     else:
+        kv_head_k_offset = kv_head_idx * stride_k_cache_2
+        kv_head_v_offset = kv_head_idx * stride_v_cache_2
+        token_head_span = num_kv_heads * HEAD_SIZE
+        base_block_bytes = BLOCK_SIZE * token_head_span
+        base_head_linear_offset = kv_head_idx * HEAD_SIZE
         for j in range(tile_start, tile_end):
             seq_offset = j * TILE_SIZE + offs_t
             tile_mask = seq_offset < max_seq_prefix_len
-            logical_block_idx = seq_offset // BLOCK_SIZE
-
-            physical_block_idx = tl.load(
-                block_tables_ptr + block_table_offset + logical_block_idx
-            ).to(tl.int64)
-            pair_mode = tl.load(
-                pair_mode_table_ptr + pair_mode_offset + (logical_block_idx >> 1),
-                mask=tile_mask & seq_has_base,
-                other=0,
-            ).to(tl.int32)
-            base_slot = (logical_block_idx & 1).to(tl.int64)
+            token_in_block = seq_offset % BLOCK_SIZE
+            if TILE_SIZE == BLOCK_SIZE:
+                logical_block_idx_scalar = j
+                physical_block_idx_scalar = tl.load(
+                    block_tables_ptr + block_table_offset + logical_block_idx_scalar
+                ).to(tl.int64)
+                pair_mode_scalar = tl.load(
+                    pair_mode_table_ptr
+                    + pair_mode_offset
+                    + (logical_block_idx_scalar >> 1)
+                ).to(tl.int32)
+                physical_block_idx = tl.full(
+                    [TILE_SIZE], physical_block_idx_scalar, tl.int64
+                )
+                pair_mode = tl.full([TILE_SIZE], pair_mode_scalar, tl.int32)
+                base_slot = tl.full(
+                    [TILE_SIZE], logical_block_idx_scalar & 1, tl.int64
+                )
+            else:
+                logical_block_idx = seq_offset // BLOCK_SIZE
+                physical_block_idx = tl.load(
+                    block_tables_ptr + block_table_offset + logical_block_idx
+                ).to(tl.int64)
+                pair_mode = tl.load(
+                    pair_mode_table_ptr + pair_mode_offset + (logical_block_idx >> 1),
+                    mask=tile_mask & seq_has_base,
+                    other=0,
+                ).to(tl.int32)
+                base_slot = (logical_block_idx & 1).to(tl.int64)
 
             v_offset = (
                 physical_block_idx[:, None] * stride_v_cache_0
-                + kv_head_idx * stride_v_cache_2
+                + kv_head_v_offset
                 + offs_d[None, :] * stride_v_cache_3
-                + (seq_offset % BLOCK_SIZE)[:, None] * stride_v_cache_1
+                + token_in_block[:, None] * stride_v_cache_1
             )
 
             k_offset = (
                 physical_block_idx[None, :] * stride_k_cache_0
-                + kv_head_idx * stride_k_cache_2
+                + kv_head_k_offset
                 + offs_d[:, None] * stride_k_cache_3
-                + (seq_offset % BLOCK_SIZE)[None, :] * stride_k_cache_1
+                + token_in_block[None, :] * stride_k_cache_1
             )
 
             K_load = tl.load(
@@ -419,11 +442,12 @@ def kernel_unified_attention_2d(
                 K = K_load
 
             base_linear_idx = (
-                (seq_offset % BLOCK_SIZE).to(tl.int64) * num_kv_heads + kv_head_idx
-            ) * HEAD_SIZE
+                token_in_block.to(tl.int64) * token_head_span
+                + base_head_linear_offset
+            )
             k_byte_offset = (
                 physical_block_idx[None, :] * stride_k_cache_byte_0
-                + base_slot[None, :] * (BLOCK_SIZE * num_kv_heads * HEAD_SIZE)
+                + base_slot[None, :] * base_block_bytes
                 + base_linear_idx[None, :]
                 + offs_d[:, None]
             )
@@ -454,7 +478,7 @@ def kernel_unified_attention_2d(
 
             v_byte_offset = (
                 physical_block_idx[:, None] * stride_v_cache_byte_0
-                + base_slot[:, None] * (BLOCK_SIZE * num_kv_heads * HEAD_SIZE)
+                + base_slot[:, None] * base_block_bytes
                 + base_linear_idx[:, None]
                 + offs_d[None, :]
             )
@@ -894,33 +918,56 @@ def kernel_unified_attention_3d(
 
             acc += tl.dot(P.to(V.dtype), V)
     else:
+        kv_head_k_offset = kv_head_idx * stride_k_cache_2
+        kv_head_v_offset = kv_head_idx * stride_v_cache_2
+        token_head_span = num_kv_heads * HEAD_SIZE
+        base_block_bytes = BLOCK_SIZE * token_head_span
+        base_head_linear_offset = kv_head_idx * HEAD_SIZE
         for j in range(tile_loop_start, tile_loop_end):
             seq_offset = j * TILE_SIZE + offs_t
             tile_mask = seq_offset < max_seq_prefix_len
-            logical_block_idx = seq_offset // BLOCK_SIZE
-
-            physical_block_idx = tl.load(
-                block_tables_ptr + block_table_offset + logical_block_idx
-            ).to(tl.int64)
-            pair_mode = tl.load(
-                pair_mode_table_ptr + pair_mode_offset + (logical_block_idx >> 1),
-                mask=tile_mask & seq_has_base,
-                other=0,
-            ).to(tl.int32)
-            base_slot = (logical_block_idx & 1).to(tl.int64)
+            token_in_block = seq_offset % BLOCK_SIZE
+            if TILE_SIZE == BLOCK_SIZE:
+                logical_block_idx_scalar = j
+                physical_block_idx_scalar = tl.load(
+                    block_tables_ptr + block_table_offset + logical_block_idx_scalar
+                ).to(tl.int64)
+                pair_mode_scalar = tl.load(
+                    pair_mode_table_ptr
+                    + pair_mode_offset
+                    + (logical_block_idx_scalar >> 1)
+                ).to(tl.int32)
+                physical_block_idx = tl.full(
+                    [TILE_SIZE], physical_block_idx_scalar, tl.int64
+                )
+                pair_mode = tl.full([TILE_SIZE], pair_mode_scalar, tl.int32)
+                base_slot = tl.full(
+                    [TILE_SIZE], logical_block_idx_scalar & 1, tl.int64
+                )
+            else:
+                logical_block_idx = seq_offset // BLOCK_SIZE
+                physical_block_idx = tl.load(
+                    block_tables_ptr + block_table_offset + logical_block_idx
+                ).to(tl.int64)
+                pair_mode = tl.load(
+                    pair_mode_table_ptr + pair_mode_offset + (logical_block_idx >> 1),
+                    mask=tile_mask & seq_has_base,
+                    other=0,
+                ).to(tl.int32)
+                base_slot = (logical_block_idx & 1).to(tl.int64)
 
             v_offset = (
                 physical_block_idx[:, None] * stride_v_cache_0
-                + kv_head_idx * stride_v_cache_2
+                + kv_head_v_offset
                 + offs_d[None, :] * stride_v_cache_3
-                + (seq_offset % BLOCK_SIZE)[:, None] * stride_v_cache_1
+                + token_in_block[:, None] * stride_v_cache_1
             )
 
             k_offset = (
                 physical_block_idx[None, :] * stride_k_cache_0
-                + kv_head_idx * stride_k_cache_2
+                + kv_head_k_offset
                 + offs_d[:, None] * stride_k_cache_3
-                + (seq_offset % BLOCK_SIZE)[None, :] * stride_k_cache_1
+                + token_in_block[None, :] * stride_k_cache_1
             )
 
             K_load = tl.load(
@@ -938,11 +985,12 @@ def kernel_unified_attention_3d(
                 K = K_load
 
             base_linear_idx = (
-                (seq_offset % BLOCK_SIZE).to(tl.int64) * num_kv_heads + kv_head_idx
-            ) * HEAD_SIZE
+                token_in_block.to(tl.int64) * token_head_span
+                + base_head_linear_offset
+            )
             k_byte_offset = (
                 physical_block_idx[None, :] * stride_k_cache_byte_0
-                + base_slot[None, :] * (BLOCK_SIZE * num_kv_heads * HEAD_SIZE)
+                + base_slot[None, :] * base_block_bytes
                 + base_linear_idx[None, :]
                 + offs_d[:, None]
             )
@@ -973,7 +1021,7 @@ def kernel_unified_attention_3d(
 
             v_byte_offset = (
                 physical_block_idx[:, None] * stride_v_cache_byte_0
-                + base_slot[:, None] * (BLOCK_SIZE * num_kv_heads * HEAD_SIZE)
+                + base_slot[:, None] * base_block_bytes
                 + base_linear_idx[:, None]
                 + offs_d[None, :]
             )
