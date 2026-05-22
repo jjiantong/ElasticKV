@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -73,6 +74,14 @@ class ElasticHotpathDemotionMetrics:
     kernel1_time_ms: float
     kernel2_time_ms: float
     success: bool = True
+    hotpath_demotion_ids_prepare_time_ms: float = 0.0
+    hotpath_demotion_layout_analyze_time_ms: float = 0.0
+    hotpath_demotion_ids_cpu_build_time_ms: float = 0.0
+    hotpath_demotion_ids_gpu_alloc_time_ms: float = 0.0
+    hotpath_demotion_ids_h2d_copy_time_ms: float = 0.0
+    hotpath_demotion_wait_current_stream_time_ms: float = 0.0
+    hotpath_demotion_kernel_launch_and_sync_time_ms: float = 0.0
+    hotpath_demotion_post_wait_time_ms: float = 0.0
 
 
 @dataclass
@@ -414,6 +423,9 @@ class ElasticTransitionEngine:
     ) -> None:
         self.device = torch.device(device)
         self.metrics = ElasticTransitionMetrics()
+        self._hotpath_timing_debug = (
+            os.getenv("ELASTICKV_HOTPATH_TIMING_DEBUG", "") == "1"
+        )
         self._cpu_executor = ThreadPoolExecutor(
             max_workers=max_cpu_workers,
             thread_name_prefix="elastic-transition",
@@ -596,6 +608,14 @@ class ElasticTransitionEngine:
         if len(pair_gpu_block_id1) != len(pair_gpu_block_id2):
             raise ValueError("A/B block id lists must have the same length")
         num_pairs = len(pair_gpu_block_id1)
+        ids_prepare_time_ms = 0.0
+        layout_analyze_time_ms = 0.0
+        ids_cpu_build_time_ms = 0.0
+        ids_gpu_alloc_time_ms = 0.0
+        ids_h2d_copy_time_ms = 0.0
+        wait_current_stream_time_ms = 0.0
+        kernel_launch_and_sync_time_ms = 0.0
+        post_wait_time_ms = 0.0
         if num_pairs == 0:
             return ElasticHotpathDemotionMetrics(
                 demoted_pairs=0,
@@ -615,20 +635,40 @@ class ElasticTransitionEngine:
                 failure_reason="triton_unavailable"
             )
 
+        if self._hotpath_timing_debug:
+            ids_prepare_t0 = time.perf_counter()
+            layout_analyze_t0 = time.perf_counter()
         analyzed_layouts: list[_HotpathBlockTensorLayout] = []
         for tensor in block_tensors:
             layout_or_failure = self._analyze_hotpath_block_tensor_layout(tensor)
             if isinstance(layout_or_failure, ElasticHotpathDemotionMetrics):
                 return layout_or_failure
             analyzed_layouts.append(layout_or_failure)
+        if self._hotpath_timing_debug:
+            layout_analyze_time_ms = (time.perf_counter() - layout_analyze_t0) * 1000.0
 
+        if self._hotpath_timing_debug:
+            ids_gpu_alloc_t0 = time.perf_counter()
         ids_a_buf, ids_b_buf = self._get_hotpath_block_id_buffers(num_pairs)
+        if self._hotpath_timing_debug:
+            ids_gpu_alloc_time_ms = (time.perf_counter() - ids_gpu_alloc_t0) * 1000.0
+
+        if self._hotpath_timing_debug:
+            ids_cpu_build_t0 = time.perf_counter()
         ids_a = torch.tensor(pair_gpu_block_id1, dtype=torch.int32)
         ids_b = torch.tensor(pair_gpu_block_id2, dtype=torch.int32)
+        if self._hotpath_timing_debug:
+            ids_cpu_build_time_ms = (time.perf_counter() - ids_cpu_build_t0) * 1000.0
+
+        if self._hotpath_timing_debug:
+            ids_h2d_copy_t0 = time.perf_counter()
         ids_a_buf[:num_pairs].copy_(ids_a)
         ids_b_buf[:num_pairs].copy_(ids_b)
         ids_a_view = ids_a_buf[:num_pairs]
         ids_b_view = ids_b_buf[:num_pairs]
+        if self._hotpath_timing_debug:
+            ids_h2d_copy_time_ms = (time.perf_counter() - ids_h2d_copy_t0) * 1000.0
+            ids_prepare_time_ms = (time.perf_counter() - ids_prepare_t0) * 1000.0
 
         stream = self._prepare_stream
         assert stream is not None
@@ -639,8 +679,9 @@ class ElasticTransitionEngine:
         kernel2_start = torch.cuda.Event(enable_timing=True)
         kernel2_end = torch.cuda.Event(enable_timing=True)
 
+        if self._hotpath_timing_debug:
+            kernel_launch_t0 = time.perf_counter()
         with torch.cuda.stream(stream):
-            stream.wait_stream(torch.cuda.current_stream(self.device))
             total_start.record(stream)
             kernel1_start.record(stream)
             for layout in analyzed_layouts:
@@ -681,13 +722,29 @@ class ElasticTransitionEngine:
                 "Hot-path native FULL -> BASE demotion CUDA failure after in-place "
                 "kernel launch; metadata rollback is unsafe"
             ) from exc
+        if self._hotpath_timing_debug:
+            kernel_launch_and_sync_time_ms = (
+                time.perf_counter() - kernel_launch_t0
+            ) * 1000.0
 
+        if self._hotpath_timing_debug:
+            post_wait_t0 = time.perf_counter()
         torch.cuda.current_stream(self.device).wait_stream(stream)
+        if self._hotpath_timing_debug:
+            post_wait_time_ms = (time.perf_counter() - post_wait_t0) * 1000.0
         return ElasticHotpathDemotionMetrics(
             demoted_pairs=num_pairs,
             kernel1_time_ms=float(kernel1_start.elapsed_time(kernel1_end)),
             kernel2_time_ms=float(kernel2_start.elapsed_time(kernel2_end)),
             success=True,
+            hotpath_demotion_ids_prepare_time_ms=ids_prepare_time_ms,
+            hotpath_demotion_layout_analyze_time_ms=layout_analyze_time_ms,
+            hotpath_demotion_ids_cpu_build_time_ms=ids_cpu_build_time_ms,
+            hotpath_demotion_ids_gpu_alloc_time_ms=ids_gpu_alloc_time_ms,
+            hotpath_demotion_ids_h2d_copy_time_ms=ids_h2d_copy_time_ms,
+            hotpath_demotion_wait_current_stream_time_ms=wait_current_stream_time_ms,
+            hotpath_demotion_kernel_launch_and_sync_time_ms=kernel_launch_and_sync_time_ms,
+            hotpath_demotion_post_wait_time_ms=post_wait_time_ms,
         )
 
     def _describe_tensor(self, name: str, tensor: torch.Tensor) -> str:

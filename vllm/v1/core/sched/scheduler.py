@@ -592,18 +592,41 @@ class Scheduler(SchedulerInterface):
             self._hotpath_demotion_attempt_steps += 1
 
         candidate_requests = self._get_prepare_scan_order_requests()
-        candidates = self.kv_cache_manager.collect_hotpath_demotion_candidate_pairs(
-            [request.request_id for request in candidate_requests],
-            target_pairs=target_pairs,
-            request_historical_frontiers=request_historical_frontiers,
-        )
-        if not candidates:
-            return True
+        if self._hotpath_timing_debug:
+            collect_filter_t0 = time.perf_counter()
+            candidates = self.kv_cache_manager.collect_hotpath_demotion_candidate_pairs(
+                [request.request_id for request in candidate_requests],
+                target_pairs=target_pairs,
+                request_historical_frontiers=request_historical_frontiers,
+            )
+            if not candidates:
+                self._record_hotpath_total_time(
+                    "hotpath_demotion_collect_filter",
+                    time.perf_counter() - collect_filter_t0,
+                )
+                return True
 
-        valid_candidates = self.kv_cache_manager.filter_hotpath_demotion_candidates(
-            candidates,
-            request_historical_frontiers=request_historical_frontiers,
-        )
+            valid_candidates = self.kv_cache_manager.filter_hotpath_demotion_candidates(
+                candidates,
+                request_historical_frontiers=request_historical_frontiers,
+            )
+            self._record_hotpath_total_time(
+                "hotpath_demotion_collect_filter",
+                time.perf_counter() - collect_filter_t0,
+            )
+        else:
+            candidates = self.kv_cache_manager.collect_hotpath_demotion_candidate_pairs(
+                [request.request_id for request in candidate_requests],
+                target_pairs=target_pairs,
+                request_historical_frontiers=request_historical_frontiers,
+            )
+            if not candidates:
+                return True
+
+            valid_candidates = self.kv_cache_manager.filter_hotpath_demotion_candidates(
+                candidates,
+                request_historical_frontiers=request_historical_frontiers,
+            )
         if not valid_candidates:
             return True
 
@@ -613,10 +636,38 @@ class Scheduler(SchedulerInterface):
             return True
 
         try:
-            metrics = self._hotpath_native_full_demoter(
-                [candidate.pair_gpu_block_id1 for candidate in valid_candidates],
-                [candidate.pair_gpu_block_id2 for candidate in valid_candidates],
-            )
+            if self._hotpath_timing_debug:
+                demoter_t0 = time.perf_counter()
+                metrics = self._hotpath_native_full_demoter(
+                    [candidate.pair_gpu_block_id1 for candidate in valid_candidates],
+                    [candidate.pair_gpu_block_id2 for candidate in valid_candidates],
+                )
+                self._record_hotpath_total_time(
+                    "hotpath_demotion_demoter_wall_time",
+                    time.perf_counter() - demoter_t0,
+                )
+                stats = self._hotpath_timing_stats
+                assert stats is not None
+                for key in (
+                    "hotpath_demotion_ids_prepare_time_ms",
+                    "hotpath_demotion_layout_analyze_time_ms",
+                    "hotpath_demotion_ids_cpu_build_time_ms",
+                    "hotpath_demotion_ids_gpu_alloc_time_ms",
+                    "hotpath_demotion_ids_h2d_copy_time_ms",
+                    "hotpath_demotion_wait_current_stream_time_ms",
+                    "hotpath_demotion_kernel_launch_and_sync_time_ms",
+                    "hotpath_demotion_post_wait_time_ms",
+                ):
+                    if key in metrics:
+                        total_key = key.replace("_time_ms", "_total_time_ms")
+                        stats[total_key] = stats.get(total_key, 0.0) + float(
+                            metrics[key]
+                        )
+            else:
+                metrics = self._hotpath_native_full_demoter(
+                    [candidate.pair_gpu_block_id1 for candidate in valid_candidates],
+                    [candidate.pair_gpu_block_id2 for candidate in valid_candidates],
+                )
         except Exception as exc:
             if self._closed_loop_debug_enabled:
                 self._hotpath_demotion_failed_steps += 1
@@ -638,12 +689,24 @@ class Scheduler(SchedulerInterface):
                 )
             return True
 
-        demoted_pairs, freed_blocks = (
-            self.kv_cache_manager.commit_hotpath_native_full_pairs_to_base(
-                valid_candidates,
-                request_historical_frontiers=request_historical_frontiers,
+        if self._hotpath_timing_debug:
+            commit_t0 = time.perf_counter()
+            demoted_pairs, freed_blocks = (
+                self.kv_cache_manager.commit_hotpath_native_full_pairs_to_base(
+                    valid_candidates,
+                    request_historical_frontiers=request_historical_frontiers,
+                )
             )
-        )
+            self._record_hotpath_total_time(
+                "hotpath_demotion_commit", time.perf_counter() - commit_t0
+            )
+        else:
+            demoted_pairs, freed_blocks = (
+                self.kv_cache_manager.commit_hotpath_native_full_pairs_to_base(
+                    valid_candidates,
+                    request_historical_frontiers=request_historical_frontiers,
+                )
+            )
 
         if self._closed_loop_debug_enabled:
             self._ensure_run_summary_fields_initialized()
@@ -713,6 +776,13 @@ class Scheduler(SchedulerInterface):
         calls_key = f"{name}_calls"
         stats[total_key] = stats.get(total_key, 0.0) + elapsed_sec * 1000.0
         stats[calls_key] = stats.get(calls_key, 0) + 1
+
+    def _record_hotpath_total_time(self, name: str, elapsed_sec: float) -> None:
+        stats = getattr(self, "_hotpath_timing_stats", None)
+        if stats is None:
+            return
+        total_key = f"{name}_total_time_ms"
+        stats[total_key] = stats.get(total_key, 0.0) + elapsed_sec * 1000.0
 
     def _record_run_summary_scheduler_step(self) -> None:
         if not self._closed_loop_debug_enabled:
@@ -912,6 +982,17 @@ class Scheduler(SchedulerInterface):
             "shortage_estimator_calls",
             "hotpath_demotion_total_time_ms",
             "hotpath_demotion_calls",
+            "hotpath_demotion_collect_filter_total_time_ms",
+            "hotpath_demotion_demoter_wall_time_ms",
+            "hotpath_demotion_commit_total_time_ms",
+            "hotpath_demotion_ids_prepare_total_time_ms",
+            "hotpath_demotion_layout_analyze_total_time_ms",
+            "hotpath_demotion_ids_cpu_build_total_time_ms",
+            "hotpath_demotion_ids_gpu_alloc_total_time_ms",
+            "hotpath_demotion_ids_h2d_copy_total_time_ms",
+            "hotpath_demotion_wait_current_stream_total_time_ms",
+            "hotpath_demotion_kernel_launch_and_sync_total_time_ms",
+            "hotpath_demotion_post_wait_total_time_ms",
             "ordinary_load_lookup_total_time_ms",
             "ordinary_load_lookup_calls",
             "restore_intent_emit_total_time_ms",
@@ -1234,20 +1315,27 @@ class Scheduler(SchedulerInterface):
         scheduled_timestamp = time.monotonic()
         shortage_blocks = self._run_running_block_shortage_estimator()
         is_pressure_step = shortage_blocks > 0
-        if self._hotpath_timing_debug:
-            demotion_t0 = time.perf_counter()
-            skip_waiting_admission = self._maybe_run_hotpath_native_full_demotion(
-                shortage_blocks,
-                request_historical_frontiers=historical_computed_frontiers,
-            )
-            self._record_hotpath_time(
-                "hotpath_demotion", time.perf_counter() - demotion_t0
-            )
+        if shortage_blocks > 0:
+            if self._hotpath_timing_debug:
+                demotion_t0 = time.perf_counter()
+                skip_waiting_admission = (
+                    self._maybe_run_hotpath_native_full_demotion(
+                        shortage_blocks,
+                        request_historical_frontiers=historical_computed_frontiers,
+                    )
+                )
+                self._record_hotpath_time(
+                    "hotpath_demotion", time.perf_counter() - demotion_t0
+                )
+            else:
+                skip_waiting_admission = (
+                    self._maybe_run_hotpath_native_full_demotion(
+                        shortage_blocks,
+                        request_historical_frontiers=historical_computed_frontiers,
+                    )
+                )
         else:
-            skip_waiting_admission = self._maybe_run_hotpath_native_full_demotion(
-                shortage_blocks,
-                request_historical_frontiers=historical_computed_frontiers,
-            )
+            skip_waiting_admission = False
 
         # First, schedule the RUNNING requests.
         running_t0 = time.perf_counter() if self._hotpath_timing_debug else None

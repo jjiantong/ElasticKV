@@ -232,6 +232,14 @@ class EngineCore:
         )
         kernel1_time_ms = 0.0
         kernel2_time_ms = 0.0
+        hotpath_demotion_ids_prepare_time_ms = 0.0
+        hotpath_demotion_layout_analyze_time_ms = 0.0
+        hotpath_demotion_ids_cpu_build_time_ms = 0.0
+        hotpath_demotion_ids_gpu_alloc_time_ms = 0.0
+        hotpath_demotion_ids_h2d_copy_time_ms = 0.0
+        hotpath_demotion_wait_current_stream_time_ms = 0.0
+        hotpath_demotion_kernel_launch_and_sync_time_ms = 0.0
+        hotpath_demotion_post_wait_time_ms = 0.0
         success = True
         for metrics in worker_metrics:
             kernel1_time_ms = max(
@@ -240,12 +248,78 @@ class EngineCore:
             kernel2_time_ms = max(
                 kernel2_time_ms, float(getattr(metrics, "kernel2_time_ms", 0.0))
             )
+            hotpath_demotion_ids_prepare_time_ms = max(
+                hotpath_demotion_ids_prepare_time_ms,
+                float(
+                    getattr(metrics, "hotpath_demotion_ids_prepare_time_ms", 0.0)
+                ),
+            )
+            hotpath_demotion_layout_analyze_time_ms = max(
+                hotpath_demotion_layout_analyze_time_ms,
+                float(
+                    getattr(metrics, "hotpath_demotion_layout_analyze_time_ms", 0.0)
+                ),
+            )
+            hotpath_demotion_ids_cpu_build_time_ms = max(
+                hotpath_demotion_ids_cpu_build_time_ms,
+                float(
+                    getattr(metrics, "hotpath_demotion_ids_cpu_build_time_ms", 0.0)
+                ),
+            )
+            hotpath_demotion_ids_gpu_alloc_time_ms = max(
+                hotpath_demotion_ids_gpu_alloc_time_ms,
+                float(
+                    getattr(metrics, "hotpath_demotion_ids_gpu_alloc_time_ms", 0.0)
+                ),
+            )
+            hotpath_demotion_ids_h2d_copy_time_ms = max(
+                hotpath_demotion_ids_h2d_copy_time_ms,
+                float(
+                    getattr(metrics, "hotpath_demotion_ids_h2d_copy_time_ms", 0.0)
+                ),
+            )
+            hotpath_demotion_wait_current_stream_time_ms = max(
+                hotpath_demotion_wait_current_stream_time_ms,
+                float(
+                    getattr(
+                        metrics,
+                        "hotpath_demotion_wait_current_stream_time_ms",
+                        0.0,
+                    )
+                ),
+            )
+            hotpath_demotion_kernel_launch_and_sync_time_ms = max(
+                hotpath_demotion_kernel_launch_and_sync_time_ms,
+                float(
+                    getattr(
+                        metrics,
+                        "hotpath_demotion_kernel_launch_and_sync_time_ms",
+                        0.0,
+                    )
+                ),
+            )
+            hotpath_demotion_post_wait_time_ms = max(
+                hotpath_demotion_post_wait_time_ms,
+                float(getattr(metrics, "hotpath_demotion_post_wait_time_ms", 0.0)),
+            )
             if not bool(getattr(metrics, "success", True)) and success:
                 success = False
         return {
             "success": success,
             "kernel1_time_ms": kernel1_time_ms,
             "kernel2_time_ms": kernel2_time_ms,
+            "hotpath_demotion_ids_prepare_time_ms": hotpath_demotion_ids_prepare_time_ms,
+            "hotpath_demotion_layout_analyze_time_ms": hotpath_demotion_layout_analyze_time_ms,
+            "hotpath_demotion_ids_cpu_build_time_ms": hotpath_demotion_ids_cpu_build_time_ms,
+            "hotpath_demotion_ids_gpu_alloc_time_ms": hotpath_demotion_ids_gpu_alloc_time_ms,
+            "hotpath_demotion_ids_h2d_copy_time_ms": hotpath_demotion_ids_h2d_copy_time_ms,
+            "hotpath_demotion_wait_current_stream_time_ms": (
+                hotpath_demotion_wait_current_stream_time_ms
+            ),
+            "hotpath_demotion_kernel_launch_and_sync_time_ms": (
+                hotpath_demotion_kernel_launch_and_sync_time_ms
+            ),
+            "hotpath_demotion_post_wait_time_ms": hotpath_demotion_post_wait_time_ms,
         }
 
     def _initialize_kv_caches(
