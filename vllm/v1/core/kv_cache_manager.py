@@ -204,6 +204,10 @@ class KVCacheManager:
         self._closed_loop_debug_enabled = (
             _elastic_closed_loop_debug_enabled_from_env()
         )
+        self._hotpath_timing_debug = (
+            os.environ.get("ELASTICKV_HOTPATH_TIMING_DEBUG", "") == "1"
+        )
+        self._hotpath_timing_stats = {} if self._hotpath_timing_debug else None
         self._last_backup_debug_log_at: float | None = None
         self._last_restore_debug_log_at: float | None = None
         self._cpu_full_backup_mismatch_events_total = 0
@@ -256,6 +260,26 @@ class KVCacheManager:
         self.empty_kv_cache_blocks = KVCacheBlocks(
             tuple(() for _ in range(self.num_kv_cache_groups))
         )
+
+    def _record_hotpath_time(self, name: str, elapsed_sec: float) -> None:
+        stats = getattr(self, "_hotpath_timing_stats", None)
+        if stats is None:
+            return
+        total_key = f"{name}_total_time_ms"
+        calls_key = f"{name}_calls"
+        stats[total_key] = stats.get(total_key, 0.0) + elapsed_sec * 1000.0
+        stats[calls_key] = stats.get(calls_key, 0) + 1
+
+    def get_hotpath_timing_fields(self) -> dict[str, int | float]:
+        stats = getattr(self, "_hotpath_timing_stats", None)
+        if stats is None:
+            return {}
+        return dict(stats)
+
+    def reset_hotpath_timing_counters(self) -> None:
+        stats = getattr(self, "_hotpath_timing_stats", None)
+        if stats is not None:
+            stats.clear()
 
     def _resolve_canonical_block_size(self) -> int:
         canonical_group_index = self._logical_block_canonical_group_index
@@ -734,6 +758,9 @@ class KVCacheManager:
         Returns:
             A list of new allocated blocks.
         """
+        allocate_t0 = (
+            time.perf_counter() if self._hotpath_timing_debug else None
+        )
         # When loading KV data asynchronously, we may have zero new tokens to
         # compute while still allocating slots for externally computed tokens.
         if num_new_tokens == 0 and num_external_computed_tokens == 0:
@@ -782,6 +809,10 @@ class KVCacheManager:
 
         if num_blocks_to_allocate > self.block_pool.get_num_free_blocks():
             # Cannot allocate new blocks
+            if allocate_t0 is not None:
+                self._record_hotpath_time(
+                    "kv_allocate_slots", time.perf_counter() - allocate_t0
+                )
             return None
 
         if (
@@ -835,6 +866,10 @@ class KVCacheManager:
         # P/D: delay caching blocks if we have to recv from
         # remote. Update state for locally cached blocks.
         if not self.enable_caching or delay_cache_blocks:
+            if allocate_t0 is not None:
+                self._record_hotpath_time(
+                    "kv_allocate_slots", time.perf_counter() - allocate_t0
+                )
             return self.create_kv_cache_blocks(new_blocks)
 
         # NOTE(woosuk): We want to commit (cache) up to num_local_computed_tokens
@@ -848,6 +883,10 @@ class KVCacheManager:
         )
         self.coordinator.cache_blocks(request, num_tokens_to_cache)
 
+        if allocate_t0 is not None:
+            self._record_hotpath_time(
+                "kv_allocate_slots", time.perf_counter() - allocate_t0
+            )
         return self.create_kv_cache_blocks(new_blocks)
 
     def free(self, request: Request) -> None:
@@ -1412,9 +1451,16 @@ class KVCacheManager:
             total_computed_tokens: The total number of computed tokens, including
                 local computed tokens and external computed tokens.
         """
+        remove_t0 = (
+            time.perf_counter() if self._hotpath_timing_debug else None
+        )
         self.coordinator.remove_skipped_blocks(request_id, total_computed_tokens)
         if self.enable_caching:
             self._sync_existing_logical_blocks(request_id)
+        if remove_t0 is not None:
+            self._record_hotpath_time(
+                "remove_skipped_blocks", time.perf_counter() - remove_t0
+            )
 
     def evict_blocks(self, block_ids: set[int]) -> None:
         """evict blocks from the prefix cache by their block IDs.

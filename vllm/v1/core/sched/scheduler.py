@@ -92,6 +92,10 @@ def _elastic_closed_loop_debug_interval_sec_from_env() -> float:
         return 5.0
 
 
+def _elastic_hotpath_timing_debug_enabled_from_env() -> bool:
+    return os.getenv("ELASTICKV_HOTPATH_TIMING_DEBUG", "") == "1"
+
+
 class Scheduler(SchedulerInterface):
     def __init__(
         self,
@@ -160,6 +164,10 @@ class Scheduler(SchedulerInterface):
         self._closed_loop_debug_interval_sec = (
             _elastic_closed_loop_debug_interval_sec_from_env()
         )
+        self._hotpath_timing_debug = (
+            _elastic_hotpath_timing_debug_enabled_from_env()
+        )
+        self._hotpath_timing_stats = {} if self._hotpath_timing_debug else None
         self._last_closed_loop_debug_log_at: float | None = None
         self._run_summary_prev_busy = False
         self._run_summary_seen_activity = False
@@ -677,18 +685,34 @@ class Scheduler(SchedulerInterface):
         )
 
     def _mark_run_summary_busy(self) -> None:
-        if not self._closed_loop_debug_enabled:
+        if not (
+            self._closed_loop_debug_enabled
+            or getattr(self, "_hotpath_timing_debug", False)
+        ):
             return
         self._ensure_run_summary_fields_initialized()
         self._run_summary_seen_activity = True
         self._run_summary_prev_busy = True
 
     def _ensure_run_summary_fields_initialized(self) -> None:
+        if not hasattr(self, "_hotpath_timing_debug"):
+            self._hotpath_timing_debug = False
+        if not hasattr(self, "_hotpath_timing_stats"):
+            self._hotpath_timing_stats = None
         if hasattr(self, "_run_summary_scheduler_steps"):
             return
         self._run_summary_prev_busy = False
         self._run_summary_seen_activity = False
         self._reset_run_summary_counters()
+
+    def _record_hotpath_time(self, name: str, elapsed_sec: float) -> None:
+        stats = getattr(self, "_hotpath_timing_stats", None)
+        if stats is None:
+            return
+        total_key = f"{name}_total_time_ms"
+        calls_key = f"{name}_calls"
+        stats[total_key] = stats.get(total_key, 0.0) + elapsed_sec * 1000.0
+        stats[calls_key] = stats.get(calls_key, 0) + 1
 
     def _record_run_summary_scheduler_step(self) -> None:
         if not self._closed_loop_debug_enabled:
@@ -745,7 +769,8 @@ class Scheduler(SchedulerInterface):
             self._run_summary_pressure_post_schedule_free_gpu_blocks_steps += 1
 
     def _observe_run_summary_queue_state(self) -> None:
-        if not self._closed_loop_debug_enabled:
+        hotpath_debug = getattr(self, "_hotpath_timing_debug", False)
+        if not (self._closed_loop_debug_enabled or hotpath_debug):
             return
         self._ensure_run_summary_fields_initialized()
         busy = len(self.running) > 0 or len(self.waiting) > 0
@@ -753,13 +778,18 @@ class Scheduler(SchedulerInterface):
             self._mark_run_summary_busy()
             return
         if self._run_summary_prev_busy and self._run_summary_seen_activity:
-            logger.info("%s", self._format_run_summary())
-            base_exec_summary = drain_base_exec_summary()
-            if base_exec_summary is not None:
-                logger.info("%s", base_exec_summary)
-            prefix_tail_exec_summary = drain_prefix_tail_exec_summary()
-            if prefix_tail_exec_summary is not None:
-                logger.info("%s", prefix_tail_exec_summary)
+            if self._closed_loop_debug_enabled:
+                logger.info("%s", self._format_run_summary())
+                base_exec_summary = drain_base_exec_summary()
+                if base_exec_summary is not None:
+                    logger.info("%s", base_exec_summary)
+                prefix_tail_exec_summary = drain_prefix_tail_exec_summary()
+                if prefix_tail_exec_summary is not None:
+                    logger.info("%s", prefix_tail_exec_summary)
+            if hotpath_debug:
+                summary = self._format_hotpath_timing_summary()
+                if summary is not None:
+                    logger.info("%s", summary)
             self._reset_run_summary_counters()
             self._run_summary_seen_activity = False
         self._run_summary_prev_busy = False
@@ -781,6 +811,19 @@ class Scheduler(SchedulerInterface):
         self._run_summary_pressure_post_schedule_free_gpu_blocks_steps = 0
         self._run_summary_pressure_post_schedule_free_gpu_blocks_min = 0
         self._run_summary_pressure_post_schedule_free_gpu_blocks_max = 0
+        stats = getattr(self, "_hotpath_timing_stats", None)
+        if stats is not None:
+            stats.clear()
+        kv_cache_manager = getattr(self, "kv_cache_manager", None)
+        if kv_cache_manager is not None and hasattr(
+            kv_cache_manager, "reset_hotpath_timing_counters"
+        ):
+            kv_cache_manager.reset_hotpath_timing_counters()
+        connector = getattr(self, "connector", None)
+        if connector is not None and hasattr(
+            connector, "reset_hotpath_timing_counters"
+        ):
+            connector.reset_hotpath_timing_counters()
 
     def _format_run_summary(self) -> str:
         self._ensure_run_summary_fields_initialized()
@@ -837,6 +880,63 @@ class Scheduler(SchedulerInterface):
             self._run_summary_pressure_post_schedule_free_gpu_blocks_min,
             self._run_summary_pressure_post_schedule_free_gpu_blocks_max,
         )
+
+    def _format_hotpath_timing_summary(self) -> str | None:
+        stats = getattr(self, "_hotpath_timing_stats", None)
+        fields = dict(stats) if stats is not None else {}
+        if self._shortage_estimator_steps > 0:
+            fields["shortage_estimator_total_time_ms"] = (
+                self._shortage_estimator_total_time_ms
+            )
+            fields["shortage_estimator_calls"] = self._shortage_estimator_steps
+        kv_cache_manager = getattr(self, "kv_cache_manager", None)
+        if kv_cache_manager is not None and hasattr(
+            kv_cache_manager, "get_hotpath_timing_fields"
+        ):
+            fields.update(kv_cache_manager.get_hotpath_timing_fields())
+        connector = getattr(self, "connector", None)
+        if connector is not None and hasattr(
+            connector, "get_hotpath_timing_fields"
+        ):
+            fields.update(connector.get_hotpath_timing_fields())
+        ordered_fields = [
+            "scheduler_schedule_total_time_ms",
+            "scheduler_schedule_calls",
+            "scheduler_update_from_output_total_time_ms",
+            "scheduler_update_from_output_calls",
+            "running_schedule_total_time_ms",
+            "running_schedule_calls",
+            "waiting_schedule_total_time_ms",
+            "waiting_schedule_calls",
+            "shortage_estimator_total_time_ms",
+            "shortage_estimator_calls",
+            "hotpath_demotion_total_time_ms",
+            "hotpath_demotion_calls",
+            "ordinary_load_lookup_total_time_ms",
+            "ordinary_load_lookup_calls",
+            "restore_intent_emit_total_time_ms",
+            "restore_intent_emit_calls",
+            "connector_meta_build_total_time_ms",
+            "connector_meta_build_calls",
+            "backup_store_plan_total_time_ms",
+            "backup_store_plan_calls",
+            "kv_allocate_slots_total_time_ms",
+            "kv_allocate_slots_calls",
+            "remove_skipped_blocks_total_time_ms",
+            "remove_skipped_blocks_calls",
+        ]
+        tokens = []
+        for key in ordered_fields:
+            if key not in fields:
+                continue
+            value = fields[key]
+            if key.endswith("_total_time_ms"):
+                tokens.append(f"{key}={float(value):.3f}")
+            else:
+                tokens.append(f"{key}={int(value)}")
+        if not tokens:
+            return None
+        return "[ElasticKV][HotPathTimingScheduler] " + " ".join(tokens)
 
     def _format_closed_loop_debug_summary(
         self,
@@ -1084,11 +1184,19 @@ class Scheduler(SchedulerInterface):
         self.kv_cache_manager.maybe_log_restore_debug_summary()
 
     def schedule(self) -> SchedulerOutput:
+        schedule_t0 = (
+            time.perf_counter() if self._hotpath_timing_debug else None
+        )
         self._scheduler_steps += 1
-        if self._closed_loop_debug_enabled and (
+        if (
+            self._closed_loop_debug_enabled or self._hotpath_timing_debug
+        ) and (
             len(self.running) > 0 or len(self.waiting) > 0
         ):
             self._mark_run_summary_busy()
+        if self._closed_loop_debug_enabled and (
+            len(self.running) > 0 or len(self.waiting) > 0
+        ):
             self._record_run_summary_scheduler_step()
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
@@ -1126,12 +1234,23 @@ class Scheduler(SchedulerInterface):
         scheduled_timestamp = time.monotonic()
         shortage_blocks = self._run_running_block_shortage_estimator()
         is_pressure_step = shortage_blocks > 0
-        skip_waiting_admission = self._maybe_run_hotpath_native_full_demotion(
-            shortage_blocks,
-            request_historical_frontiers=historical_computed_frontiers,
-        )
+        if self._hotpath_timing_debug:
+            demotion_t0 = time.perf_counter()
+            skip_waiting_admission = self._maybe_run_hotpath_native_full_demotion(
+                shortage_blocks,
+                request_historical_frontiers=historical_computed_frontiers,
+            )
+            self._record_hotpath_time(
+                "hotpath_demotion", time.perf_counter() - demotion_t0
+            )
+        else:
+            skip_waiting_admission = self._maybe_run_hotpath_native_full_demotion(
+                shortage_blocks,
+                request_historical_frontiers=historical_computed_frontiers,
+            )
 
         # First, schedule the RUNNING requests.
+        running_t0 = time.perf_counter() if self._hotpath_timing_debug else None
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
             request = self.running[req_index]
@@ -1332,6 +1451,10 @@ class Scheduler(SchedulerInterface):
                     self.encoder_cache_manager.allocate(request, i)
                     if self.ec_connector is not None:
                         self.ec_connector.update_state_after_alloc(request, i)
+        if running_t0 is not None:
+            self._record_hotpath_time(
+                "running_schedule", time.perf_counter() - running_t0
+            )
 
         # Record the LoRAs in scheduled_running_reqs
         scheduled_loras: set[int] = set()
@@ -1346,8 +1469,10 @@ class Scheduler(SchedulerInterface):
         # Use a temporary RequestQueue to collect requests that need to be
         # skipped and put back at the head of the waiting queue later
         skipped_waiting_requests = create_request_queue(self.policy)
+        external_load_encoder_input: list[int] | None = None
 
         # Next, schedule the WAITING requests.
+        waiting_t0 = time.perf_counter() if self._hotpath_timing_debug else None
         if not preempted_reqs and not skip_waiting_admission:
             while self.waiting and token_budget > 0:
                 if len(self.running) == self.max_num_running_reqs:
@@ -1623,11 +1748,15 @@ class Scheduler(SchedulerInterface):
                         self.encoder_cache_manager.allocate(request, i)
                     encoder_compute_budget = new_encoder_compute_budget
                 # Allocate for external load encoder cache
-                if external_load_encoder_input:
-                    for i in external_load_encoder_input:
-                        self.encoder_cache_manager.allocate(request, i)
-                        if self.ec_connector is not None:
-                            self.ec_connector.update_state_after_alloc(request, i)
+            if external_load_encoder_input:
+                for i in external_load_encoder_input:
+                    self.encoder_cache_manager.allocate(request, i)
+                    if self.ec_connector is not None:
+                        self.ec_connector.update_state_after_alloc(request, i)
+        if waiting_t0 is not None:
+            self._record_hotpath_time(
+                "waiting_schedule", time.perf_counter() - waiting_t0
+            )
         # Put back any skipped requests at the head of the waiting queue
         if skipped_waiting_requests:
             self.waiting.prepend_requests(skipped_waiting_requests)
@@ -1740,11 +1869,23 @@ class Scheduler(SchedulerInterface):
                 getattr(self, "max_restore_pairs_per_step", 8),
             )
             if restore_budget_pairs > 0:
-                self._emit_restore_intents(
-                    scheduled_base_ready_req_ids_in_order,
-                    elastic_restore_tasks,
-                    elastic_attention_request_metadata=elastic_attention_request_metadata,
-                )
+                if self._hotpath_timing_debug:
+                    restore_t0 = time.perf_counter()
+                    self._emit_restore_intents(
+                        scheduled_base_ready_req_ids_in_order,
+                        elastic_restore_tasks,
+                        elastic_attention_request_metadata=elastic_attention_request_metadata,
+                    )
+                    self._record_hotpath_time(
+                        "restore_intent_emit",
+                        time.perf_counter() - restore_t0,
+                    )
+                else:
+                    self._emit_restore_intents(
+                        scheduled_base_ready_req_ids_in_order,
+                        elastic_restore_tasks,
+                        elastic_attention_request_metadata=elastic_attention_request_metadata,
+                    )
         self.kv_cache_manager.maybe_log_backup_debug_summary()
         step_exact_ready_requests = sum(
             readiness == ElasticRequestReadiness.EXACT_READY
@@ -1789,9 +1930,17 @@ class Scheduler(SchedulerInterface):
         # 2. Wrap up all the KV cache load / save ops into an opaque object
         # 3. Clear the internal states of the connector
         if self.connector is not None:
-            meta: KVConnectorMetadata = self.connector.build_connector_meta(
-                scheduler_output
-            )
+            if self._hotpath_timing_debug:
+                connector_meta_t0 = time.perf_counter()
+                meta: KVConnectorMetadata = self.connector.build_connector_meta(
+                    scheduler_output
+                )
+                self._record_hotpath_time(
+                    "connector_meta_build",
+                    time.perf_counter() - connector_meta_t0,
+                )
+            else:
+                meta = self.connector.build_connector_meta(scheduler_output)
             scheduler_output.kv_connector_metadata = meta
 
         # Build the connector meta for ECConnector
@@ -1812,6 +1961,10 @@ class Scheduler(SchedulerInterface):
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
         self._observe_run_summary_queue_state()
+        if schedule_t0 is not None:
+            self._record_hotpath_time(
+                "scheduler_schedule", time.perf_counter() - schedule_t0
+            )
         return scheduler_output
 
     def _preempt_request(self, request: Request, timestamp: float) -> None:
@@ -2152,6 +2305,9 @@ class Scheduler(SchedulerInterface):
         scheduler_output: SchedulerOutput,
         model_runner_output: ModelRunnerOutput,
     ) -> dict[int, EngineCoreOutputs]:
+        update_t0 = (
+            time.perf_counter() if self._hotpath_timing_debug else None
+        )
         sampled_token_ids = model_runner_output.sampled_token_ids
         logprobs = model_runner_output.logprobs
         prompt_logprobs_dict = model_runner_output.prompt_logprobs_dict
@@ -2435,6 +2591,11 @@ class Scheduler(SchedulerInterface):
                 engine_core_outputs[0] = eco = EngineCoreOutputs()
             eco.scheduler_stats = stats
 
+        if update_t0 is not None:
+            self._record_hotpath_time(
+                "scheduler_update_from_output",
+                time.perf_counter() - update_t0,
+            )
         return engine_core_outputs
 
     def _handle_stopped_request(self, request: Request) -> bool:

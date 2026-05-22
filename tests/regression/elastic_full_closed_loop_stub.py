@@ -2637,6 +2637,145 @@ def test_run_summary_disabled_with_debug_env_off(monkeypatch):
         scheduler_mod.logger = scheduler_logger
 
 
+def test_hotpath_timing_summary_logs_and_resets(monkeypatch):
+    monkeypatch.setenv("ELASTICKV_HOTPATH_TIMING_DEBUG", "1")
+    scheduler_mod = _load_scheduler_module()
+
+    logged: list[str] = []
+    reset_markers: list[str] = []
+
+    class FakeLogger:
+        def info(self, msg, *args):
+            logged.append(msg % args if args else msg)
+
+    scheduler_logger = scheduler_mod.logger
+    scheduler_mod.logger = FakeLogger()
+    try:
+        scheduler = object.__new__(scheduler_mod.Scheduler)
+        scheduler._closed_loop_debug_enabled = False
+        scheduler._hotpath_timing_debug = True
+        scheduler._hotpath_timing_stats = {
+            "scheduler_schedule_total_time_ms": 1.5,
+            "scheduler_schedule_calls": 1,
+            "scheduler_update_from_output_total_time_ms": 2.5,
+            "scheduler_update_from_output_calls": 1,
+            "running_schedule_total_time_ms": 3.5,
+            "running_schedule_calls": 1,
+        }
+        scheduler._shortage_estimator_steps = 2
+        scheduler._shortage_estimator_total_time_ms = 4.5
+        scheduler.running = []
+        scheduler.waiting = []
+        scheduler.kv_cache_manager = SimpleNamespace(
+            get_hotpath_timing_fields=lambda: {
+                "kv_allocate_slots_total_time_ms": 5.5,
+                "kv_allocate_slots_calls": 2,
+                "remove_skipped_blocks_total_time_ms": 6.5,
+                "remove_skipped_blocks_calls": 2,
+            },
+            reset_hotpath_timing_counters=lambda: reset_markers.append("kv"),
+        )
+        scheduler.connector = SimpleNamespace(
+            get_hotpath_timing_fields=lambda: {
+                "ordinary_load_lookup_total_time_ms": 7.5,
+                "ordinary_load_lookup_calls": 1,
+                "connector_meta_build_total_time_ms": 8.5,
+                "connector_meta_build_calls": 1,
+                "backup_store_plan_total_time_ms": 9.5,
+                "backup_store_plan_calls": 1,
+            },
+            reset_hotpath_timing_counters=lambda: reset_markers.append(
+                "connector"
+            ),
+        )
+        _init_run_summary_fields(scheduler)
+        scheduler._run_summary_prev_busy = True
+        scheduler._run_summary_seen_activity = True
+
+        scheduler._observe_run_summary_queue_state()
+
+        assert len(logged) == 1
+        summary = logged[0]
+        assert summary.startswith("[ElasticKV][HotPathTimingScheduler] ")
+        fields = _parse_summary_fields(summary)
+        assert fields["scheduler_schedule_total_time_ms"] == "1.500"
+        assert fields["scheduler_schedule_calls"] == "1"
+        assert fields["scheduler_update_from_output_total_time_ms"] == "2.500"
+        assert fields["shortage_estimator_total_time_ms"] == "4.500"
+        assert fields["shortage_estimator_calls"] == "2"
+        assert fields["kv_allocate_slots_total_time_ms"] == "5.500"
+        assert fields["remove_skipped_blocks_total_time_ms"] == "6.500"
+        assert fields["ordinary_load_lookup_total_time_ms"] == "7.500"
+        assert fields["connector_meta_build_total_time_ms"] == "8.500"
+        assert fields["backup_store_plan_total_time_ms"] == "9.500"
+        assert scheduler._hotpath_timing_stats == {}
+        assert reset_markers == ["kv", "connector"]
+    finally:
+        scheduler_mod.logger = scheduler_logger
+
+
+def test_hotpath_timing_summary_disabled_when_env_off(monkeypatch):
+    monkeypatch.setenv("ELASTICKV_HOTPATH_TIMING_DEBUG", "0")
+    scheduler_mod = _load_scheduler_module()
+
+    logged: list[str] = []
+
+    class FakeLogger:
+        def info(self, msg, *args):
+            logged.append(msg % args if args else msg)
+
+    scheduler_logger = scheduler_mod.logger
+    scheduler_mod.logger = FakeLogger()
+    try:
+        scheduler = object.__new__(scheduler_mod.Scheduler)
+        scheduler._closed_loop_debug_enabled = False
+        scheduler._hotpath_timing_debug = False
+        scheduler._hotpath_timing_stats = None
+        scheduler.running = []
+        scheduler.waiting = []
+        scheduler.kv_cache_manager = SimpleNamespace()
+        scheduler.connector = None
+        _init_run_summary_fields(scheduler)
+        scheduler._run_summary_prev_busy = True
+        scheduler._run_summary_seen_activity = True
+
+        scheduler._observe_run_summary_queue_state()
+
+        assert logged == []
+    finally:
+        scheduler_mod.logger = scheduler_logger
+
+
+def test_kv_manager_hotpath_timing_debug_off_does_not_call_perf_counter(monkeypatch):
+    kv_manager_mod, _ = _load_kv_cache_manager_module()
+
+    def fail_perf_counter():
+        raise AssertionError("perf_counter should not be called")
+
+    monkeypatch.setattr(kv_manager_mod.time, "perf_counter", fail_perf_counter)
+
+    manager = object.__new__(kv_manager_mod.KVCacheManager)
+    manager._hotpath_timing_debug = False
+    manager._hotpath_timing_stats = None
+    manager.enable_caching = False
+    manager.coordinator = SimpleNamespace(
+        remove_skipped_blocks=lambda request_id, total_tokens: None
+    )
+
+    manager.remove_skipped_blocks("req-1", 16)
+
+
+def test_gpu_model_runner_hotpath_timing_only_wraps_attention_metadata():
+    source = (ROOT / "vllm/v1/worker/gpu_model_runner.py").read_text()
+    assert "build_attention_metadata_total_time_ms" in source
+    assert "[ElasticKV][HotPathTimingWorker]" in source
+
+    sample_start = source.index("def sample_tokens(")
+    sample_section = source[sample_start:]
+    assert "_record_hotpath_time(" not in sample_section
+    assert "HotPathTimingWorker" not in sample_section
+
+
 def test_backup_store_debug_not_replaced_and_both_envs_can_enable(monkeypatch):
     monkeypatch.setenv("ELASTICKV_CLOSED_LOOP_DEBUG", "1")
     monkeypatch.setenv("BACKUP_STORE_DEBUG", "1")

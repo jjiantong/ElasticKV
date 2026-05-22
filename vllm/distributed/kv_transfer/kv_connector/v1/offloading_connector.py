@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import os
+import time
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -193,6 +194,14 @@ class OffloadingConnector(KVConnectorBase_V1):
         assert self.connector_scheduler is not None
         return self.connector_scheduler.take_events()
 
+    def get_hotpath_timing_fields(self) -> dict[str, int | float]:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.get_hotpath_timing_fields()
+
+    def reset_hotpath_timing_counters(self) -> None:
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.reset_hotpath_timing_counters()
+
 
 class OffloadingConnectorScheduler:
     """Implementation of Scheduler side methods"""
@@ -223,6 +232,30 @@ class OffloadingConnectorScheduler:
         self._backup_store_touch_blocks_sum = 0
         self._backup_store_touch_calls = 0
         self._backup_store_touch_full_prefix_avoided = 0
+        self._hotpath_timing_debug = (
+            os.environ.get("ELASTICKV_HOTPATH_TIMING_DEBUG", "") == "1"
+        )
+        self._hotpath_timing_stats = {} if self._hotpath_timing_debug else None
+
+    def _record_hotpath_time(self, name: str, elapsed_sec: float) -> None:
+        stats = getattr(self, "_hotpath_timing_stats", None)
+        if stats is None:
+            return
+        total_key = f"{name}_total_time_ms"
+        calls_key = f"{name}_calls"
+        stats[total_key] = stats.get(total_key, 0.0) + elapsed_sec * 1000.0
+        stats[calls_key] = stats.get(calls_key, 0) + 1
+
+    def get_hotpath_timing_fields(self) -> dict[str, int | float]:
+        stats = getattr(self, "_hotpath_timing_stats", None)
+        if stats is None:
+            return {}
+        return dict(stats)
+
+    def reset_hotpath_timing_counters(self) -> None:
+        stats = getattr(self, "_hotpath_timing_stats", None)
+        if stats is not None:
+            stats.clear()
 
     def get_backup_store_debug_snapshot(self) -> dict[str, int]:
         return {
@@ -268,6 +301,10 @@ class OffloadingConnectorScheduler:
                 - `True` if tokens will be loaded asynchronously
                   (between scheduler steps).
         """
+        lookup_t0 = None
+        if self._hotpath_timing_debug and getattr(request, "num_preemptions", 0) > 0:
+            lookup_t0 = time.perf_counter()
+
         num_blocks = request.num_tokens // self.offloaded_block_size
 
         assert len(request.block_hashes) // self.block_size_factor == num_blocks
@@ -278,6 +315,10 @@ class OffloadingConnectorScheduler:
         full_block_tokens = self.offloaded_block_size * num_blocks
         if full_block_tokens - num_computed_tokens < self.offloaded_block_size:
             # we can load less than a block, skip
+            if lookup_t0 is not None:
+                self._record_hotpath_time(
+                    "ordinary_load_lookup", time.perf_counter() - lookup_t0
+                )
             return 0, False
 
         start_block_idx = num_computed_tokens // self.offloaded_block_size
@@ -286,8 +327,16 @@ class OffloadingConnectorScheduler:
         )
         if hits is None:
             # indicates a lookup that should be tried later
+            if lookup_t0 is not None:
+                self._record_hotpath_time(
+                    "ordinary_load_lookup", time.perf_counter() - lookup_t0
+                )
             return None, False
         if hits == 0:
+            if lookup_t0 is not None:
+                self._record_hotpath_time(
+                    "ordinary_load_lookup", time.perf_counter() - lookup_t0
+                )
             return 0, False
 
         num_hit_tokens = (
@@ -300,6 +349,10 @@ class OffloadingConnectorScheduler:
             num_computed_tokens,
         )
         if num_hit_tokens < self.offloaded_block_size:
+            if lookup_t0 is not None:
+                self._record_hotpath_time(
+                    "ordinary_load_lookup", time.perf_counter() - lookup_t0
+                )
             return 0, False
 
         if self._blocks_being_loaded:
@@ -316,8 +369,17 @@ class OffloadingConnectorScheduler:
                     " being loaded",
                     request.request_id,
                 )
+                if lookup_t0 is not None:
+                    self._record_hotpath_time(
+                        "ordinary_load_lookup",
+                        time.perf_counter() - lookup_t0,
+                    )
                 return None, False
 
+        if lookup_t0 is not None:
+            self._record_hotpath_time(
+                "ordinary_load_lookup", time.perf_counter() - lookup_t0
+            )
         return num_hit_tokens, True
 
     def update_state_after_alloc(
@@ -367,6 +429,7 @@ class OffloadingConnectorScheduler:
             self._blocks_being_loaded.update(req_blocks_being_loaded)
 
     def _get_reqs_to_store(self, scheduler_output: SchedulerOutput):
+        store_t0 = time.perf_counter() if self._hotpath_timing_debug else None
         reqs_to_store: dict[ReqId, TransferSpec] = {}
         elastic_backup_targets: dict[ReqId, list[ElasticKVBackupTarget]] = {}
         # iterate over both new and cached requests
@@ -449,11 +512,16 @@ class OffloadingConnectorScheduler:
                 len(block_hashes_to_store),
                 start_block_idx,
             )
+        if store_t0 is not None:
+            self._record_hotpath_time(
+                "backup_store_plan", time.perf_counter() - store_t0
+            )
         return reqs_to_store, elastic_backup_targets
 
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> KVConnectorMetadata:
+        meta_t0 = time.perf_counter() if self._hotpath_timing_debug else None
         reqs_to_store, elastic_backup_targets = self._get_reqs_to_store(
             scheduler_output
         )
@@ -486,6 +554,10 @@ class OffloadingConnectorScheduler:
                 self.manager.complete_store(block_hashes)
                 block_hashes.clear()
 
+        if meta_t0 is not None:
+            self._record_hotpath_time(
+                "connector_meta_build", time.perf_counter() - meta_t0
+            )
         return meta
 
     def update_connector_output(self, connector_output: KVConnectorOutput):

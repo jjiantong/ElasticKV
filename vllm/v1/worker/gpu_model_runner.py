@@ -4,6 +4,7 @@
 import functools
 import gc
 import itertools
+import os
 import threading
 import time
 from collections import defaultdict
@@ -728,6 +729,12 @@ class GPUModelRunner(
         self.elastic_transition_engine = ElasticTransitionEngine(device=self.device)
         self.mamba_state_idx: dict[str, int] = {}
         self.layerwise_nvtx_hooks_registered = False
+        self._hotpath_timing_debug = (
+            os.environ.get("ELASTICKV_HOTPATH_TIMING_DEBUG", "") == "1"
+        )
+        self._hotpath_timing_stats = {} if self._hotpath_timing_debug else None
+        self._hotpath_timing_last_log_at: float | None = None
+        self._hotpath_timing_interval_sec = 20.0
 
     def update_max_model_len(self, max_model_len: int) -> None:
         self.max_model_len = max_model_len
@@ -735,6 +742,36 @@ class GPUModelRunner(
             draft_config = self.speculative_config.draft_model_config
             if draft_config is None or draft_config.max_model_len is None:
                 self.effective_drafter_max_model_len = self.max_model_len
+
+    def _record_hotpath_time(self, name: str, elapsed_sec: float) -> None:
+        stats = getattr(self, "_hotpath_timing_stats", None)
+        if stats is None:
+            return
+        total_key = f"{name}_total_time_ms"
+        calls_key = f"{name}_calls"
+        stats[total_key] = stats.get(total_key, 0.0) + elapsed_sec * 1000.0
+        stats[calls_key] = stats.get(calls_key, 0) + 1
+
+    def _maybe_log_hotpath_timing_summary(self) -> None:
+        stats = getattr(self, "_hotpath_timing_stats", None)
+        if not stats:
+            return
+        now = time.monotonic()
+        if (
+            self._hotpath_timing_last_log_at is not None
+            and (now - self._hotpath_timing_last_log_at)
+            < self._hotpath_timing_interval_sec
+        ):
+            return
+        self._hotpath_timing_last_log_at = now
+        logger.info(
+            "[ElasticKV][HotPathTimingWorker] "
+            "build_attention_metadata_total_time_ms=%.3f "
+            "build_attention_metadata_calls=%d",
+            float(stats.get("build_attention_metadata_total_time_ms", 0.0)),
+            int(stats.get("build_attention_metadata_calls", 0)),
+        )
+        stats.clear()
 
     def _attach_transition_feedback(
         self, kv_connector_output: KVConnectorOutput | None
@@ -1780,6 +1817,7 @@ class GPUModelRunner(
         """
         :return: tuple[attn_metadata, spec_decode_common_attn_metadata]
         """
+        build_t0 = time.perf_counter() if self._hotpath_timing_debug else None
         # Attention metadata is not needed for attention free models
         if len(self.kv_cache_config.kv_cache_groups) == 0:
             return {}, None
@@ -2193,6 +2231,11 @@ class GPUModelRunner(
                 spec_decode_common_attn_metadata.unpadded(num_tokens, num_reqs)
             )
 
+        if build_t0 is not None:
+            self._record_hotpath_time(
+                "build_attention_metadata", time.perf_counter() - build_t0
+            )
+            self._maybe_log_hotpath_timing_summary()
         return attn_metadata, spec_decode_common_attn_metadata
 
     def _compute_cascade_attn_prefix_lens(

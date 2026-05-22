@@ -382,6 +382,54 @@ def test_get_reqs_to_store_still_touches_new_hashes_when_store_is_deduped():
     assert backup_targets == {}
 
 
+def test_hotpath_timing_fields_track_lookup_and_plan(monkeypatch):
+    monkeypatch.setenv("ELASTICKV_HOTPATH_TIMING_DEBUG", "1")
+    module = _install_offloading_connector_stubs()
+    prepare_store_output_cls = sys.modules[
+        "vllm.v1.kv_offload.abstract"
+    ].PrepareStoreOutput
+    store_spec = module.GPULoadStoreSpec([700])
+    manager = _FakeManager(
+        prepare_store_output_cls(
+            block_hashes_to_store=["h3"],
+            store_spec=store_spec,
+            block_hashes_evicted=[],
+        )
+    )
+    manager.lookup = lambda block_hashes: 1
+    scheduler = module.OffloadingConnectorScheduler(_make_spec(manager))
+
+    request = SimpleNamespace(
+        request_id="req-load",
+        num_tokens=4,
+        num_preemptions=1,
+        block_hashes=["h0", "h1", "h2", "h3"],
+    )
+    ext_tokens, load_async = scheduler.get_num_new_matched_tokens(request, 0)
+    assert (ext_tokens, load_async) == (1, True)
+
+    req = SimpleNamespace(
+        request_id="req-store",
+        num_computed_tokens=3,
+        block_hashes=["h0", "h1", "h2", "h3"],
+    )
+    scheduler._requests["req-store"] = req
+    scheduler._request_block_ids["req-store"] = [100, 101, 102]
+    scheduler._next_stored_block_idx["req-store"] = 3
+    scheduler_output = SimpleNamespace(
+        yield_req_data=[("req-store", [[103]], False)],
+        num_scheduled_tokens={"req-store": 1},
+        elastic_restore_tasks=[],
+        preempted_req_ids=set(),
+    )
+    scheduler.build_connector_meta(scheduler_output)
+
+    fields = scheduler.get_hotpath_timing_fields()
+    assert fields["ordinary_load_lookup_calls"] == 1
+    assert fields["backup_store_plan_calls"] == 1
+    assert fields["connector_meta_build_calls"] == 1
+
+
 @dataclasses.dataclass
 class _FakeMediumSpec:
     label: str
