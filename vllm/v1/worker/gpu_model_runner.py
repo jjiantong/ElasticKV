@@ -724,6 +724,10 @@ class GPUModelRunner(
         self.execute_model_state: ExecuteModelState | None = None
         self.kv_connector_output: KVConnectorOutput | None = None
         self.elastic_transition_engine = ElasticTransitionEngine(device=self.device)
+        self._last_kv_use_event: torch.cuda.Event | None = None
+        self._last_kv_use_event_recorded = False
+        if self.device.type == "cuda" and torch.cuda.is_available():
+            self._last_kv_use_event = torch.cuda.Event()
         self.mamba_state_idx: dict[str, int] = {}
         self.layerwise_nvtx_hooks_registered = False
         self._hotpath_timing_debug = (
@@ -859,10 +863,14 @@ class GPUModelRunner(
         pair_gpu_block_id1: list[int] | tuple[int, ...],
         pair_gpu_block_id2: list[int] | tuple[int, ...],
     ):
+        last_kv_use_event = (
+            self._last_kv_use_event if self._last_kv_use_event_recorded else None
+        )
         return self.elastic_transition_engine.demote_native_full_pairs_to_base_inplace_sync(
             block_tensors=tuple(self._iter_unique_elastic_kv_cache_tensors()),
             pair_gpu_block_id1=pair_gpu_block_id1,
             pair_gpu_block_id2=pair_gpu_block_id2,
+            last_kv_use_event=last_kv_use_event,
         )
 
     def reset_mm_cache(self) -> None:
@@ -3871,6 +3879,16 @@ class GPUModelRunner(
                     **model_kwargs,
                 ),
             )
+
+        self._last_kv_use_event_recorded = False
+        if self._last_kv_use_event is not None:
+            try:
+                torch.cuda.current_stream(self.device).record_event(
+                    self._last_kv_use_event
+                )
+                self._last_kv_use_event_recorded = True
+            except RuntimeError:
+                self._last_kv_use_event_recorded = False
 
         harvest_attention_timings()
         with record_function_or_nullcontext("gpu_model_runner: postprocess"):

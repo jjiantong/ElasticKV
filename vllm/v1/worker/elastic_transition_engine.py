@@ -638,6 +638,7 @@ class ElasticTransitionEngine:
         block_tensors: list[torch.Tensor] | tuple[torch.Tensor, ...],
         pair_gpu_block_id1: list[int] | tuple[int, ...],
         pair_gpu_block_id2: list[int] | tuple[int, ...],
+        last_kv_use_event: torch.cuda.Event | None = None,
     ) -> ElasticHotpathDemotionMetrics:
         if len(pair_gpu_block_id1) != len(pair_gpu_block_id2):
             raise ValueError("A/B block id lists must have the same length")
@@ -699,18 +700,21 @@ class ElasticTransitionEngine:
         if self._hotpath_timing_debug:
             ids_cpu_build_time_ms = (time.perf_counter() - ids_cpu_build_t0) * 1000.0
 
-        if self._hotpath_timing_debug:
-            ids_h2d_copy_t0 = time.perf_counter()
-        ids_a_buf[:num_pairs].copy_(ids_a_cpu_view)
-        ids_b_buf[:num_pairs].copy_(ids_b_cpu_view)
         ids_a_view = ids_a_buf[:num_pairs]
         ids_b_view = ids_b_buf[:num_pairs]
-        if self._hotpath_timing_debug:
-            ids_h2d_copy_time_ms = (time.perf_counter() - ids_h2d_copy_t0) * 1000.0
-            ids_prepare_time_ms = (time.perf_counter() - ids_prepare_t0) * 1000.0
 
         stream = self._prepare_stream
         assert stream is not None
+        if last_kv_use_event is not None:
+            stream.wait_event(last_kv_use_event)
+        else:
+            if self._hotpath_timing_debug:
+                wait_current_stream_t0 = time.perf_counter()
+            stream.wait_stream(torch.cuda.current_stream(self.device))
+            if self._hotpath_timing_debug:
+                wait_current_stream_time_ms = (
+                    time.perf_counter() - wait_current_stream_t0
+                ) * 1000.0
         total_start = torch.cuda.Event(enable_timing=True)
         total_end = torch.cuda.Event(enable_timing=True)
         kernel1_start = torch.cuda.Event(enable_timing=True)
@@ -721,6 +725,13 @@ class ElasticTransitionEngine:
         if self._hotpath_timing_debug:
             kernel_launch_t0 = time.perf_counter()
         with torch.cuda.stream(stream):
+            if self._hotpath_timing_debug:
+                ids_h2d_copy_t0 = time.perf_counter()
+            ids_a_buf[:num_pairs].copy_(ids_a_cpu_view)
+            ids_b_buf[:num_pairs].copy_(ids_b_cpu_view)
+            if self._hotpath_timing_debug:
+                ids_h2d_copy_time_ms = (time.perf_counter() - ids_h2d_copy_t0) * 1000.0
+                ids_prepare_time_ms = (time.perf_counter() - ids_prepare_t0) * 1000.0
             total_start.record(stream)
             kernel1_start.record(stream)
             for layout in analyzed_layouts:
