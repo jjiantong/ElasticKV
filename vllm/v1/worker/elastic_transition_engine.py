@@ -12,6 +12,7 @@ from enum import Enum
 from typing import TypeAlias
 
 import torch
+from vllm.utils.platform_utils import is_pin_memory_available
 try:
     from vllm.triton_utils import HAS_TRITON, tl, triton
 except ModuleNotFoundError:
@@ -437,6 +438,9 @@ class ElasticTransitionEngine:
         self._ready_completions: list[ElasticTransitionCompletedEvent] = []
         self._hotpath_block_ids_a: torch.Tensor | None = None
         self._hotpath_block_ids_b: torch.Tensor | None = None
+        self._hotpath_block_ids_a_cpu: torch.Tensor | None = None
+        self._hotpath_block_ids_b_cpu: torch.Tensor | None = None
+        self._hotpath_cpu_ids_pin_memory = is_pin_memory_available()
         self._hotpath_layout_warning_emitted = False
 
         if self.device.type == "cuda" and torch.cuda.is_available():
@@ -483,6 +487,36 @@ class ElasticTransitionEngine:
                 size, dtype=torch.int32, device=self.device
             )
         return self._hotpath_block_ids_a, self._hotpath_block_ids_b
+
+    def _allocate_hotpath_cpu_block_id_buffer(self, size: int) -> torch.Tensor:
+        try:
+            return torch.empty(
+                size,
+                dtype=torch.int32,
+                device="cpu",
+                pin_memory=self._hotpath_cpu_ids_pin_memory,
+            )
+        except RuntimeError:
+            self._hotpath_cpu_ids_pin_memory = False
+            return torch.empty(size, dtype=torch.int32, device="cpu")
+
+    def _get_hotpath_block_id_cpu_buffers(
+        self, required_pairs: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if (
+            self._hotpath_block_ids_a_cpu is None
+            or self._hotpath_block_ids_b_cpu is None
+            or self._hotpath_block_ids_a_cpu.numel() < required_pairs
+            or self._hotpath_block_ids_b_cpu.numel() < required_pairs
+        ):
+            size = max(required_pairs, 64)
+            self._hotpath_block_ids_a_cpu = self._allocate_hotpath_cpu_block_id_buffer(
+                size
+            )
+            self._hotpath_block_ids_b_cpu = self._allocate_hotpath_cpu_block_id_buffer(
+                size
+            )
+        return self._hotpath_block_ids_a_cpu, self._hotpath_block_ids_b_cpu
 
     def _make_hotpath_failure_metrics(
         self,
@@ -655,15 +689,20 @@ class ElasticTransitionEngine:
 
         if self._hotpath_timing_debug:
             ids_cpu_build_t0 = time.perf_counter()
-        ids_a = torch.tensor(pair_gpu_block_id1, dtype=torch.int32)
-        ids_b = torch.tensor(pair_gpu_block_id2, dtype=torch.int32)
+        ids_a_cpu_buf, ids_b_cpu_buf = self._get_hotpath_block_id_cpu_buffers(num_pairs)
+        ids_a_cpu_view = ids_a_cpu_buf[:num_pairs]
+        ids_b_cpu_view = ids_b_cpu_buf[:num_pairs]
+        for idx, block_id in enumerate(pair_gpu_block_id1):
+            ids_a_cpu_view[idx] = int(block_id)
+        for idx, block_id in enumerate(pair_gpu_block_id2):
+            ids_b_cpu_view[idx] = int(block_id)
         if self._hotpath_timing_debug:
             ids_cpu_build_time_ms = (time.perf_counter() - ids_cpu_build_t0) * 1000.0
 
         if self._hotpath_timing_debug:
             ids_h2d_copy_t0 = time.perf_counter()
-        ids_a_buf[:num_pairs].copy_(ids_a)
-        ids_b_buf[:num_pairs].copy_(ids_b)
+        ids_a_buf[:num_pairs].copy_(ids_a_cpu_view)
+        ids_b_buf[:num_pairs].copy_(ids_b_cpu_view)
         ids_a_view = ids_a_buf[:num_pairs]
         ids_b_view = ids_b_buf[:num_pairs]
         if self._hotpath_timing_debug:
