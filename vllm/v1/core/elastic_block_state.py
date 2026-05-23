@@ -874,6 +874,7 @@ class LogicalBlockStateTable:
         native_block_id: int,
         cpu_block_id: int | None,
         cpu_block_sub_index: int | None,
+        refresh: bool = True,
     ) -> str:
         record = self.get_by_request_block(request_id, block_id_in_req)
         if record is None:
@@ -914,7 +915,8 @@ class LogicalBlockStateTable:
             pair.cpu_representation = ElasticBlockRepresentation.NATIVE_FULL
         else:
             pair.cpu_representation = None
-        self._refresh_request_entry(request_id)
+        if refresh:
+            self._refresh_request_entry(request_id)
         return "applied"
 
     def get_backup_debug_snapshot(self) -> dict[str, int]:

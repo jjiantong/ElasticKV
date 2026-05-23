@@ -797,6 +797,13 @@ class Scheduler(SchedulerInterface):
         stats[total_key] = stats.get(total_key, 0.0) + elapsed_sec * 1000.0
         stats[calls_key] = stats.get(calls_key, 0) + 1
 
+    def _record_hotpath_total_time_only(self, name: str, elapsed_sec: float) -> None:
+        stats = getattr(self, "_hotpath_timing_stats", None)
+        if stats is None:
+            return
+        total_key = f"{name}_total_time_ms"
+        stats[total_key] = stats.get(total_key, 0.0) + elapsed_sec * 1000.0
+
     def _record_hotpath_total_time(self, name: str, elapsed_sec: float) -> None:
         stats = getattr(self, "_hotpath_timing_stats", None)
         if stats is None:
@@ -1009,6 +1016,8 @@ class Scheduler(SchedulerInterface):
             "scheduler_schedule_calls",
             "scheduler_update_from_output_total_time_ms",
             "scheduler_update_from_output_calls",
+            "scheduler_update_from_output_kv_xfer_finished_total_time_ms",
+            "scheduler_update_from_output_elastic_backup_apply_total_time_ms",
             "running_schedule_total_time_ms",
             "running_schedule_calls",
             "waiting_schedule_total_time_ms",
@@ -2668,7 +2677,15 @@ class Scheduler(SchedulerInterface):
 
         # KV Connector: update state for finished KV Transfers.
         if kv_connector_output:
+            kv_xfer_finished_t0 = (
+                time.perf_counter() if self._hotpath_timing_debug else None
+            )
             self._update_from_kv_xfer_finished(kv_connector_output)
+            if kv_xfer_finished_t0 is not None:
+                self._record_hotpath_total_time_only(
+                    "scheduler_update_from_output_kv_xfer_finished",
+                    time.perf_counter() - kv_xfer_finished_t0,
+                )
 
         # collect KV cache events from KV cache manager
         events = self.kv_cache_manager.take_events()
@@ -3238,9 +3255,17 @@ class Scheduler(SchedulerInterface):
             )
 
         if kv_connector_output.elastic_backup_events:
+            elastic_backup_apply_t0 = (
+                time.perf_counter() if self._hotpath_timing_debug else None
+            )
             self.kv_cache_manager.apply_elastic_cpu_backup_events(
                 kv_connector_output.elastic_backup_events
             )
+            if elastic_backup_apply_t0 is not None:
+                self._record_hotpath_total_time_only(
+                    "scheduler_update_from_output_elastic_backup_apply",
+                    time.perf_counter() - elastic_backup_apply_t0,
+                )
 
         if kv_connector_output.elastic_restore_completed_events:
             restore_pairs_completed_before = (

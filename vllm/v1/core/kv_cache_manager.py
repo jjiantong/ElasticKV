@@ -1323,6 +1323,7 @@ class KVCacheManager:
     def apply_elastic_cpu_backup_events(
         self, events: Sequence[ElasticKVBackupCompletedEvent]
     ) -> None:
+        dirty_request_ids: set[str] = set()
         for event in events:
             try:
                 status = self.logical_block_state_table.mark_cpu_full_backup_completed(
@@ -1331,6 +1332,7 @@ class KVCacheManager:
                     native_block_id=event.native_block_id,
                     cpu_block_id=event.cpu_block_id,
                     cpu_block_sub_index=event.cpu_block_sub_index,
+                    refresh=False,
                 )
             except ValueError as exc:
                 warning_key = (
@@ -1358,6 +1360,9 @@ class KVCacheManager:
                 continue
             if status == "duplicate_idempotent":
                 continue
+            dirty_request_ids.add(event.request_id)
+        for request_id in dirty_request_ids:
+            self.logical_block_state_table._refresh_request_entry(request_id)
         self._maybe_log_backup_debug_summary()
 
     def apply_elastic_transition_events(self, events: Sequence[object]) -> None:
