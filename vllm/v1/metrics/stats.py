@@ -194,12 +194,6 @@ class SchedulerStats:
     steps_with_native_preempt: int = 0
     attention_total_time_ms: float = 0.0
     attention_layer_calls: int = 0
-    native_fast_path_attention_calls: int = 0
-    native_fast_path_attention_total_time_ms: float = 0.0
-    elastic_unified_kernel_calls: int = 0
-    elastic_unified_kernel_total_time_ms: float = 0.0
-    native_path_logical_blocks_sum: int = 0
-    elastic_path_logical_blocks_sum: int = 0
     model_execution_total_time_ms: float = 0.0
     model_execution_calls: int = 0
     elastic_preempt_avoided_count: int = 0

@@ -155,11 +155,8 @@ from vllm.v1.outputs import (
 )
 from vllm.v1.metrics.benchmark_stats import (
     drain_attention_stats,
-    drain_elastic_attention_debug_stats,
     drain_model_execution_stats,
-    elastic_attn_debug_enabled,
     harvest_attention_timings,
-    record_elastic_attention_path_logical_blocks,
     time_model_execution_call,
 )
 from vllm.v1.pool.metadata import PoolingMetadata, PoolingStates
@@ -1876,16 +1873,7 @@ class GPUModelRunner(
 
         canonical_block_table = self.input_batch.block_table[0]
         scheduled_req_ids = self.input_batch.req_ids[:num_reqs]
-        total_logical_blocks = 0
-        should_record_logical_blocks = (
-            not for_cudagraph_capture and elastic_attn_debug_enabled()
-        )
         kernel_block_size = canonical_block_table.block_size
-        if should_record_logical_blocks:
-            total_logical_blocks = sum(
-                cdiv(int(self.seq_lens.cpu[req_idx].item()), kernel_block_size)
-                for req_idx in range(num_reqs)
-            )
         should_record_base_exec_debug = (
             not for_cudagraph_capture and base_exec_debug_enabled()
         )
@@ -2032,11 +2020,6 @@ class GPUModelRunner(
                     self.device, non_blocking=True
                 )
 
-        if should_record_logical_blocks:
-            record_elastic_attention_path_logical_blocks(
-                batch_has_base=batch_has_base,
-                total_logical_blocks=total_logical_blocks,
-            )
         if should_record_base_exec_debug and base_reqs:
             record_base_exec_debug_step(
                 active_rows=active_rows_this_step,
@@ -3008,7 +2991,6 @@ class GPUModelRunner(
             kv_connector_output=kv_connector_output,
             benchmark_stats=BenchmarkOutputStats(
                 attention_stats=drain_attention_stats(),
-                elastic_attention_debug_stats=drain_elastic_attention_debug_stats(),
                 model_execution_stats=drain_model_execution_stats(),
             ),
         )
@@ -4126,7 +4108,6 @@ class GPUModelRunner(
                 cudagraph_stats=cudagraph_stats,
                 benchmark_stats=BenchmarkOutputStats(
                     attention_stats=drain_attention_stats(),
-                    elastic_attention_debug_stats=drain_elastic_attention_debug_stats(),
                     model_execution_stats=drain_model_execution_stats(),
                 ),
             )

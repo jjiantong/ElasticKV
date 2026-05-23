@@ -139,12 +139,6 @@ class Scheduler(SchedulerInterface):
         self._native_preempted_request_ids: set[str] = set()
         self._attention_total_time_ms = 0.0
         self._attention_layer_calls = 0
-        self._native_fast_path_attention_calls = 0
-        self._native_fast_path_attention_total_time_ms = 0.0
-        self._elastic_unified_kernel_calls = 0
-        self._elastic_unified_kernel_total_time_ms = 0.0
-        self._native_path_logical_blocks_sum = 0
-        self._elastic_path_logical_blocks_sum = 0
         self._model_execution_total_time_ms = 0.0
         self._model_execution_calls = 0
         self._elastic_preempt_avoided_count = 0
@@ -2483,29 +2477,6 @@ class Scheduler(SchedulerInterface):
             self._attention_layer_calls += (
                 benchmark_stats.attention_stats.attention_layer_calls
             )
-        if (
-            benchmark_stats
-            and benchmark_stats.elastic_attention_debug_stats is not None
-        ):
-            attn_debug_stats = benchmark_stats.elastic_attention_debug_stats
-            self._native_fast_path_attention_calls += (
-                attn_debug_stats.native_fast_path_attention_calls
-            )
-            self._native_fast_path_attention_total_time_ms += (
-                attn_debug_stats.native_fast_path_attention_total_time_ms
-            )
-            self._elastic_unified_kernel_calls += (
-                attn_debug_stats.elastic_unified_kernel_calls
-            )
-            self._elastic_unified_kernel_total_time_ms += (
-                attn_debug_stats.elastic_unified_kernel_total_time_ms
-            )
-            self._native_path_logical_blocks_sum += (
-                attn_debug_stats.native_path_logical_blocks_sum
-            )
-            self._elastic_path_logical_blocks_sum += (
-                attn_debug_stats.elastic_path_logical_blocks_sum
-            )
         if benchmark_stats and benchmark_stats.model_execution_stats is not None:
             self._model_execution_total_time_ms += (
                 benchmark_stats.model_execution_stats.model_execution_total_time_ms
@@ -3090,12 +3061,6 @@ class Scheduler(SchedulerInterface):
             steps_with_native_preempt=self._steps_with_native_preempt,
             attention_total_time_ms=self._attention_total_time_ms,
             attention_layer_calls=self._attention_layer_calls,
-            native_fast_path_attention_calls=self._native_fast_path_attention_calls,
-            native_fast_path_attention_total_time_ms=self._native_fast_path_attention_total_time_ms,
-            elastic_unified_kernel_calls=self._elastic_unified_kernel_calls,
-            elastic_unified_kernel_total_time_ms=self._elastic_unified_kernel_total_time_ms,
-            native_path_logical_blocks_sum=self._native_path_logical_blocks_sum,
-            elastic_path_logical_blocks_sum=self._elastic_path_logical_blocks_sum,
             model_execution_total_time_ms=self._model_execution_total_time_ms,
             model_execution_calls=self._model_execution_calls,
             elastic_preempt_avoided_count=self._elastic_preempt_avoided_count,

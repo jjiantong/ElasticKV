@@ -105,12 +105,6 @@ class ServerBenchmarkStats:
     attention_layer_calls: float
     model_execution_total_time_ms: float
     model_execution_calls: float
-    native_fast_path_attention_calls: float | None = None
-    native_fast_path_attention_total_time_ms: float | None = None
-    elastic_unified_kernel_calls: float | None = None
-    elastic_unified_kernel_total_time_ms: float | None = None
-    native_path_logical_blocks_sum: float | None = None
-    elastic_path_logical_blocks_sum: float | None = None
 
 
 async def fetch_spec_decode_metrics(
@@ -192,26 +186,6 @@ async def fetch_server_benchmark_stats(
         ),
         "model_execution_calls": "vllm:benchmark_model_execution_calls_total",
     }
-    debug_metric_names = {
-        "native_fast_path_attention_calls": (
-            "vllm:benchmark_native_fast_path_attention_calls_total"
-        ),
-        "native_fast_path_attention_total_time_ms": (
-            "vllm:benchmark_native_fast_path_attention_total_time_ms_total"
-        ),
-        "elastic_unified_kernel_calls": (
-            "vllm:benchmark_elastic_unified_kernel_calls_total"
-        ),
-        "elastic_unified_kernel_total_time_ms": (
-            "vllm:benchmark_elastic_unified_kernel_total_time_ms_total"
-        ),
-        "native_path_logical_blocks_sum": (
-            "vllm:benchmark_native_path_logical_blocks_sum_total"
-        ),
-        "elastic_path_logical_blocks_sum": (
-            "vllm:benchmark_elastic_path_logical_blocks_sum_total"
-        ),
-    }
     try:
         async with session.get(metrics_url) as response:
             if response.status != 200:
@@ -219,9 +193,7 @@ async def fetch_server_benchmark_stats(
             text = await response.text()
 
             values = {field: 0.0 for field in metric_names}
-            debug_values = {field: 0.0 for field in debug_metric_names}
             found = False
-            found_debug = False
             for line in text.split("\n"):
                 line = line.strip()
                 if not line or line.startswith("#"):
@@ -236,31 +208,11 @@ async def fetch_server_benchmark_stats(
                         values[field] += float(parts[-1])
                         found = True
                     break
-                else:
-                    for field, metric_name in debug_metric_names.items():
-                        if not line.startswith(metric_name):
-                            continue
-                        parts = line.split()
-                        if not parts:
-                            continue
-                        with contextlib.suppress(ValueError):
-                            debug_values[field] += float(parts[-1])
-                            found_debug = True
-                        break
 
             if not found:
                 return None
 
-            return ServerBenchmarkStats(
-                **values,
-                **(
-                    debug_values
-                    if found_debug
-                    else {
-                        field: None for field in debug_metric_names
-                    }
-                ),
-            )
+            return ServerBenchmarkStats(**values)
     except (aiohttp.ClientError, asyncio.TimeoutError):
         return None
 
@@ -956,7 +908,6 @@ async def benchmark(
     server_benchmark_stats_after = await fetch_server_benchmark_stats(base_url, session)
     spec_decode_stats: dict[str, Any] | None = None
     benchmark_server_stats: dict[str, float] | None = None
-    elastic_attn_debug_summary: dict[str, float] | None = None
     if spec_decode_metrics_before is not None and spec_decode_metrics_after is not None:
         delta_drafts = (
             spec_decode_metrics_after.num_drafts - spec_decode_metrics_before.num_drafts
@@ -1054,74 +1005,6 @@ async def benchmark(
             if model_execution_total_time_ms > 0
             else 0.0
         )
-        debug_before_available = (
-            server_benchmark_stats_before.native_fast_path_attention_calls is not None
-            and server_benchmark_stats_before.native_fast_path_attention_total_time_ms
-            is not None
-            and server_benchmark_stats_before.elastic_unified_kernel_calls is not None
-            and server_benchmark_stats_before.elastic_unified_kernel_total_time_ms
-            is not None
-            and server_benchmark_stats_before.native_path_logical_blocks_sum
-            is not None
-            and server_benchmark_stats_before.elastic_path_logical_blocks_sum
-            is not None
-        )
-        debug_after_available = (
-            server_benchmark_stats_after.native_fast_path_attention_calls is not None
-            and server_benchmark_stats_after.native_fast_path_attention_total_time_ms
-            is not None
-            and server_benchmark_stats_after.elastic_unified_kernel_calls is not None
-            and server_benchmark_stats_after.elastic_unified_kernel_total_time_ms
-            is not None
-            and server_benchmark_stats_after.native_path_logical_blocks_sum is not None
-            and server_benchmark_stats_after.elastic_path_logical_blocks_sum
-            is not None
-        )
-        if debug_before_available and debug_after_available:
-            elastic_attn_debug_summary = {
-                "native_fast_path_attention_calls": (
-                    server_benchmark_stats_after.native_fast_path_attention_calls
-                    - server_benchmark_stats_before.native_fast_path_attention_calls
-                ),
-                "native_fast_path_attention_total_time_ms": (
-                    server_benchmark_stats_after.native_fast_path_attention_total_time_ms
-                    - server_benchmark_stats_before.native_fast_path_attention_total_time_ms
-                ),
-                "elastic_unified_kernel_calls": (
-                    server_benchmark_stats_after.elastic_unified_kernel_calls
-                    - server_benchmark_stats_before.elastic_unified_kernel_calls
-                ),
-                "elastic_unified_kernel_total_time_ms": (
-                    server_benchmark_stats_after.elastic_unified_kernel_total_time_ms
-                    - server_benchmark_stats_before.elastic_unified_kernel_total_time_ms
-                ),
-                "native_path_logical_blocks_sum": (
-                    server_benchmark_stats_after.native_path_logical_blocks_sum
-                    - server_benchmark_stats_before.native_path_logical_blocks_sum
-                ),
-                "elastic_path_logical_blocks_sum": (
-                    server_benchmark_stats_after.elastic_path_logical_blocks_sum
-                    - server_benchmark_stats_before.elastic_path_logical_blocks_sum
-                ),
-            }
-            native_calls = elastic_attn_debug_summary[
-                "native_fast_path_attention_calls"
-            ]
-            native_total_time_ms = elastic_attn_debug_summary[
-                "native_fast_path_attention_total_time_ms"
-            ]
-            elastic_calls = elastic_attn_debug_summary[
-                "elastic_unified_kernel_calls"
-            ]
-            elastic_total_time_ms = elastic_attn_debug_summary[
-                "elastic_unified_kernel_total_time_ms"
-            ]
-            elastic_attn_debug_summary["native_fast_path_attention_avg_time_ms"] = (
-                native_total_time_ms / native_calls if native_calls > 0 else 0.0
-            )
-            elastic_attn_debug_summary["elastic_unified_kernel_avg_time_ms"] = (
-                elastic_total_time_ms / elastic_calls if elastic_calls > 0 else 0.0
-            )
 
     if task_type == TaskType.GENERATION:
         metrics, actual_output_lens = calculate_metrics(
@@ -1258,57 +1141,6 @@ async def benchmark(
             "{:<40} {:<10}".format("Attention / model execution time (%):", "N/A")
         )
 
-    if elastic_attn_debug_summary is not None:
-        print("Elastic Attention Debug:")
-        print(
-            "{:<40} {:<10.0f}".format(
-                "Native fast-path attention calls:",
-                elastic_attn_debug_summary["native_fast_path_attention_calls"],
-            )
-        )
-        print(
-            "{:<40} {:<10.2f}".format(
-                "Native fast-path attention total GPU time (ms):",
-                elastic_attn_debug_summary["native_fast_path_attention_total_time_ms"],
-            )
-        )
-        print(
-            "{:<40} {:<10.2f}".format(
-                "Native fast-path attention avg GPU time (ms):",
-                elastic_attn_debug_summary["native_fast_path_attention_avg_time_ms"],
-            )
-        )
-        print(
-            "{:<40} {:<10.0f}".format(
-                "Elastic unified kernel calls:",
-                elastic_attn_debug_summary["elastic_unified_kernel_calls"],
-            )
-        )
-        print(
-            "{:<40} {:<10.2f}".format(
-                "Elastic unified kernel total GPU time (ms):",
-                elastic_attn_debug_summary["elastic_unified_kernel_total_time_ms"],
-            )
-        )
-        print(
-            "{:<40} {:<10.2f}".format(
-                "Elastic unified kernel avg GPU time (ms):",
-                elastic_attn_debug_summary["elastic_unified_kernel_avg_time_ms"],
-            )
-        )
-        print(
-            "{:<40} {:<10.0f}".format(
-                "Native path logical KV blocks:",
-                elastic_attn_debug_summary["native_path_logical_blocks_sum"],
-            )
-        )
-        print(
-            "{:<40} {:<10.0f}".format(
-                "Elastic path logical KV blocks:",
-                elastic_attn_debug_summary["elastic_path_logical_blocks_sum"],
-            )
-        )
-
     if isinstance(metrics, BenchmarkMetrics):
         result = {
             "duration": benchmark_duration,
@@ -1346,8 +1178,6 @@ async def benchmark(
 
     if benchmark_server_stats is not None:
         result.update(benchmark_server_stats)
-    if elastic_attn_debug_summary is not None:
-        result.update(elastic_attn_debug_summary)
 
     if spec_decode_stats is not None:
         result["spec_decode_acceptance_rate"] = spec_decode_stats["acceptance_rate"]
