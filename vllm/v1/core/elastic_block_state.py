@@ -301,10 +301,20 @@ class LogicalBlockStateTable:
             and pair.pair_cpu_block_id2 is not None
         )
 
+    def _has_pair_cpu_native_full_backing_ready(self, pair: ElasticPairEntry) -> bool:
+        return (
+            pair.cpu_representation == ElasticBlockRepresentation.NATIVE_FULL
+            and pair.pair_cpu_block_id1 is not None
+            and pair.pair_cpu_block_id2 is not None
+            and self._get_pair_cpu_block_sub_index(pair.pair_id, 0) is not None
+            and self._get_pair_cpu_block_sub_index(pair.pair_id, 1) is not None
+        )
+
     def _is_pair_native_full_demotable(self, pair: ElasticPairEntry) -> bool:
         return (
             self._pair_is_complete(pair.pair_id)
             and pair.representation == ElasticBlockRepresentation.NATIVE_FULL
+            and self._has_pair_cpu_native_full_backing_ready(pair)
             and not pair.in_flight
             and not pair.keep_full
             and pair.pair_gpu_block_id1 is not None

@@ -1127,6 +1127,10 @@ class KVCacheManager:
             return "pair_not_found"
         if pair.representation != ElasticBlockRepresentation.NATIVE_FULL:
             return "pair_not_native_full"
+        if not self.logical_block_state_table._has_pair_cpu_native_full_backing_ready(
+            pair
+        ):
+            return "cpu_backing_not_ready"
         if pair.in_flight or pair.keep_full:
             return "inflight_or_protected"
         if historical_computed_frontier is None:

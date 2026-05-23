@@ -72,7 +72,8 @@ logger = init_logger(__name__)
 
 HOTPATH_DEMOTION_MAX_PAIRS = 64
 HOTPATH_DEMOTION_MIN_BATCH_PAIRS = 16
-HOTPATH_DEMOTION_RESERVE_LEAK_BLOCKS_PER_STEP = 4
+HOTPATH_DEMOTION_RESERVE_LEAK_BLOCKS_PER_STEP = 2
+RESTORE_MAX_PAIRS_PER_STEP = 16
 
 
 def _elastic_closed_loop_debug_enabled_from_env() -> bool:
@@ -198,7 +199,7 @@ class Scheduler(SchedulerInterface):
         self._hotpath_demotion_kernel1_time_ms = 0.0
         self._hotpath_demotion_kernel2_time_ms = 0.0
         self.demotion_reserve_blocks = 0
-        self.max_restore_pairs_per_step = 16
+        self.max_restore_pairs_per_step = RESTORE_MAX_PAIRS_PER_STEP
 
         # Scheduling constraints.
         self.max_num_running_reqs = self.scheduler_config.max_num_seqs
