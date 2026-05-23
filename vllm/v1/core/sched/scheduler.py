@@ -182,6 +182,9 @@ class Scheduler(SchedulerInterface):
         self._run_summary_hotpath_demotion_demoted_pairs_max = 0
         self._run_summary_hotpath_demotion_kernel1_time_ms = 0.0
         self._run_summary_hotpath_demotion_kernel2_time_ms = 0.0
+        self._run_summary_restore_pairs_submitted_sum = 0
+        self._run_summary_restore_pairs_completed_sum = 0
+        self._run_summary_restore_pairs_failed_sum = 0
         self._run_summary_exact_ready_steps = 0
         self._run_summary_base_ready_steps = 0
         self._run_summary_post_schedule_free_gpu_blocks_sum = 0
@@ -201,7 +204,7 @@ class Scheduler(SchedulerInterface):
         self._hotpath_demotion_kernel1_time_ms = 0.0
         self._hotpath_demotion_kernel2_time_ms = 0.0
         self.demotion_reserve_blocks = 0
-        self.max_restore_pairs_per_step = 8
+        self.max_restore_pairs_per_step = 16
 
         # Scheduling constraints.
         self.max_num_running_reqs = self.scheduler_config.max_num_seqs
@@ -896,6 +899,9 @@ class Scheduler(SchedulerInterface):
         self._run_summary_hotpath_demotion_demoted_pairs_max = 0
         self._run_summary_hotpath_demotion_kernel1_time_ms = 0.0
         self._run_summary_hotpath_demotion_kernel2_time_ms = 0.0
+        self._run_summary_restore_pairs_submitted_sum = 0
+        self._run_summary_restore_pairs_completed_sum = 0
+        self._run_summary_restore_pairs_failed_sum = 0
         self._run_summary_exact_ready_steps = 0
         self._run_summary_base_ready_steps = 0
         self._run_summary_post_schedule_free_gpu_blocks_sum = 0
@@ -949,6 +955,9 @@ class Scheduler(SchedulerInterface):
             "hotpath_demotion_demoted_pairs_max=%d "
             "hotpath_demotion_kernel1_time_ms=%.3f "
             "hotpath_demotion_kernel2_time_ms=%.3f "
+            "restore_pairs_submitted_sum=%d "
+            "restore_pairs_completed_sum=%d "
+            "restore_pairs_failed_sum=%d "
             "exact_ready_steps=%d "
             "base_ready_steps=%d "
             "post_schedule_free_gpu_blocks_sum=%d "
@@ -968,6 +977,9 @@ class Scheduler(SchedulerInterface):
             self._run_summary_hotpath_demotion_demoted_pairs_max,
             self._run_summary_hotpath_demotion_kernel1_time_ms,
             self._run_summary_hotpath_demotion_kernel2_time_ms,
+            self._run_summary_restore_pairs_submitted_sum,
+            self._run_summary_restore_pairs_completed_sum,
+            self._run_summary_restore_pairs_failed_sum,
             self._run_summary_exact_ready_steps,
             self._run_summary_base_ready_steps,
             self._run_summary_post_schedule_free_gpu_blocks_sum,
@@ -2005,6 +2017,7 @@ class Scheduler(SchedulerInterface):
                     getattr(self, "max_restore_pairs_per_step", 8),
                 )
                 if restore_budget_pairs > 0:
+                    restore_tasks_before_emit = len(elastic_restore_tasks)
                     if self._hotpath_timing_debug:
                         restore_t0 = time.perf_counter()
                         self._emit_restore_intents(
@@ -2023,6 +2036,13 @@ class Scheduler(SchedulerInterface):
                             elastic_restore_tasks,
                             elastic_attention_request_metadata=elastic_attention_request_metadata,
                             free_blocks_before_restore=effective_free_blocks,
+                        )
+                    restore_pairs_submitted = (
+                        len(elastic_restore_tasks) - restore_tasks_before_emit
+                    )
+                    if restore_pairs_submitted > 0:
+                        self._run_summary_restore_pairs_submitted_sum += (
+                            restore_pairs_submitted
                         )
         self.kv_cache_manager.maybe_log_backup_debug_summary()
         step_exact_ready_requests = sum(
@@ -3257,8 +3277,29 @@ class Scheduler(SchedulerInterface):
             )
 
         if kv_connector_output.elastic_restore_completed_events:
+            restore_pairs_completed_before = (
+                self.kv_cache_manager.restore_success_pairs
+            )
+            restore_pairs_failed_before = self.kv_cache_manager.restore_failed_pairs
+            restore_pairs_dropped_invalid_before = (
+                self.kv_cache_manager.restore_events_dropped_invalid
+            )
             self.kv_cache_manager.apply_elastic_restore_events(
                 kv_connector_output.elastic_restore_completed_events
+            )
+            self._run_summary_restore_pairs_completed_sum += max(
+                0,
+                self.kv_cache_manager.restore_success_pairs
+                - restore_pairs_completed_before,
+            )
+            self._run_summary_restore_pairs_failed_sum += max(
+                0,
+                self.kv_cache_manager.restore_failed_pairs
+                - restore_pairs_failed_before,
+            ) + max(
+                0,
+                self.kv_cache_manager.restore_events_dropped_invalid
+                - restore_pairs_dropped_invalid_before,
             )
 
         if self.connector is not None:
