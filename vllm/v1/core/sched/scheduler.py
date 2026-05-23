@@ -71,6 +71,8 @@ from vllm.v1.utils import record_function_or_nullcontext
 logger = init_logger(__name__)
 
 HOTPATH_DEMOTION_MAX_PAIRS = 64
+HOTPATH_DEMOTION_MIN_BATCH_PAIRS = 16
+HOTPATH_DEMOTION_RESERVE_LEAK_BLOCKS_PER_STEP = 4
 
 
 def _elastic_closed_loop_debug_enabled_from_env() -> bool:
@@ -176,6 +178,8 @@ class Scheduler(SchedulerInterface):
         self._run_summary_shortage_estimator_positive_shortage_blocks_sum = 0
         self._run_summary_shortage_estimator_total_time_ms = 0.0
         self._run_summary_hotpath_demotion_freed_blocks_sum = 0
+        self._run_summary_hotpath_demotion_demoted_pairs_min = 0
+        self._run_summary_hotpath_demotion_demoted_pairs_max = 0
         self._run_summary_hotpath_demotion_kernel1_time_ms = 0.0
         self._run_summary_hotpath_demotion_kernel2_time_ms = 0.0
         self._run_summary_exact_ready_steps = 0
@@ -196,6 +200,7 @@ class Scheduler(SchedulerInterface):
         self._hotpath_demotion_failed_steps = 0
         self._hotpath_demotion_kernel1_time_ms = 0.0
         self._hotpath_demotion_kernel2_time_ms = 0.0
+        self.demotion_reserve_blocks = 0
         self.max_restore_pairs_per_step = 8
 
         # Scheduling constraints.
@@ -582,11 +587,14 @@ class Scheduler(SchedulerInterface):
         shortage_blocks: int,
         *,
         request_historical_frontiers: dict[str, int] | None = None,
-    ) -> bool:
+    ) -> tuple[bool, int]:
         if shortage_blocks <= 0:
-            return False
+            return False, 0
 
-        target_pairs = min(shortage_blocks, HOTPATH_DEMOTION_MAX_PAIRS)
+        target_pairs = min(
+            max(shortage_blocks, HOTPATH_DEMOTION_MIN_BATCH_PAIRS),
+            HOTPATH_DEMOTION_MAX_PAIRS,
+        )
         if self._closed_loop_debug_enabled:
             self._ensure_run_summary_fields_initialized()
             self._hotpath_demotion_attempt_steps += 1
@@ -604,7 +612,7 @@ class Scheduler(SchedulerInterface):
                     "hotpath_demotion_collect_filter",
                     time.perf_counter() - collect_filter_t0,
                 )
-                return True
+                return True, 0
 
             valid_candidates = self.kv_cache_manager.filter_hotpath_demotion_candidates(
                 candidates,
@@ -621,19 +629,19 @@ class Scheduler(SchedulerInterface):
                 request_historical_frontiers=request_historical_frontiers,
             )
             if not candidates:
-                return True
+                return True, 0
 
             valid_candidates = self.kv_cache_manager.filter_hotpath_demotion_candidates(
                 candidates,
                 request_historical_frontiers=request_historical_frontiers,
             )
         if not valid_candidates:
-            return True
+            return True, 0
 
         if self._hotpath_native_full_demoter is None:
             if self._closed_loop_debug_enabled:
                 self._hotpath_demotion_failed_steps += 1
-            return True
+            return True, 0
 
         try:
             if self._hotpath_timing_debug:
@@ -687,7 +695,7 @@ class Scheduler(SchedulerInterface):
                 self._run_summary_hotpath_demotion_kernel2_time_ms += (
                     kernel2_time_ms
                 )
-            return True
+            return True, 0
 
         if self._hotpath_timing_debug:
             commit_t0 = time.perf_counter()
@@ -713,13 +721,27 @@ class Scheduler(SchedulerInterface):
             self._hotpath_demotion_demoted_pairs_sum += demoted_pairs
             self._hotpath_demotion_freed_blocks_sum += freed_blocks
             self._run_summary_hotpath_demotion_freed_blocks_sum += freed_blocks
+            if demoted_pairs > 0:
+                if self._run_summary_hotpath_demotion_demoted_pairs_min == 0:
+                    self._run_summary_hotpath_demotion_demoted_pairs_min = (
+                        demoted_pairs
+                    )
+                else:
+                    self._run_summary_hotpath_demotion_demoted_pairs_min = min(
+                        self._run_summary_hotpath_demotion_demoted_pairs_min,
+                        demoted_pairs,
+                    )
+                self._run_summary_hotpath_demotion_demoted_pairs_max = max(
+                    self._run_summary_hotpath_demotion_demoted_pairs_max,
+                    demoted_pairs,
+                )
             kernel1_time_ms = float(metrics.get("kernel1_time_ms", 0.0))
             kernel2_time_ms = float(metrics.get("kernel2_time_ms", 0.0))
             self._hotpath_demotion_kernel1_time_ms += kernel1_time_ms
             self._hotpath_demotion_kernel2_time_ms += kernel2_time_ms
             self._run_summary_hotpath_demotion_kernel1_time_ms += kernel1_time_ms
             self._run_summary_hotpath_demotion_kernel2_time_ms += kernel2_time_ms
-        return True
+        return True, demoted_pairs
 
     def _maybe_log_closed_loop_debug_summary(
         self,
@@ -870,6 +892,8 @@ class Scheduler(SchedulerInterface):
         self._run_summary_shortage_estimator_positive_shortage_blocks_sum = 0
         self._run_summary_shortage_estimator_total_time_ms = 0.0
         self._run_summary_hotpath_demotion_freed_blocks_sum = 0
+        self._run_summary_hotpath_demotion_demoted_pairs_min = 0
+        self._run_summary_hotpath_demotion_demoted_pairs_max = 0
         self._run_summary_hotpath_demotion_kernel1_time_ms = 0.0
         self._run_summary_hotpath_demotion_kernel2_time_ms = 0.0
         self._run_summary_exact_ready_steps = 0
@@ -921,6 +945,8 @@ class Scheduler(SchedulerInterface):
             "shortage_estimator_positive_shortage_blocks_sum=%d "
             "shortage_estimator_total_time_ms=%.3f "
             "hotpath_demotion_freed_blocks_sum=%d "
+            "hotpath_demotion_demoted_pairs_min=%d "
+            "hotpath_demotion_demoted_pairs_max=%d "
             "hotpath_demotion_kernel1_time_ms=%.3f "
             "hotpath_demotion_kernel2_time_ms=%.3f "
             "exact_ready_steps=%d "
@@ -938,6 +964,8 @@ class Scheduler(SchedulerInterface):
             self._run_summary_shortage_estimator_positive_shortage_blocks_sum,
             self._run_summary_shortage_estimator_total_time_ms,
             self._run_summary_hotpath_demotion_freed_blocks_sum,
+            self._run_summary_hotpath_demotion_demoted_pairs_min,
+            self._run_summary_hotpath_demotion_demoted_pairs_max,
             self._run_summary_hotpath_demotion_kernel1_time_ms,
             self._run_summary_hotpath_demotion_kernel2_time_ms,
             self._run_summary_exact_ready_steps,
@@ -1160,6 +1188,7 @@ class Scheduler(SchedulerInterface):
         elastic_restore_tasks: list[ElasticKVRestoreTaskIntent],
         *,
         elastic_attention_request_metadata: dict[str, Any] | None = None,
+        free_blocks_before_restore: int | None = None,
     ) -> None:
         if not self._elastic_backend_enabled:
             return
@@ -1168,7 +1197,8 @@ class Scheduler(SchedulerInterface):
         if max_restore_pairs_per_step <= 0:
             return
 
-        free_blocks_before_restore = self.kv_cache_manager.get_num_free_blocks()
+        if free_blocks_before_restore is None:
+            free_blocks_before_restore = self.kv_cache_manager.get_num_free_blocks()
         restore_budget_pairs = min(
             free_blocks_before_restore // 2,
             max_restore_pairs_per_step,
@@ -1315,10 +1345,11 @@ class Scheduler(SchedulerInterface):
         scheduled_timestamp = time.monotonic()
         shortage_blocks = self._run_running_block_shortage_estimator()
         is_pressure_step = shortage_blocks > 0
+        demoted_pairs_this_step = 0
         if shortage_blocks > 0:
             if self._hotpath_timing_debug:
                 demotion_t0 = time.perf_counter()
-                skip_waiting_admission = (
+                skip_waiting_admission, demoted_pairs_this_step = (
                     self._maybe_run_hotpath_native_full_demotion(
                         shortage_blocks,
                         request_historical_frontiers=historical_computed_frontiers,
@@ -1328,7 +1359,7 @@ class Scheduler(SchedulerInterface):
                     "hotpath_demotion", time.perf_counter() - demotion_t0
                 )
             else:
-                skip_waiting_admission = (
+                skip_waiting_admission, demoted_pairs_this_step = (
                     self._maybe_run_hotpath_native_full_demotion(
                         shortage_blocks,
                         request_historical_frontiers=historical_computed_frontiers,
@@ -1951,29 +1982,48 @@ class Scheduler(SchedulerInterface):
                     self._count_incomplete_native_tail_blocks(req_id)
                 )
 
-        if self._elastic_backend_enabled and scheduled_base_ready_req_ids_in_order:
-            restore_budget_pairs = min(
-                self.kv_cache_manager.get_num_free_blocks() // 2,
-                getattr(self, "max_restore_pairs_per_step", 8),
+        if shortage_blocks > 0:
+            extra_blocks = max(0, demoted_pairs_this_step - shortage_blocks)
+            self.demotion_reserve_blocks = max(
+                self.demotion_reserve_blocks,
+                extra_blocks,
             )
-            if restore_budget_pairs > 0:
-                if self._hotpath_timing_debug:
-                    restore_t0 = time.perf_counter()
-                    self._emit_restore_intents(
-                        scheduled_base_ready_req_ids_in_order,
-                        elastic_restore_tasks,
-                        elastic_attention_request_metadata=elastic_attention_request_metadata,
-                    )
-                    self._record_hotpath_time(
-                        "restore_intent_emit",
-                        time.perf_counter() - restore_t0,
-                    )
-                else:
-                    self._emit_restore_intents(
-                        scheduled_base_ready_req_ids_in_order,
-                        elastic_restore_tasks,
-                        elastic_attention_request_metadata=elastic_attention_request_metadata,
-                    )
+        else:
+            self.demotion_reserve_blocks = max(
+                0,
+                self.demotion_reserve_blocks
+                - HOTPATH_DEMOTION_RESERVE_LEAK_BLOCKS_PER_STEP,
+            )
+            if self._elastic_backend_enabled and scheduled_base_ready_req_ids_in_order:
+                effective_free_blocks = max(
+                    0,
+                    self.kv_cache_manager.get_num_free_blocks()
+                    - self.demotion_reserve_blocks,
+                )
+                restore_budget_pairs = min(
+                    effective_free_blocks // 2,
+                    getattr(self, "max_restore_pairs_per_step", 8),
+                )
+                if restore_budget_pairs > 0:
+                    if self._hotpath_timing_debug:
+                        restore_t0 = time.perf_counter()
+                        self._emit_restore_intents(
+                            scheduled_base_ready_req_ids_in_order,
+                            elastic_restore_tasks,
+                            elastic_attention_request_metadata=elastic_attention_request_metadata,
+                            free_blocks_before_restore=effective_free_blocks,
+                        )
+                        self._record_hotpath_time(
+                            "restore_intent_emit",
+                            time.perf_counter() - restore_t0,
+                        )
+                    else:
+                        self._emit_restore_intents(
+                            scheduled_base_ready_req_ids_in_order,
+                            elastic_restore_tasks,
+                            elastic_attention_request_metadata=elastic_attention_request_metadata,
+                            free_blocks_before_restore=effective_free_blocks,
+                        )
         self.kv_cache_manager.maybe_log_backup_debug_summary()
         step_exact_ready_requests = sum(
             readiness == ElasticRequestReadiness.EXACT_READY
