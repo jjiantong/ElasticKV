@@ -953,15 +953,6 @@ class KVCacheManager:
     def get_request_readiness(self, request_id: str) -> ElasticRequestReadiness:
         return self.logical_block_state_table.get_request_readiness(request_id)
 
-    def get_gpu_prepare_eligible_pair_ids(self, request_id: str) -> tuple[int, ...]:
-        return self.logical_block_state_table.get_gpu_prepare_eligible_pair_ids(request_id)
-
-    def get_restore_candidate_pair_ids(self, request_id: str) -> tuple[int, ...]:
-        return self.logical_block_state_table.get_restore_candidate_pair_ids(request_id)
-
-    def mark_base_pair_executed(self, pair_id: int) -> bool:
-        return self.logical_block_state_table.mark_base_pair_executed(pair_id)
-
     def build_elastic_transition_intent(
         self, pair_id: int, task_type: str
     ) -> ElasticTransitionTaskIntent:
@@ -1195,6 +1186,8 @@ class KVCacheManager:
         demoted_pairs = 0
         freed_blocks = 0
         dirty_request_ids: set[str] = set()
+        evict_block_ids: set[int] = set()
+        free_blocks_batch = []
         for candidate in candidates:
             reason = self.classify_hotpath_demotion_candidate_staleness(
                 candidate,
@@ -1216,9 +1209,9 @@ class KVCacheManager:
             slot_idx_b = slot_idx_a + 1
             block_a = request_blocks[slot_idx_a]
             block_b = request_blocks[slot_idx_b]
-            self.block_pool.evict_blocks({block_a.block_id})
             request_blocks[slot_idx_b] = self.block_pool.null_block
-            self.block_pool.free_blocks([block_b])
+            evict_block_ids.add(block_a.block_id)
+            free_blocks_batch.append(block_b)
             self.logical_block_state_table.gpu_block_to_pair_slot.pop(
                 block_b.block_id, None
             )
@@ -1227,6 +1220,10 @@ class KVCacheManager:
             dirty_request_ids.add(pair.request_id)
             demoted_pairs += 1
             freed_blocks += 1
+        if evict_block_ids:
+            self.block_pool.evict_blocks(evict_block_ids)
+        if free_blocks_batch:
+            self.block_pool.free_blocks(free_blocks_batch)
         for request_id in dirty_request_ids:
             self.logical_block_state_table._refresh_request_entry(request_id)
         return demoted_pairs, freed_blocks

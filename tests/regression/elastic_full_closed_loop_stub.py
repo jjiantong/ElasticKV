@@ -458,18 +458,11 @@ def test_incomplete_tail_readiness_and_metadata():
     pair1 = table.get_pair_by_request_pair_id_in_req("req-1", 1)
     assert pair0 is not None and pair1 is not None
 
-    assert table.get_gpu_prepare_eligible_pair_ids("req-1") == (pair0.pair_id,)
-    assert table.get_restore_candidate_pair_ids("req-1") == ()
-    assert pair1.pair_id not in table.get_gpu_prepare_eligible_pair_ids("req-1")
-
     pair0.representation = state_mod.ElasticBlockRepresentation.BASE
     pair0.pair_gpu_block_id2 = None
     table._refresh_request_entry("req-1")
 
     assert table.get_request_readiness("req-1") == state_mod.ElasticRequestReadiness.BASE_READY
-    assert table.mark_base_pair_executed(pair0.pair_id) is True
-    assert table.get_restore_candidate_pair_ids("req-1") == (pair0.pair_id,)
-    assert table.mark_base_pair_executed(pair1.pair_id) is False
 
     metadata = table.get_elastic_attention_request_metadata(
         "req-1", block_size=16, historical_computed_frontier=32
@@ -557,11 +550,6 @@ def test_gpu_prepare_eligibility_and_transition_completion():
     pair0 = table.get_pair_by_request_pair_id_in_req("req-prepare", 0)
     pair1 = table.get_pair_by_request_pair_id_in_req("req-prepare", 1)
     assert pair0 is not None and pair1 is not None
-    assert table.get_gpu_prepare_eligible_pair_ids("req-prepare") == (
-        pair0.pair_id,
-        pair1.pair_id,
-    )
-
     table.mark_transition_submitted(
         pair0.pair_id, transition_mod.ElasticTransitionTaskType.GPU_NATIVE_TO_ELASTIC
     )
@@ -715,7 +703,6 @@ def test_manager_free_demotion_and_restore_cow():
     assert request_blocks[1].is_null is True
     assert manager.free_demoted_blocks == 1
 
-    assert table.mark_base_pair_executed(pair.pair_id) is True
     restore_intent = manager.build_restore_intent("req-restore", pair.pair_id)
     assert restore_intent is not None
     assert restore_intent.pair_cpu_block_sub_index1 == 0
@@ -749,7 +736,6 @@ def test_manager_free_demotion_and_restore_cow():
     pair.pair_gpu_block_id1 = request_blocks[0].block_id
     pair.pair_gpu_block_id2 = None
     table._refresh_request_entry("req-restore")
-    assert table.mark_base_pair_executed(pair.pair_id) is True
     failed_restore_intent = manager.build_restore_intent("req-restore", pair.pair_id)
     assert failed_restore_intent is not None
     manager.apply_elastic_restore_events(
@@ -799,8 +785,6 @@ def test_manager_restore_invalid_event_frees_target_blocks():
     pair.representation = state_mod.ElasticBlockRepresentation.BASE
     pair.pair_gpu_block_id2 = None
     table._refresh_request_entry("req-invalid-restore")
-    assert table.mark_base_pair_executed(pair.pair_id) is True
-
     class FakeBlockPool:
         def __init__(self):
             self.null_block = KVCacheBlock(-1, is_null=True)

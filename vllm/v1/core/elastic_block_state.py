@@ -93,8 +93,6 @@ class ElasticRequestEntry:
     num_absent_pairs: int = 0
     num_inflight_pairs: int = 0
     demotable_pair_ids: set[int] = field(default_factory=set)
-    gpu_prepare_eligible_pair_ids: set[int] = field(default_factory=set)
-    restore_candidate_pair_ids: set[int] = field(default_factory=set)
 
 
 @dataclass(frozen=True)
@@ -122,7 +120,6 @@ class LogicalBlockStateTable:
         self.pair_slot_to_block_key: dict[tuple[int, int], LogicalBlockKey] = {}
         self.pair_slot_to_cpu_block_sub_index: dict[tuple[int, int], int] = {}
         self.gpu_block_to_pair_slot: dict[int, tuple[int, int]] = {}
-        self.restore_candidate_request_ids: set[str] = set()
         self.next_pair_id = 1
         self.register_native_block_calls = 0
         self.registered_blocks = 0
@@ -321,19 +318,6 @@ class LogicalBlockStateTable:
             and pair.pair_gpu_block_id2 is not None
         )
 
-    def _is_pair_gpu_prepare_eligible(self, pair: ElasticPairEntry) -> bool:
-        return (
-            self._pair_is_complete(pair.pair_id)
-            and pair.representation == ElasticBlockRepresentation.NATIVE_FULL
-            and pair.cpu_representation == ElasticBlockRepresentation.NATIVE_FULL
-            and not pair.in_flight
-            and not pair.keep_full
-            and pair.pair_gpu_block_id1 is not None
-            and pair.pair_gpu_block_id2 is not None
-            and pair.pair_cpu_block_id1 is not None
-            and pair.pair_cpu_block_id2 is not None
-        )
-
     def _is_pair_restore_ready(self, pair: ElasticPairEntry) -> bool:
         return (
             self._pair_is_complete(pair.pair_id)
@@ -368,12 +352,6 @@ class LogicalBlockStateTable:
         request_entry.num_absent_pairs = 0
         request_entry.num_inflight_pairs = 0
         request_entry.demotable_pair_ids.clear()
-        request_entry.gpu_prepare_eligible_pair_ids.clear()
-        request_entry.restore_candidate_pair_ids = {
-            pair_id
-            for pair_id in request_entry.restore_candidate_pair_ids
-            if pair_id in self.pairs_by_id
-        }
 
         for pair_id in request_entry.pair_ids:
             pair = self.pairs_by_id.get(pair_id)
@@ -393,17 +371,6 @@ class LogicalBlockStateTable:
                 request_entry.num_absent_pairs += 1
             if self._is_pair_demotable(pair):
                 request_entry.demotable_pair_ids.add(pair_id)
-            if self._is_pair_gpu_prepare_eligible(pair):
-                request_entry.gpu_prepare_eligible_pair_ids.add(pair_id)
-            elif pair_id in request_entry.restore_candidate_pair_ids and not self._is_pair_restore_ready(
-                pair
-            ):
-                request_entry.restore_candidate_pair_ids.discard(pair_id)
-
-        if request_entry.restore_candidate_pair_ids:
-            self.restore_candidate_request_ids.add(request_id)
-        else:
-            self.restore_candidate_request_ids.discard(request_id)
 
     def register_native_block(
         self,
@@ -498,18 +465,6 @@ class LogicalBlockStateTable:
 
     def get_pair_cpu_block_sub_index(self, pair_id: int, pair_slot: int) -> int | None:
         return self._get_pair_cpu_block_sub_index(pair_id, pair_slot)
-
-    def get_gpu_prepare_eligible_pair_ids(self, request_id: str) -> tuple[int, ...]:
-        request_entry = self.requests.get(request_id)
-        if request_entry is None:
-            return ()
-        return tuple(sorted(request_entry.gpu_prepare_eligible_pair_ids))
-
-    def get_restore_candidate_pair_ids(self, request_id: str) -> tuple[int, ...]:
-        request_entry = self.requests.get(request_id)
-        if request_entry is None:
-            return ()
-        return tuple(sorted(request_entry.restore_candidate_pair_ids))
 
     def get_request_readiness(self, request_id: str) -> ElasticRequestReadiness:
         request_entry = self.requests.get(request_id)
@@ -663,8 +618,6 @@ class LogicalBlockStateTable:
                 if existing_pair_id != pair.pair_id
             ]
             request_entry.demotable_pair_ids.discard(pair.pair_id)
-            request_entry.gpu_prepare_eligible_pair_ids.discard(pair.pair_id)
-            request_entry.restore_candidate_pair_ids.discard(pair.pair_id)
         self.request_pair_to_id.pop(
             ElasticPairKey(request_id=pair.request_id, pair_id_in_req=pair.pair_id_in_req),
             None,
@@ -707,7 +660,6 @@ class LogicalBlockStateTable:
                         ),
                         None,
                     )
-        self.restore_candidate_request_ids.discard(request_id)
 
     def mark_transition_submitted(self, pair_id: int, task_type: object) -> None:
         task_type_name = self._normalize_transition_task_type(task_type)
@@ -791,19 +743,6 @@ class LogicalBlockStateTable:
         self._refresh_request_entry(pair.request_id)
         return status
 
-    def mark_base_pair_executed(self, pair_id: int) -> bool:
-        pair = self.pairs_by_id.get(pair_id)
-        if pair is None:
-            return False
-        request_entry = self.requests.get(pair.request_id)
-        if request_entry is None:
-            return False
-        if not self._is_pair_restore_ready(pair):
-            return False
-        request_entry.restore_candidate_pair_ids.add(pair_id)
-        self.restore_candidate_request_ids.add(pair.request_id)
-        return True
-
     def mark_restore_submitted(
         self,
         pair_id: int,
@@ -828,8 +767,6 @@ class LogicalBlockStateTable:
         pair.in_flight = True
         pair.restore_target_gpu_block_id1 = target_gpu_block_id1
         pair.restore_target_gpu_block_id2 = target_gpu_block_id2
-        request_entry = self.requests[pair.request_id]
-        request_entry.restore_candidate_pair_ids.discard(pair_id)
         if refresh:
             self._refresh_request_entry(pair.request_id)
 
