@@ -138,10 +138,6 @@ class Scheduler(SchedulerInterface):
         self._native_preempt_count = 0
         self._steps_with_native_preempt = 0
         self._native_preempted_request_ids: set[str] = set()
-        self._attention_total_time_ms = 0.0
-        self._attention_layer_calls = 0
-        self._model_execution_total_time_ms = 0.0
-        self._model_execution_calls = 0
         self._elastic_preempt_avoided_count = 0
         self._free_demotion_before_preempt_success_count = 0
         self._base_ready_requests_detected = 0
@@ -175,8 +171,6 @@ class Scheduler(SchedulerInterface):
         self._run_summary_hotpath_demotion_freed_blocks_sum = 0
         self._run_summary_hotpath_demotion_demoted_pairs_min = 0
         self._run_summary_hotpath_demotion_demoted_pairs_max = 0
-        self._run_summary_hotpath_demotion_kernel1_time_ms = 0.0
-        self._run_summary_hotpath_demotion_kernel2_time_ms = 0.0
         self._run_summary_restore_pairs_submitted_sum = 0
         self._run_summary_restore_pairs_completed_sum = 0
         self._run_summary_restore_pairs_failed_sum = 0
@@ -196,8 +190,6 @@ class Scheduler(SchedulerInterface):
         self._hotpath_demotion_demoted_pairs_sum = 0
         self._hotpath_demotion_freed_blocks_sum = 0
         self._hotpath_demotion_failed_steps = 0
-        self._hotpath_demotion_kernel1_time_ms = 0.0
-        self._hotpath_demotion_kernel2_time_ms = 0.0
         self.demotion_reserve_blocks = 0
         self.max_restore_pairs_per_step = RESTORE_MAX_PAIRS_PER_STEP
 
@@ -683,16 +675,6 @@ class Scheduler(SchedulerInterface):
             if self._closed_loop_debug_enabled:
                 self._ensure_run_summary_fields_initialized()
                 self._hotpath_demotion_failed_steps += 1
-                kernel1_time_ms = float(metrics.get("kernel1_time_ms", 0.0))
-                kernel2_time_ms = float(metrics.get("kernel2_time_ms", 0.0))
-                self._hotpath_demotion_kernel1_time_ms += kernel1_time_ms
-                self._hotpath_demotion_kernel2_time_ms += kernel2_time_ms
-                self._run_summary_hotpath_demotion_kernel1_time_ms += (
-                    kernel1_time_ms
-                )
-                self._run_summary_hotpath_demotion_kernel2_time_ms += (
-                    kernel2_time_ms
-                )
             return True, 0
 
         if self._hotpath_timing_debug:
@@ -733,12 +715,6 @@ class Scheduler(SchedulerInterface):
                     self._run_summary_hotpath_demotion_demoted_pairs_max,
                     demoted_pairs,
                 )
-            kernel1_time_ms = float(metrics.get("kernel1_time_ms", 0.0))
-            kernel2_time_ms = float(metrics.get("kernel2_time_ms", 0.0))
-            self._hotpath_demotion_kernel1_time_ms += kernel1_time_ms
-            self._hotpath_demotion_kernel2_time_ms += kernel2_time_ms
-            self._run_summary_hotpath_demotion_kernel1_time_ms += kernel1_time_ms
-            self._run_summary_hotpath_demotion_kernel2_time_ms += kernel2_time_ms
         return True, demoted_pairs
 
     def _maybe_log_closed_loop_debug_summary(
@@ -899,8 +875,6 @@ class Scheduler(SchedulerInterface):
         self._run_summary_hotpath_demotion_freed_blocks_sum = 0
         self._run_summary_hotpath_demotion_demoted_pairs_min = 0
         self._run_summary_hotpath_demotion_demoted_pairs_max = 0
-        self._run_summary_hotpath_demotion_kernel1_time_ms = 0.0
-        self._run_summary_hotpath_demotion_kernel2_time_ms = 0.0
         self._run_summary_restore_pairs_submitted_sum = 0
         self._run_summary_restore_pairs_completed_sum = 0
         self._run_summary_restore_pairs_failed_sum = 0
@@ -955,8 +929,6 @@ class Scheduler(SchedulerInterface):
             "hotpath_demotion_freed_blocks_sum=%d "
             "hotpath_demotion_demoted_pairs_min=%d "
             "hotpath_demotion_demoted_pairs_max=%d "
-            "hotpath_demotion_kernel1_time_ms=%.3f "
-            "hotpath_demotion_kernel2_time_ms=%.3f "
             "restore_pairs_submitted_sum=%d "
             "restore_pairs_completed_sum=%d "
             "restore_pairs_failed_sum=%d "
@@ -977,8 +949,6 @@ class Scheduler(SchedulerInterface):
             self._run_summary_hotpath_demotion_freed_blocks_sum,
             self._run_summary_hotpath_demotion_demoted_pairs_min,
             self._run_summary_hotpath_demotion_demoted_pairs_max,
-            self._run_summary_hotpath_demotion_kernel1_time_ms,
-            self._run_summary_hotpath_demotion_kernel2_time_ms,
             self._run_summary_restore_pairs_submitted_sum,
             self._run_summary_restore_pairs_completed_sum,
             self._run_summary_restore_pairs_failed_sum,
@@ -2478,22 +2448,6 @@ class Scheduler(SchedulerInterface):
         num_nans_in_logits = model_runner_output.num_nans_in_logits
         kv_connector_output = model_runner_output.kv_connector_output
         cudagraph_stats = model_runner_output.cudagraph_stats
-        benchmark_stats = model_runner_output.benchmark_stats
-
-        if benchmark_stats and benchmark_stats.attention_stats is not None:
-            self._attention_total_time_ms += (
-                benchmark_stats.attention_stats.attention_total_time_ms
-            )
-            self._attention_layer_calls += (
-                benchmark_stats.attention_stats.attention_layer_calls
-            )
-        if benchmark_stats and benchmark_stats.model_execution_stats is not None:
-            self._model_execution_total_time_ms += (
-                benchmark_stats.model_execution_stats.model_execution_total_time_ms
-            )
-            self._model_execution_calls += (
-                benchmark_stats.model_execution_stats.model_execution_calls
-            )
 
         perf_stats: PerfStats | None = None
         if self.perf_metrics and self.perf_metrics.is_enabled():
@@ -3077,10 +3031,6 @@ class Scheduler(SchedulerInterface):
             native_preempt_count=self._native_preempt_count,
             unique_preempted_requests=len(self._native_preempted_request_ids),
             steps_with_native_preempt=self._steps_with_native_preempt,
-            attention_total_time_ms=self._attention_total_time_ms,
-            attention_layer_calls=self._attention_layer_calls,
-            model_execution_total_time_ms=self._model_execution_total_time_ms,
-            model_execution_calls=self._model_execution_calls,
             elastic_preempt_avoided_count=self._elastic_preempt_avoided_count,
             free_demotion_before_preempt_success_count=self._free_demotion_before_preempt_success_count,
             exact_ready_requests_scheduled=self._exact_ready_requests_scheduled,

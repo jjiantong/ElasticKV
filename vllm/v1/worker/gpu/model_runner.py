@@ -21,14 +21,7 @@ from vllm.utils.mem_utils import DeviceMemoryProfiler, format_gib
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
-from vllm.v1.metrics.benchmark_stats import (
-    drain_attention_stats,
-    drain_model_execution_stats,
-    harvest_attention_timings,
-    time_model_execution_call,
-)
 from vllm.v1.outputs import (
-    BenchmarkOutputStats,
     EMPTY_MODEL_RUNNER_OUTPUT,
     KVConnectorOutput,
     ModelRunnerOutput,
@@ -1021,11 +1014,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # NOTE(woosuk): Here, we don't need to pass the input tensors,
             # because they are already copied to the CUDA graph input buffers.
             self.kv_connector.pre_forward(scheduler_output)
-            hidden_states = time_model_execution_call(
-                input_batch.input_ids,
-                lambda: self.cudagraph_manager.run(
-                    input_batch.num_tokens_after_padding
-                ),
+            hidden_states = self.cudagraph_manager.run(
+                input_batch.num_tokens_after_padding
             )
         else:
             # Run PyTorch model in eager mode.
@@ -1043,23 +1033,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 slot_mapping=input_batch.slot_mappings,
             ):
                 self.kv_connector.pre_forward(scheduler_output)
-                hidden_states = time_model_execution_call(
-                    (
-                        input_batch.input_ids,
-                        positions,
-                        input_batch.inputs_embeds,
-                    ),
-                    lambda: self.model(
-                        input_ids=input_batch.input_ids,
-                        positions=positions,
-                        inputs_embeds=input_batch.inputs_embeds,
-                    ),
+                hidden_states = self.model(
+                    input_ids=input_batch.input_ids,
+                    positions=positions,
+                    inputs_embeds=input_batch.inputs_embeds,
                 )
-
         kv_connector_output = self._attach_transition_feedback(
             self.kv_connector.post_forward(scheduler_output)
         )
-        harvest_attention_timings()
         self.execute_model_state = hidden_states, input_batch, kv_connector_output
         return None
 
@@ -1095,10 +1076,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             sampled_token_ids=None,  # type: ignore
             prompt_logprobs_dict=prompt_logprobs_dict,  # type: ignore[arg-type]
             kv_connector_output=self._attach_transition_feedback(kv_connector_output),
-            benchmark_stats=BenchmarkOutputStats(
-                attention_stats=drain_attention_stats(),
-                model_execution_stats=drain_model_execution_stats(),
-            ),
         )
         async_output = AsyncOutput(
             model_runner_output=model_runner_output,
@@ -1126,7 +1103,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
             self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
 
-        harvest_attention_timings()
         if self.use_async_scheduling:
             return async_output
         return async_output.get_output()

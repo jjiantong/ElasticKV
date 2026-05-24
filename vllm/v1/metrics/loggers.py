@@ -618,55 +618,6 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             counter_benchmark_steps_with_native_preempt, engine_indexes, model_name
         )
 
-        counter_benchmark_attention_total_time_ms = self._counter_cls(
-            name="vllm:benchmark_attention_total_time_ms",
-            documentation=(
-                "Cumulative CUDA event attention backend time in milliseconds "
-                "timed in Python."
-            ),
-            labelnames=labelnames,
-        )
-        self.counter_benchmark_attention_total_time_ms = make_per_engine(
-            counter_benchmark_attention_total_time_ms, engine_indexes, model_name
-        )
-
-        counter_benchmark_attention_layer_calls = self._counter_cls(
-            name="vllm:benchmark_attention_layer_calls",
-            documentation=(
-                "Cumulative number of layer-level attention backend calls "
-                "timed in Python."
-            ),
-            labelnames=labelnames,
-        )
-        self.counter_benchmark_attention_layer_calls = make_per_engine(
-            counter_benchmark_attention_layer_calls, engine_indexes, model_name
-        )
-
-        counter_benchmark_model_execution_total_time_ms = self._counter_cls(
-            name="vllm:benchmark_model_execution_total_time_ms",
-            documentation=(
-                "Cumulative CUDA event model execution time in milliseconds "
-                "timed in Python."
-            ),
-            labelnames=labelnames,
-        )
-        self.counter_benchmark_model_execution_total_time_ms = make_per_engine(
-            counter_benchmark_model_execution_total_time_ms,
-            engine_indexes,
-            model_name,
-        )
-
-        counter_benchmark_model_execution_calls = self._counter_cls(
-            name="vllm:benchmark_model_execution_calls",
-            documentation=(
-                "Cumulative number of model execution calls timed in Python."
-            ),
-            labelnames=labelnames,
-        )
-        self.counter_benchmark_model_execution_calls = make_per_engine(
-            counter_benchmark_model_execution_calls, engine_indexes, model_name
-        )
-
         counter_benchmark_shortage_estimator_total_time_ms = self._counter_cls(
             name="vllm:benchmark_shortage_estimator_total_time_ms",
             documentation=(
@@ -1116,22 +1067,6 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                 scheduler_stats.steps_with_native_preempt
                 - last_benchmark.steps_with_native_preempt
             )
-            attention_total_time_delta = (
-                scheduler_stats.attention_total_time_ms
-                - last_benchmark.attention_total_time_ms
-            )
-            attention_layer_calls_delta = (
-                scheduler_stats.attention_layer_calls
-                - last_benchmark.attention_layer_calls
-            )
-            model_execution_total_time_delta = (
-                scheduler_stats.model_execution_total_time_ms
-                - last_benchmark.model_execution_total_time_ms
-            )
-            model_execution_calls_delta = (
-                scheduler_stats.model_execution_calls
-                - last_benchmark.model_execution_calls
-            )
             shortage_estimator_total_time_delta = (
                 scheduler_stats.shortage_estimator_total_time_ms
                 - last_benchmark.shortage_estimator_total_time_ms
@@ -1149,22 +1084,6 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                 self.counter_benchmark_steps_with_native_preempt[engine_idx].inc(
                     steps_with_preempt_delta
                 )
-            if attention_total_time_delta > 0:
-                self.counter_benchmark_attention_total_time_ms[engine_idx].inc(
-                    attention_total_time_delta
-                )
-            if attention_layer_calls_delta > 0:
-                self.counter_benchmark_attention_layer_calls[engine_idx].inc(
-                    attention_layer_calls_delta
-                )
-            if model_execution_total_time_delta > 0:
-                self.counter_benchmark_model_execution_total_time_ms[engine_idx].inc(
-                    model_execution_total_time_delta
-                )
-            if model_execution_calls_delta > 0:
-                self.counter_benchmark_model_execution_calls[engine_idx].inc(
-                    model_execution_calls_delta
-                )
             if shortage_estimator_total_time_delta > 0:
                 self.counter_benchmark_shortage_estimator_total_time_ms[
                     engine_idx
@@ -1173,12 +1092,6 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                 native_preempt_count=scheduler_stats.native_preempt_count,
                 unique_preempted_requests=scheduler_stats.unique_preempted_requests,
                 steps_with_native_preempt=scheduler_stats.steps_with_native_preempt,
-                attention_total_time_ms=scheduler_stats.attention_total_time_ms,
-                attention_layer_calls=scheduler_stats.attention_layer_calls,
-                model_execution_total_time_ms=(
-                    scheduler_stats.model_execution_total_time_ms
-                ),
-                model_execution_calls=scheduler_stats.model_execution_calls,
                 shortage_estimator_total_time_ms=(
                     scheduler_stats.shortage_estimator_total_time_ms
                 ),

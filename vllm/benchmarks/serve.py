@@ -101,10 +101,6 @@ class ServerBenchmarkStats:
     native_preempt_count: float
     unique_preempted_requests: float
     steps_with_native_preempt: float
-    attention_total_time_ms: float
-    attention_layer_calls: float
-    model_execution_total_time_ms: float
-    model_execution_calls: float
 
 
 async def fetch_spec_decode_metrics(
@@ -179,12 +175,6 @@ async def fetch_server_benchmark_stats(
         "steps_with_native_preempt": (
             "vllm:benchmark_steps_with_native_preempt_total"
         ),
-        "attention_total_time_ms": "vllm:benchmark_attention_total_time_ms_total",
-        "attention_layer_calls": "vllm:benchmark_attention_layer_calls_total",
-        "model_execution_total_time_ms": (
-            "vllm:benchmark_model_execution_total_time_ms_total"
-        ),
-        "model_execution_calls": "vllm:benchmark_model_execution_calls_total",
     }
     try:
         async with session.get(metrics_url) as response:
@@ -965,46 +955,7 @@ async def benchmark(
                 server_benchmark_stats_after.steps_with_native_preempt
                 - server_benchmark_stats_before.steps_with_native_preempt
             ),
-            "attention_total_time_ms": (
-                server_benchmark_stats_after.attention_total_time_ms
-                - server_benchmark_stats_before.attention_total_time_ms
-            ),
-            "attention_layer_calls": (
-                server_benchmark_stats_after.attention_layer_calls
-                - server_benchmark_stats_before.attention_layer_calls
-            ),
-            "model_execution_total_time_ms": (
-                server_benchmark_stats_after.model_execution_total_time_ms
-                - server_benchmark_stats_before.model_execution_total_time_ms
-            ),
-            "model_execution_calls": (
-                server_benchmark_stats_after.model_execution_calls
-                - server_benchmark_stats_before.model_execution_calls
-            ),
         }
-        layer_calls = benchmark_server_stats["attention_layer_calls"]
-        benchmark_server_stats["attention_avg_layer_time_ms"] = (
-            benchmark_server_stats["attention_total_time_ms"] / layer_calls
-            if layer_calls > 0
-            else 0.0
-        )
-        model_execution_calls = benchmark_server_stats["model_execution_calls"]
-        benchmark_server_stats["model_execution_avg_time_ms"] = (
-            benchmark_server_stats["model_execution_total_time_ms"]
-            / model_execution_calls
-            if model_execution_calls > 0
-            else 0.0
-        )
-        model_execution_total_time_ms = benchmark_server_stats[
-            "model_execution_total_time_ms"
-        ]
-        benchmark_server_stats["attention_over_model_execution_time_pct"] = (
-            100.0
-            * benchmark_server_stats["attention_total_time_ms"]
-            / model_execution_total_time_ms
-            if model_execution_total_time_ms > 0
-            else 0.0
-        )
 
     if task_type == TaskType.GENERATION:
         metrics, actual_output_lens = calculate_metrics(
@@ -1085,61 +1036,10 @@ async def benchmark(
                 benchmark_server_stats["steps_with_native_preempt"],
             )
         )
-        print(
-            "{:<40} {:<10.2f}".format(
-                "Attention total time (ms):",
-                benchmark_server_stats["attention_total_time_ms"],
-            )
-        )
-        print(
-            "{:<40} {:<10.0f}".format(
-                "Attention layer calls:",
-                benchmark_server_stats["attention_layer_calls"],
-            )
-        )
-        print(
-            "{:<40} {:<10.2f}".format(
-                "Attention avg layer time (ms):",
-                benchmark_server_stats["attention_avg_layer_time_ms"],
-            )
-        )
-        print(
-            "{:<40} {:<10.2f}".format(
-                "Model execution total time (ms):",
-                benchmark_server_stats["model_execution_total_time_ms"],
-            )
-        )
-        print(
-            "{:<40} {:<10.0f}".format(
-                "Model execution calls:",
-                benchmark_server_stats["model_execution_calls"],
-            )
-        )
-        print(
-            "{:<40} {:<10.2f}".format(
-                "Model execution avg time (ms):",
-                benchmark_server_stats["model_execution_avg_time_ms"],
-            )
-        )
-        print(
-            "{:<40} {:<10.2f}".format(
-                "Attention / model execution time (%):",
-                benchmark_server_stats["attention_over_model_execution_time_pct"],
-            )
-        )
     else:
         print("{:<40} {:<10}".format("Native preempt count:", "N/A"))
         print("{:<40} {:<10}".format("Unique preempted requests:", "N/A"))
         print("{:<40} {:<10}".format("Steps with native preempt:", "N/A"))
-        print("{:<40} {:<10}".format("Attention total time (ms):", "N/A"))
-        print("{:<40} {:<10}".format("Attention layer calls:", "N/A"))
-        print("{:<40} {:<10}".format("Attention avg layer time (ms):", "N/A"))
-        print("{:<40} {:<10}".format("Model execution total time (ms):", "N/A"))
-        print("{:<40} {:<10}".format("Model execution calls:", "N/A"))
-        print("{:<40} {:<10}".format("Model execution avg time (ms):", "N/A"))
-        print(
-            "{:<40} {:<10}".format("Attention / model execution time (%):", "N/A")
-        )
 
     if isinstance(metrics, BenchmarkMetrics):
         result = {

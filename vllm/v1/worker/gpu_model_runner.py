@@ -140,7 +140,6 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 from vllm.v1.outputs import (
-    BenchmarkOutputStats,
     EMPTY_MODEL_RUNNER_OUTPUT,
     AsyncModelRunnerOutput,
     DraftTokenIds,
@@ -152,12 +151,6 @@ from vllm.v1.outputs import (
     PoolerOutput,
     SamplerOutput,
     make_empty_encoder_model_runner_output,
-)
-from vllm.v1.metrics.benchmark_stats import (
-    drain_attention_stats,
-    drain_model_execution_stats,
-    harvest_attention_timings,
-    time_model_execution_call,
 )
 from vllm.v1.pool.metadata import PoolingMetadata, PoolingStates
 from vllm.v1.sample.logits_processor import LogitsProcessors, build_logitsprocs
@@ -2997,10 +2990,6 @@ class GPUModelRunner(
             req_ids=self.input_batch.req_ids.copy(),
             req_id_to_index=self.input_batch.req_id_to_index.copy(),
             kv_connector_output=kv_connector_output,
-            benchmark_stats=BenchmarkOutputStats(
-                attention_stats=drain_attention_stats(),
-                model_execution_stats=drain_model_execution_stats(),
-            ),
         )
 
         if raw_pooler_output is None or not any(finished_mask):
@@ -3863,23 +3852,13 @@ class GPUModelRunner(
             record_function_or_nullcontext("gpu_model_runner: forward"),
             self.maybe_get_kv_connector_output(scheduler_output) as kv_connector_output,
         ):
-            model_output = time_model_execution_call(
-                (
-                    input_ids,
-                    positions,
-                    intermediate_tensors,
-                    inputs_embeds,
-                    model_kwargs,
-                ),
-                lambda: self._model_forward(
-                    input_ids=input_ids,
-                    positions=positions,
-                    intermediate_tensors=intermediate_tensors,
-                    inputs_embeds=inputs_embeds,
-                    **model_kwargs,
-                ),
+            model_output = self._model_forward(
+                input_ids=input_ids,
+                positions=positions,
+                intermediate_tensors=intermediate_tensors,
+                inputs_embeds=inputs_embeds,
+                **model_kwargs,
             )
-
         self._last_kv_use_event_recorded = False
         if self._last_kv_use_event is not None:
             try:
@@ -3889,8 +3868,6 @@ class GPUModelRunner(
                 self._last_kv_use_event_recorded = True
             except RuntimeError:
                 self._last_kv_use_event_recorded = False
-
-        harvest_attention_timings()
         with record_function_or_nullcontext("gpu_model_runner: postprocess"):
             if self.use_aux_hidden_state_outputs:
                 # True when EAGLE 3 is used.
@@ -4124,13 +4101,7 @@ class GPUModelRunner(
                 else None,
                 num_nans_in_logits=num_nans_in_logits,
                 cudagraph_stats=cudagraph_stats,
-                benchmark_stats=BenchmarkOutputStats(
-                    attention_stats=drain_attention_stats(),
-                    model_execution_stats=drain_model_execution_stats(),
-                ),
             )
-
-        harvest_attention_timings()
         if not self.use_async_scheduling:
             return output
 

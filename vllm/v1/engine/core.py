@@ -230,8 +230,6 @@ class EngineCore:
             "hotpath_demote_native_full_pairs_to_base_sync",
             args=(pair_gpu_block_id1, pair_gpu_block_id2),
         )
-        kernel1_time_ms = 0.0
-        kernel2_time_ms = 0.0
         hotpath_demotion_ids_prepare_time_ms = 0.0
         hotpath_demotion_layout_analyze_time_ms = 0.0
         hotpath_demotion_ids_cpu_build_time_ms = 0.0
@@ -242,12 +240,6 @@ class EngineCore:
         hotpath_demotion_post_wait_time_ms = 0.0
         success = True
         for metrics in worker_metrics:
-            kernel1_time_ms = max(
-                kernel1_time_ms, float(getattr(metrics, "kernel1_time_ms", 0.0))
-            )
-            kernel2_time_ms = max(
-                kernel2_time_ms, float(getattr(metrics, "kernel2_time_ms", 0.0))
-            )
             hotpath_demotion_ids_prepare_time_ms = max(
                 hotpath_demotion_ids_prepare_time_ms,
                 float(
@@ -306,8 +298,6 @@ class EngineCore:
                 success = False
         return {
             "success": success,
-            "kernel1_time_ms": kernel1_time_ms,
-            "kernel2_time_ms": kernel2_time_ms,
             "hotpath_demotion_ids_prepare_time_ms": hotpath_demotion_ids_prepare_time_ms,
             "hotpath_demotion_layout_analyze_time_ms": hotpath_demotion_layout_analyze_time_ms,
             "hotpath_demotion_ids_cpu_build_time_ms": hotpath_demotion_ids_cpu_build_time_ms,

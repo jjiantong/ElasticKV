@@ -7,7 +7,7 @@ import logging
 import os
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
 from typing import TypeAlias
 
@@ -43,7 +43,6 @@ class ElasticTransitionCompletedEvent:
     pair_id: int
     task_type: ElasticTransitionTaskType
     success: bool
-    elapsed_ms: float
     error_message: str | None = None
     pair_gpu_block_id1: int | None = None
     pair_gpu_block_id2: int | None = None
@@ -62,9 +61,6 @@ class ElasticTransitionMetrics:
     elastic_transition_gpu_native_to_elastic_bytes: int = 0
     elastic_transition_gpu_elastic_to_native_bytes: int = 0
     elastic_transition_cpu_native_to_elastic_bytes: int = 0
-    elastic_transition_gpu_native_to_elastic_ms: float = 0.0
-    elastic_transition_gpu_elastic_to_native_ms: float = 0.0
-    elastic_transition_cpu_native_to_elastic_ms: float = 0.0
     elastic_transition_pending_restore: int = 0
     elastic_transition_pending_prepare: int = 0
 
@@ -72,8 +68,6 @@ class ElasticTransitionMetrics:
 @dataclass
 class ElasticHotpathDemotionMetrics:
     demoted_pairs: int
-    kernel1_time_ms: float
-    kernel2_time_ms: float
     success: bool = True
     hotpath_demotion_ids_prepare_time_ms: float = 0.0
     hotpath_demotion_layout_analyze_time_ms: float = 0.0
@@ -93,7 +87,6 @@ class ElasticTransitionTask:
     task_type: ElasticTransitionTaskType
     tensor_groups: tuple[ElasticTransitionTensorGroup, ...]
     total_bytes: int
-    submitted_at: float = field(default_factory=time.perf_counter)
     pair_gpu_block_id1: int | None = None
     pair_gpu_block_id2: int | None = None
     pair_cpu_block_id1: int | None = None
@@ -103,8 +96,6 @@ class ElasticTransitionTask:
 @dataclass
 class _PendingGPUTask:
     task: ElasticTransitionTask
-    stream: torch.cuda.Stream
-    start_event: torch.cuda.Event
     end_event: torch.cuda.Event
 
 
@@ -529,8 +520,6 @@ class ElasticTransitionEngine:
     ) -> ElasticHotpathDemotionMetrics:
         metrics = ElasticHotpathDemotionMetrics(
             demoted_pairs=0,
-            kernel1_time_ms=0.0,
-            kernel2_time_ms=0.0,
             success=False,
         )
         if not self._hotpath_layout_warning_emitted and tensor is not None:
@@ -654,8 +643,6 @@ class ElasticTransitionEngine:
         if num_pairs == 0:
             return ElasticHotpathDemotionMetrics(
                 demoted_pairs=0,
-                kernel1_time_ms=0.0,
-                kernel2_time_ms=0.0,
             )
         if not block_tensors:
             return self._make_hotpath_failure_metrics(
@@ -715,12 +702,7 @@ class ElasticTransitionEngine:
                 wait_current_stream_time_ms = (
                     time.perf_counter() - wait_current_stream_t0
                 ) * 1000.0
-        total_start = torch.cuda.Event(enable_timing=True)
-        total_end = torch.cuda.Event(enable_timing=True)
-        kernel1_start = torch.cuda.Event(enable_timing=True)
-        kernel1_end = torch.cuda.Event(enable_timing=True)
-        kernel2_start = torch.cuda.Event(enable_timing=True)
-        kernel2_end = torch.cuda.Event(enable_timing=True)
+        completion_event = torch.cuda.Event(enable_timing=False)
 
         if self._hotpath_timing_debug:
             kernel_launch_t0 = time.perf_counter()
@@ -732,8 +714,6 @@ class ElasticTransitionEngine:
             if self._hotpath_timing_debug:
                 ids_h2d_copy_time_ms = (time.perf_counter() - ids_h2d_copy_t0) * 1000.0
                 ids_prepare_time_ms = (time.perf_counter() - ids_prepare_t0) * 1000.0
-            total_start.record(stream)
-            kernel1_start.record(stream)
             for layout in analyzed_layouts:
                 half_bytes = layout.block_bytes // 2
                 grid = (num_pairs,)
@@ -746,8 +726,6 @@ class ElasticTransitionEngine:
                     chunk_bytes=128,
                     num_warps=4,
                 )
-            kernel1_end.record(stream)
-            kernel2_start.record(stream)
             for layout in analyzed_layouts:
                 half_bytes = layout.block_bytes // 2
                 num_chunks = triton.cdiv(half_bytes, 128)
@@ -762,11 +740,10 @@ class ElasticTransitionEngine:
                     chunk_bytes=128,
                     num_warps=4,
                 )
-            kernel2_end.record(stream)
-            total_end.record(stream)
+            completion_event.record(stream)
 
         try:
-            total_end.synchronize()
+            completion_event.synchronize()
         except RuntimeError as exc:
             raise RuntimeError(
                 "Hot-path native FULL -> BASE demotion CUDA failure after in-place "
@@ -784,8 +761,6 @@ class ElasticTransitionEngine:
             post_wait_time_ms = (time.perf_counter() - post_wait_t0) * 1000.0
         return ElasticHotpathDemotionMetrics(
             demoted_pairs=num_pairs,
-            kernel1_time_ms=float(kernel1_start.elapsed_time(kernel1_end)),
-            kernel2_time_ms=float(kernel2_start.elapsed_time(kernel2_end)),
             success=True,
             hotpath_demotion_ids_prepare_time_ms=ids_prepare_time_ms,
             hotpath_demotion_layout_analyze_time_ms=layout_analyze_time_ms,
@@ -877,25 +852,19 @@ class ElasticTransitionEngine:
             else self._prepare_stream
         )
         assert stream is not None
-        start_event = torch.cuda.Event(enable_timing=True)
-        end_event = torch.cuda.Event(enable_timing=True)
+        end_event = torch.cuda.Event(enable_timing=False)
         with torch.cuda.stream(stream):
             stream.wait_stream(torch.cuda.current_stream(self.device))
-            start_event.record(stream)
             if task_type == ElasticTransitionTaskType.GPU_NATIVE_TO_ELASTIC:
                 self._run_gpu_prepare(normalized_groups)
                 self._pending_prepare_gpu[task.task_id] = _PendingGPUTask(
                     task=task,
-                    stream=stream,
-                    start_event=start_event,
                     end_event=end_event,
                 )
             elif task_type == ElasticTransitionTaskType.GPU_ELASTIC_TO_NATIVE:
                 self._run_gpu_restore(normalized_groups)
                 self._pending_restore_gpu[task.task_id] = _PendingGPUTask(
                     task=task,
-                    stream=stream,
-                    start_event=start_event,
                     end_event=end_event,
                 )
             else:
@@ -914,15 +883,13 @@ class ElasticTransitionEngine:
                 if not pending.end_event.query():
                     continue
                 completed_task_ids.append(task_id)
-                elapsed_ms = self._gpu_elapsed_ms(pending)
                 completion = self._make_completion(
                     pending.task,
                     success=True,
-                    elapsed_ms=elapsed_ms,
                     error_message=None,
                 )
                 completions.append(completion)
-                self._record_completion(pending.task, elapsed_ms)
+                self._record_completion(pending.task)
             for task_id in completed_task_ids:
                 pending_dict.pop(task_id, None)
 
@@ -931,7 +898,6 @@ class ElasticTransitionEngine:
             if not pending.future.done():
                 continue
             completed_cpu_task_ids.append(task_id)
-            elapsed_ms = (time.perf_counter() - pending.task.submitted_at) * 1000.0
             try:
                 pending.future.result()
             except Exception as exc:  # pragma: no cover - exercised in regression
@@ -940,21 +906,19 @@ class ElasticTransitionEngine:
                     self._make_completion(
                         pending.task,
                         success=False,
-                        elapsed_ms=elapsed_ms,
                         error_message=error_message,
                     )
                 )
-                self._record_failure(pending.task, elapsed_ms)
+                self._record_failure(pending.task)
             else:
                 completions.append(
                     self._make_completion(
                         pending.task,
                         success=True,
-                        elapsed_ms=elapsed_ms,
                         error_message=None,
                     )
                 )
-                self._record_completion(pending.task, elapsed_ms)
+                self._record_completion(pending.task)
         for task_id in completed_cpu_task_ids:
             self._pending_prepare_cpu.pop(task_id, None)
 
@@ -1035,7 +999,6 @@ class ElasticTransitionEngine:
         task: ElasticTransitionTask,
         *,
         success: bool,
-        elapsed_ms: float,
         error_message: str | None,
     ) -> ElasticTransitionCompletedEvent:
         return ElasticTransitionCompletedEvent(
@@ -1043,19 +1006,12 @@ class ElasticTransitionEngine:
             pair_id=task.pair_id,
             task_type=task.task_type,
             success=success,
-            elapsed_ms=elapsed_ms,
             error_message=error_message,
             pair_gpu_block_id1=task.pair_gpu_block_id1,
             pair_gpu_block_id2=task.pair_gpu_block_id2,
             pair_cpu_block_id1=task.pair_cpu_block_id1,
             pair_cpu_block_id2=task.pair_cpu_block_id2,
         )
-
-    def _gpu_elapsed_ms(self, pending: _PendingGPUTask) -> float:
-        try:
-            return float(pending.start_event.elapsed_time(pending.end_event))
-        except RuntimeError:
-            return (time.perf_counter() - pending.task.submitted_at) * 1000.0
 
     def _record_submission(self, task: ElasticTransitionTask) -> None:
         metrics = self.metrics
@@ -1070,21 +1026,13 @@ class ElasticTransitionEngine:
             metrics.elastic_transition_cpu_native_to_elastic_tasks += 1
             metrics.elastic_transition_cpu_native_to_elastic_bytes += task.total_bytes
 
-    def _record_completion(
-        self, task: ElasticTransitionTask, elapsed_ms: float
-    ) -> None:
+    def _record_completion(self, task: ElasticTransitionTask) -> None:
         metrics = self.metrics
         metrics.elastic_transition_tasks_completed += 1
-        if task.task_type == ElasticTransitionTaskType.GPU_NATIVE_TO_ELASTIC:
-            metrics.elastic_transition_gpu_native_to_elastic_ms += elapsed_ms
-        elif task.task_type == ElasticTransitionTaskType.GPU_ELASTIC_TO_NATIVE:
-            metrics.elastic_transition_gpu_elastic_to_native_ms += elapsed_ms
-        elif task.task_type == ElasticTransitionTaskType.CPU_NATIVE_TO_ELASTIC:
-            metrics.elastic_transition_cpu_native_to_elastic_ms += elapsed_ms
 
-    def _record_failure(self, task: ElasticTransitionTask, elapsed_ms: float) -> None:
+    def _record_failure(self, task: ElasticTransitionTask) -> None:
         self.metrics.elastic_transition_tasks_failed += 1
-        self._record_completion(task, elapsed_ms)
+        self._record_completion(task)
 
     def _update_pending_metrics(self) -> None:
         self.metrics.elastic_transition_pending_restore = self.pending_restore_count()
