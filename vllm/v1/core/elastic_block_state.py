@@ -831,7 +831,7 @@ class LogicalBlockStateTable:
         request_entry.restore_candidate_pair_ids.discard(pair_id)
         self._refresh_request_entry(pair.request_id)
 
-    def apply_restore_completion(self, event: object) -> str:
+    def apply_restore_completion(self, event: object, *, refresh: bool = True) -> str:
         pair_id = getattr(event, "pair_id")
         pair = self.pairs_by_id.get(pair_id)
         if pair is None:
@@ -864,7 +864,8 @@ class LogicalBlockStateTable:
             status = "failed"
 
         self._clear_pair_restore_targets(pair)
-        self._refresh_request_entry(request_id)
+        if refresh:
+            self._refresh_request_entry(request_id)
         return status
 
     def mark_cpu_full_backup_completed(

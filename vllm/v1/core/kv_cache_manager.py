@@ -1193,6 +1193,7 @@ class KVCacheManager:
     ) -> tuple[int, int]:
         demoted_pairs = 0
         freed_blocks = 0
+        dirty_request_ids: set[str] = set()
         for candidate in candidates:
             reason = self.classify_hotpath_demotion_candidate_staleness(
                 candidate,
@@ -1222,9 +1223,11 @@ class KVCacheManager:
             )
             pair.pair_gpu_block_id2 = None
             pair.representation = ElasticBlockRepresentation.BASE
-            self.logical_block_state_table._refresh_request_entry(pair.request_id)
+            dirty_request_ids.add(pair.request_id)
             demoted_pairs += 1
             freed_blocks += 1
+        for request_id in dirty_request_ids:
+            self.logical_block_state_table._refresh_request_entry(request_id)
         return demoted_pairs, freed_blocks
 
     def free_demote_pair(self, pair_id: int) -> int:
@@ -1395,6 +1398,7 @@ class KVCacheManager:
 
     def apply_elastic_restore_events(self, events: Sequence[ElasticKVRestoreCompletedEvent]) -> None:
         self._ensure_restore_debug_fields_initialized()
+        dirty_request_ids: set[str] = set()
         for event in events:
             self.restore_events_completed += 1
             key = (event.request_id, event.pair_id)
@@ -1425,7 +1429,7 @@ class KVCacheManager:
                     self.restore_cow_swaps += 1
                 except Exception:
                     self.block_pool.free_blocks([target_block2, target_block1])
-                    self.logical_block_state_table.apply_restore_completion(
+                    cleanup_status = self.logical_block_state_table.apply_restore_completion(
                         ElasticKVRestoreCompletedEvent(
                             request_id=event.request_id,
                             pair_id=event.pair_id,
@@ -1433,20 +1437,29 @@ class KVCacheManager:
                             target_gpu_block_id2=event.target_gpu_block_id2,
                             success=False,
                             error_message="restore_apply_invalid_request_or_pair",
-                        )
+                        ),
+                        refresh=False,
                     )
+                    if cleanup_status in ("applied", "failed"):
+                        dirty_request_ids.add(event.request_id)
                     self.restore_events_dropped_invalid += 1
                     continue
             else:
                 self.block_pool.free_blocks([target_block2, target_block1])
-            status = self.logical_block_state_table.apply_restore_completion(event)
+            status = self.logical_block_state_table.apply_restore_completion(
+                event, refresh=False
+            )
             if status == "applied":
+                dirty_request_ids.add(event.request_id)
                 self.restore_load_tasks_completed += 1
                 self.restore_success_pairs += 1
                 self.restore_events_applied_success += 1
             elif status == "failed":
+                dirty_request_ids.add(event.request_id)
                 self.restore_load_tasks_failed += 1
                 self.restore_failed_pairs += 1
+        for request_id in dirty_request_ids:
+            self.logical_block_state_table._refresh_request_entry(request_id)
         self._maybe_log_restore_debug_summary()
 
     def remove_skipped_blocks(
