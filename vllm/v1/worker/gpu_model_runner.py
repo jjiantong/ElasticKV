@@ -100,10 +100,11 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.attention.elastic_metadata import (
     ElasticAttentionRequestMetadata,
+    PrefixTailExecRowStats,
     base_exec_debug_enabled,
     compute_base_exec_debug_row_pattern_stats,
-    build_prefix_tail_exec_metadata_for_request,
     build_pair_mode_table_for_request,
+    build_pair_mode_table_for_request_with_visible_base_pair_ids,
     compute_prefix_tail_exec_candidate_stats,
     compute_base_exec_debug_row_stats,
     record_base_exec_debug_step,
@@ -1938,12 +1939,15 @@ class GPUModelRunner(
                     int(self.seq_lens.cpu[req_idx].item()), kernel_block_size
                 )
                 num_pairs = (num_logical_blocks + 1) // 2
-                dense_block_table, pair_mode_table, has_base = (
-                    build_pair_mode_table_for_request(
+                (
+                    dense_block_table,
+                    pair_mode_table,
+                    has_base,
+                    visible_base_pair_ids,
+                ) = build_pair_mode_table_for_request_with_visible_base_pair_ids(
                         native_block_table_row=block_table_cpu[req_idx].tolist(),
                         num_logical_blocks=num_logical_blocks,
                         elastic_metadata=elastic_metadata,
-                    )
                 )
                 if not has_base:
                     continue
@@ -1952,29 +1956,39 @@ class GPUModelRunner(
                 if should_record_base_exec_debug:
                     row_stats = compute_base_exec_debug_row_stats(
                         num_logical_blocks=num_logical_blocks,
-                        base_pair_ids_in_req=elastic_metadata.base_pair_ids_in_req,
+                        base_pair_ids_in_req=visible_base_pair_ids,
                     )
                     if row_stats is not None:
                         num_visible_pairs, num_base_pairs, _ = row_stats
                         if num_base_pairs > 0:
                             pattern_stats = compute_base_exec_debug_row_pattern_stats(
                                 num_logical_blocks=num_logical_blocks,
-                                base_pair_ids_in_req=(
-                                    elastic_metadata.base_pair_ids_in_req
-                                ),
+                                base_pair_ids_in_req=visible_base_pair_ids,
                             )
                             if pattern_stats is not None:
                                 base_row_stats.append(pattern_stats)
                     prefix_tail_candidate_stats = (
                         compute_prefix_tail_exec_candidate_stats(
                             num_logical_blocks=num_logical_blocks,
-                            base_pair_ids_in_req=elastic_metadata.base_pair_ids_in_req,
+                            base_pair_ids_in_req=visible_base_pair_ids,
                         )
                     )
-                    prefix_tail_row_stats = build_prefix_tail_exec_metadata_for_request(
-                        num_logical_blocks=num_logical_blocks,
-                        base_pair_ids_in_req=elastic_metadata.base_pair_ids_in_req,
-                    )
+                    prefix_tail_row_stats = None
+                    if (
+                        prefix_tail_candidate_stats is not None
+                        and prefix_tail_candidate_stats.is_single_tail
+                    ):
+                        prefix_tail_row_stats = PrefixTailExecRowStats(
+                            num_visible_pairs=(
+                                prefix_tail_candidate_stats.num_visible_pairs
+                            ),
+                            num_base_pairs=(
+                                prefix_tail_candidate_stats.num_base_pairs
+                            ),
+                            num_full_pairs=(
+                                prefix_tail_candidate_stats.num_full_pairs
+                            ),
+                        )
                     if prefix_tail_candidate_stats is not None:
                         if prefix_tail_candidate_stats.is_multi_tail:
                             multi_tail_rows_fallback_this_step += 1
@@ -1994,10 +2008,28 @@ class GPUModelRunner(
                             prefix_tail_fallback_rows_this_step += 1
                             prefix_tail_split_not_aligned_rows_this_step += 1
                 else:
-                    prefix_tail_row_stats = build_prefix_tail_exec_metadata_for_request(
-                        num_logical_blocks=num_logical_blocks,
-                        base_pair_ids_in_req=elastic_metadata.base_pair_ids_in_req,
+                    prefix_tail_candidate_stats = (
+                        compute_prefix_tail_exec_candidate_stats(
+                            num_logical_blocks=num_logical_blocks,
+                            base_pair_ids_in_req=visible_base_pair_ids,
+                        )
                     )
+                    prefix_tail_row_stats = None
+                    if (
+                        prefix_tail_candidate_stats is not None
+                        and prefix_tail_candidate_stats.is_single_tail
+                    ):
+                        prefix_tail_row_stats = PrefixTailExecRowStats(
+                            num_visible_pairs=(
+                                prefix_tail_candidate_stats.num_visible_pairs
+                            ),
+                            num_base_pairs=(
+                                prefix_tail_candidate_stats.num_base_pairs
+                            ),
+                            num_full_pairs=(
+                                prefix_tail_candidate_stats.num_full_pairs
+                            ),
+                        )
                     split_is_tile_aligned = False
                     if prefix_tail_row_stats is not None:
                         split_pair = prefix_tail_row_stats.num_visible_pairs - 1

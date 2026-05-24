@@ -570,6 +570,34 @@ def build_pair_mode_table_for_request(
     num_logical_blocks: int,
     elastic_metadata: ElasticAttentionRequestMetadata | None,
 ) -> tuple[list[int], list[int], bool]:
+    dense_block_table, pair_mode_table, has_base, _ = (
+        _build_pair_mode_table_for_request_impl(
+            native_block_table_row=native_block_table_row,
+            num_logical_blocks=num_logical_blocks,
+            elastic_metadata=elastic_metadata,
+        )
+    )
+    return dense_block_table, pair_mode_table, has_base
+
+
+def build_pair_mode_table_for_request_with_visible_base_pair_ids(
+    native_block_table_row: Sequence[int],
+    num_logical_blocks: int,
+    elastic_metadata: ElasticAttentionRequestMetadata | None,
+) -> tuple[list[int], list[int], bool, tuple[int, ...]]:
+    return _build_pair_mode_table_for_request_impl(
+        native_block_table_row=native_block_table_row,
+        num_logical_blocks=num_logical_blocks,
+        elastic_metadata=elastic_metadata,
+    )
+
+
+def _build_pair_mode_table_for_request_impl(
+    *,
+    native_block_table_row: Sequence[int],
+    num_logical_blocks: int,
+    elastic_metadata: ElasticAttentionRequestMetadata | None,
+) -> tuple[list[int], list[int], bool, tuple[int, ...]]:
     """Build dense block/pair-mode tables for a single request.
 
     BASE slot selection is implicit in the paired-container layout:
@@ -581,9 +609,10 @@ def build_pair_mode_table_for_request(
     num_pairs = (num_logical_blocks + 1) // 2
     pair_mode_table = [NATIVE_FULL] * num_pairs
     has_base = False
+    visible_base_pair_ids: list[int] = []
 
     if elastic_metadata is None or not elastic_metadata.has_base:
-        return dense_block_table, pair_mode_table, has_base
+        return dense_block_table, pair_mode_table, has_base, ()
 
     for pair_id_in_req, pair_gpu_block_id1 in zip(
         elastic_metadata.base_pair_ids_in_req,
@@ -597,9 +626,10 @@ def build_pair_mode_table_for_request(
         dense_block_table[logical_block_a] = pair_gpu_block_id1
         pair_mode_table[pair_id_in_req] = BASE
         has_base = True
+        visible_base_pair_ids.append(pair_id_in_req)
 
         logical_block_b = logical_block_a + 1
         if logical_block_b < num_logical_blocks:
             dense_block_table[logical_block_b] = pair_gpu_block_id1
 
-    return dense_block_table, pair_mode_table, has_base
+    return dense_block_table, pair_mode_table, has_base, tuple(visible_base_pair_ids)
