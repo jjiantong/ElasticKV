@@ -1878,15 +1878,17 @@ class GPUModelRunner(
         should_record_base_exec_debug = (
             not for_cudagraph_capture and base_exec_debug_enabled()
         )
-        base_reqs = [
-            req_id
-            for req_id in scheduled_req_ids
-            if (
-                req_id is not None
-                and (self.requests[req_id].elastic_attention_metadata is not None)
-                and self.requests[req_id].elastic_attention_metadata.has_base
-            )
-        ]
+        base_req_rows: list[
+            tuple[int, str, ElasticAttentionRequestMetadata]
+        ] = []
+        for req_idx, req_id in enumerate(scheduled_req_ids):
+            if req_id is None:
+                continue
+            elastic_metadata = self.requests[req_id].elastic_attention_metadata
+            if elastic_metadata is None or not elastic_metadata.has_base:
+                continue
+            base_req_rows.append((req_idx, req_id, elastic_metadata))
+        base_reqs = [req_id for _, req_id, _ in base_req_rows]
         if base_reqs:
             if canonical_block_table.use_hybrid_blocks:
                 raise NotImplementedError(
@@ -1921,17 +1923,20 @@ class GPUModelRunner(
             multi_tail_rows_fallback_this_step = 0
             all_base_rows_fallback_this_step = 0
 
-            for req_idx, req_id in enumerate(scheduled_req_ids):
-                assert req_id is not None
-                req_state = self.requests[req_id]
-                elastic_metadata = req_state.elastic_attention_metadata
+            if should_record_base_exec_debug:
+                for req_idx, req_id in enumerate(scheduled_req_ids):
+                    if req_id is None:
+                        continue
+                    num_logical_blocks = cdiv(
+                        int(self.seq_lens.cpu[req_idx].item()), kernel_block_size
+                    )
+                    if num_logical_blocks > 0:
+                        active_rows_this_step += 1
+
+            for req_idx, req_id, elastic_metadata in base_req_rows:
                 num_logical_blocks = cdiv(
                     int(self.seq_lens.cpu[req_idx].item()), kernel_block_size
                 )
-                if should_record_base_exec_debug and num_logical_blocks > 0:
-                    active_rows_this_step += 1
-                if elastic_metadata is None or not elastic_metadata.has_base:
-                    continue
                 num_pairs = (num_logical_blocks + 1) // 2
                 dense_block_table, pair_mode_table, has_base = (
                     build_pair_mode_table_for_request(

@@ -914,6 +914,8 @@ class KVCacheManager:
             block_size=block_size,
             historical_computed_frontier=historical_computed_frontier,
         )
+        if not self._closed_loop_debug_enabled:
+            return metadata
         request_entry = self.logical_block_state_table.get_request_entry(request_id)
         if request_entry is None or request_entry.num_base_pairs == 0:
             return metadata
@@ -936,8 +938,7 @@ class KVCacheManager:
                 block_size=block_size,
                 historical_computed_frontier=historical_computed_frontier,
             ):
-                if self._closed_loop_debug_enabled:
-                    self.base_metadata_unsafe_base_pairs_detected += 1
+                self.base_metadata_unsafe_base_pairs_detected += 1
                 logger.warning_once(
                     "Skipping BASE attention metadata outside historical prefix: "
                     "request_id=%s pair_id=%d pair_id_in_req=%d "
