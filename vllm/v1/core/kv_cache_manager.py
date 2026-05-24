@@ -1253,7 +1253,11 @@ class KVCacheManager:
         return 1
 
     def build_restore_intent(
-        self, request_id: str, pair_id: int
+        self,
+        request_id: str,
+        pair_id: int,
+        *,
+        refresh_request_entry: bool = True,
     ) -> ElasticKVRestoreTaskIntent | None:
         self._ensure_restore_debug_fields_initialized()
         pair = self.logical_block_state_table.get_pair_by_id(pair_id)
@@ -1301,6 +1305,7 @@ class KVCacheManager:
                 pair_id,
                 target_gpu_block_id1=target_block1.block_id,
                 target_gpu_block_id2=target_block2.block_id,
+                refresh=refresh_request_entry,
             )
         except Exception:
             self.block_pool.free_blocks([target_block2, target_block1])

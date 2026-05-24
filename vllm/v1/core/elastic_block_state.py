@@ -810,6 +810,7 @@ class LogicalBlockStateTable:
         *,
         target_gpu_block_id1: int,
         target_gpu_block_id2: int,
+        refresh: bool = True,
     ) -> None:
         pair = self.pairs_by_id.get(pair_id)
         if pair is None:
@@ -829,7 +830,8 @@ class LogicalBlockStateTable:
         pair.restore_target_gpu_block_id2 = target_gpu_block_id2
         request_entry = self.requests[pair.request_id]
         request_entry.restore_candidate_pair_ids.discard(pair_id)
-        self._refresh_request_entry(pair.request_id)
+        if refresh:
+            self._refresh_request_entry(pair.request_id)
 
     def apply_restore_completion(self, event: object, *, refresh: bool = True) -> str:
         pair_id = getattr(event, "pair_id")
