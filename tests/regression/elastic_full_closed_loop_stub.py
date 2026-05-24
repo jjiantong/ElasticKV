@@ -2771,27 +2771,13 @@ def test_backup_store_debug_not_replaced_and_both_envs_can_enable(monkeypatch):
     assert kv_manager_mod._elastic_backup_debug_interval_sec_from_env() == 20.0
 
     manager = object.__new__(kv_manager_mod.KVCacheManager)
-    manager.logical_block_state_table = SimpleNamespace(
-        get_backup_debug_snapshot=lambda: {
-            "logical_blocks_registered_total": 4,
-            "complete_pairs_total": 2,
-            "cpu_full_backup_blocks_recorded_total": 2,
-            "cpu_native_full_pairs_total": 1,
-        }
-    )
     manager._cpu_full_backup_mismatch_events_total = 0
     backup_summary = manager._format_backup_debug_summary()
     assert "[ElasticKV][BackupStoreDebug]" in backup_summary
     assert "[ElasticKV][BackupStoreDebug][control]" not in backup_summary
     backup_fields = _parse_summary_fields(backup_summary)
     assert backup_fields == {
-        "logical_blocks_registered": "4",
-        "complete_pairs": "2",
-        "cpu_full_backup_blocks_recorded": "2",
         "cpu_full_backup_mismatch_events": "0",
-        "cpu_native_full_pairs": "1",
-        "cpu_backup_block_ratio": "0.500",
-        "cpu_native_pair_ratio": "0.500",
     }
     assert "[ElasticKV][ClosedLoopDebug]" not in backup_summary
 

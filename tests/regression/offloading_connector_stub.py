@@ -339,11 +339,6 @@ def test_get_reqs_to_store_touches_only_new_block_hashes():
     assert reqs_to_store["req-1"][0].block_ids == [103]
     assert reqs_to_store["req-1"][1].block_ids == [700]
     assert [target.native_block_id for target in backup_targets["req-1"]] == [103]
-    assert scheduler.get_backup_store_debug_snapshot() == {
-        "backup_store_touch_blocks_sum": 1,
-        "backup_store_touch_calls": 1,
-        "backup_store_touch_full_prefix_avoided": 3,
-    }
 
 
 def test_get_reqs_to_store_still_touches_new_hashes_when_store_is_deduped():

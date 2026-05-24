@@ -229,9 +229,6 @@ class OffloadingConnectorScheduler:
         # request ID -> set(block hashes being stored/load)
         self._reqs_being_stored = defaultdict[ReqId, set[BlockHash]](set)
         self._reqs_being_loaded = defaultdict[ReqId, set[BlockHash]](set)
-        self._backup_store_touch_blocks_sum = 0
-        self._backup_store_touch_calls = 0
-        self._backup_store_touch_full_prefix_avoided = 0
         self._hotpath_timing_debug = (
             os.environ.get("ELASTICKV_HOTPATH_TIMING_DEBUG", "") == "1"
         )
@@ -256,15 +253,6 @@ class OffloadingConnectorScheduler:
         stats = getattr(self, "_hotpath_timing_stats", None)
         if stats is not None:
             stats.clear()
-
-    def get_backup_store_debug_snapshot(self) -> dict[str, int]:
-        return {
-            "backup_store_touch_blocks_sum": self._backup_store_touch_blocks_sum,
-            "backup_store_touch_calls": self._backup_store_touch_calls,
-            "backup_store_touch_full_prefix_avoided": (
-                self._backup_store_touch_full_prefix_avoided
-            ),
-        }
 
     def _get_block_hashes(
         self,
@@ -471,11 +459,6 @@ class OffloadingConnectorScheduler:
             self._next_stored_block_idx[req_id] = num_blocks
             if new_block_hashes:
                 self.manager.touch(new_block_hashes)
-                self._backup_store_touch_calls += 1
-                self._backup_store_touch_blocks_sum += len(new_block_hashes)
-                self._backup_store_touch_full_prefix_avoided += max(
-                    0, num_blocks - len(new_block_hashes)
-                )
 
             if not store_output.block_hashes_to_store:
                 continue

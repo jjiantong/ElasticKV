@@ -476,19 +476,9 @@ class KVCacheManager:
         self._maybe_log_restore_debug_summary()
 
     def _format_backup_debug_summary(self) -> str:
-        snapshot = self.logical_block_state_table.get_backup_debug_snapshot()
-        logical_blocks_registered_total = snapshot["logical_blocks_registered_total"]
-        complete_pairs_total = snapshot["complete_pairs_total"]
-        cpu_native_full_pairs_total = snapshot["cpu_native_full_pairs_total"]
         return (
             "[ElasticKV][BackupStoreDebug] "
-            f"logical_blocks_registered={logical_blocks_registered_total} "
-            f"complete_pairs={complete_pairs_total} "
-            f"cpu_full_backup_blocks_recorded={snapshot['cpu_full_backup_blocks_recorded_total']} "
             f"cpu_full_backup_mismatch_events={self._cpu_full_backup_mismatch_events_total} "
-            f"cpu_native_full_pairs={cpu_native_full_pairs_total} "
-            f"cpu_backup_block_ratio={self._safe_ratio(snapshot['cpu_full_backup_blocks_recorded_total'], logical_blocks_registered_total):.3f} "
-            f"cpu_native_pair_ratio={self._safe_ratio(cpu_native_full_pairs_total, complete_pairs_total):.3f}"
         )
 
     def _maybe_log_backup_debug_summary(self, *, force: bool = False) -> None:

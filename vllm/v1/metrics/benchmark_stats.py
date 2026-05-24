@@ -22,14 +22,3 @@ def time_attention_backend_call(
     del backend_name
     del attn_metadata
     return fn()
-
-
-def time_model_execution_call(
-    candidate: object, fn: Callable[[], _T]
-) -> _T:
-    del candidate
-    return fn()
-
-
-def harvest_attention_timings() -> None:
-    return

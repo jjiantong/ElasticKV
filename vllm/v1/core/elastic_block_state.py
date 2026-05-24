@@ -94,22 +94,6 @@ class ElasticRequestEntry:
     num_inflight_pairs: int = 0
     demotable_pair_ids: set[int] = field(default_factory=set)
 
-
-@dataclass(frozen=True)
-class LogicalBlockStateTableStats:
-    num_block_records: int
-    num_pair_records: int
-    num_request_records: int
-    num_complete_pairs: int
-    num_incomplete_pairs: int
-    num_native_full_pairs: int
-    num_elastic_full_pairs: int
-    num_base_pairs: int
-    num_absent_pairs: int
-    num_gpu_block_mappings: int
-    num_demotable_pairs: int
-
-
 class LogicalBlockStateTable:
     def __init__(self) -> None:
         self.block_records: dict[LogicalBlockKey, LogicalBlockRecord] = {}
@@ -121,12 +105,6 @@ class LogicalBlockStateTable:
         self.pair_slot_to_cpu_block_sub_index: dict[tuple[int, int], int] = {}
         self.gpu_block_to_pair_slot: dict[int, tuple[int, int]] = {}
         self.next_pair_id = 1
-        self.register_native_block_calls = 0
-        self.registered_blocks = 0
-        self.remove_request_calls = 0
-        self.complete_pairs_total = 0
-        self.cpu_full_backup_blocks_recorded_total = 0
-        self.cpu_native_full_pairs_total = 0
         self._complete_pair_ids_current: set[int] = set()
         self._complete_pair_ids_ever: set[int] = set()
 
@@ -245,9 +223,7 @@ class LogicalBlockStateTable:
         if is_complete:
             if pair_id not in self._complete_pair_ids_current:
                 self._complete_pair_ids_current.add(pair_id)
-                if pair_id not in self._complete_pair_ids_ever:
-                    self._complete_pair_ids_ever.add(pair_id)
-                    self.complete_pairs_total += 1
+                self._complete_pair_ids_ever.add(pair_id)
         else:
             self._complete_pair_ids_current.discard(pair_id)
 
@@ -380,7 +356,6 @@ class LogicalBlockStateTable:
         *,
         refresh_request_entry: bool = True,
     ) -> LogicalBlockRecord:
-        self.register_native_block_calls += 1
         if block_id_in_req < 0:
             raise ValueError("block_id_in_req must be non-negative")
 
@@ -408,7 +383,6 @@ class LogicalBlockStateTable:
             self.block_records[block_key] = record
             self.request_block_keys[request_id].add(block_key)
             self.pair_slot_to_block_key[pair_slot_key] = block_key
-            self.registered_blocks += 1
         else:
             if record.pair_id != pair.pair_id or record.pair_slot != pair_slot:
                 raise ValueError(
@@ -630,7 +604,6 @@ class LogicalBlockStateTable:
                 self.requests.pop(pair.request_id, None)
 
     def remove_request(self, request_id: str) -> None:
-        self.remove_request_calls += 1
         for record in list(self.get_request_records(request_id)):
             pair = self.pairs_by_id.get(record.pair_id)
             if pair is None:
@@ -848,66 +821,13 @@ class LogicalBlockStateTable:
         self._set_pair_cpu_block_sub_index(
             pair.pair_id, record.pair_slot, cpu_block_sub_index
         )
-        self.cpu_full_backup_blocks_recorded_total += 1
         if pair.pair_cpu_block_id1 is not None and pair.pair_cpu_block_id2 is not None:
-            if pair.cpu_representation != ElasticBlockRepresentation.NATIVE_FULL:
-                self.cpu_native_full_pairs_total += 1
             pair.cpu_representation = ElasticBlockRepresentation.NATIVE_FULL
         else:
             pair.cpu_representation = None
         if refresh:
             self._refresh_request_entry(request_id)
         return "applied"
-
-    def get_backup_debug_snapshot(self) -> dict[str, int]:
-        stats = self.stats()
-        return {
-            "logical_blocks_registered_total": self.registered_blocks,
-            "complete_pairs_total": self.complete_pairs_total,
-            "cpu_full_backup_blocks_recorded_total": (
-                self.cpu_full_backup_blocks_recorded_total
-            ),
-            "cpu_native_full_pairs_total": self.cpu_native_full_pairs_total,
-        }
-
-    def stats(self) -> LogicalBlockStateTableStats:
-        num_complete_pairs = 0
-        num_incomplete_pairs = 0
-        num_native_full_pairs = 0
-        num_elastic_full_pairs = 0
-        num_base_pairs = 0
-        num_absent_pairs = 0
-        num_demotable_pairs = 0
-
-        for pair in self.pairs_by_id.values():
-            if self._pair_is_complete(pair.pair_id):
-                num_complete_pairs += 1
-                if pair.representation == ElasticBlockRepresentation.NATIVE_FULL:
-                    num_native_full_pairs += 1
-                elif pair.representation == ElasticBlockRepresentation.ELASTIC_FULL:
-                    num_elastic_full_pairs += 1
-                elif pair.representation == ElasticBlockRepresentation.BASE:
-                    num_base_pairs += 1
-                elif pair.representation == ElasticBlockRepresentation.ABSENT:
-                    num_absent_pairs += 1
-                if self._is_pair_demotable(pair):
-                    num_demotable_pairs += 1
-            else:
-                num_incomplete_pairs += 1
-
-        return LogicalBlockStateTableStats(
-            num_block_records=len(self.block_records),
-            num_pair_records=len(self.pairs_by_id),
-            num_request_records=len(self.requests),
-            num_complete_pairs=num_complete_pairs,
-            num_incomplete_pairs=num_incomplete_pairs,
-            num_native_full_pairs=num_native_full_pairs,
-            num_elastic_full_pairs=num_elastic_full_pairs,
-            num_base_pairs=num_base_pairs,
-            num_absent_pairs=num_absent_pairs,
-            num_gpu_block_mappings=len(self.gpu_block_to_pair_slot),
-            num_demotable_pairs=num_demotable_pairs,
-        )
 
     def check_invariants(self) -> None:
         """Validate internal table/index consistency.

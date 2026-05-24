@@ -103,12 +103,6 @@ def main() -> None:
     assert table._get_pair_cpu_block_sub_index(pair0.pair_id, 1) == 0
     assert not hasattr(table, "cpu_native_to_elastic_candidate_pair_ids")
 
-    snapshot = table.get_backup_debug_snapshot()
-    assert snapshot["cpu_full_backup_blocks_recorded_total"] == 2
-    assert snapshot["cpu_native_full_pairs_total"] == 1
-    assert "cpu_native_to_elastic_candidates_added" not in snapshot
-    assert "cpu_elastic_full_pairs_total" not in snapshot
-
     duplicate_status = table.mark_cpu_full_backup_completed(
         request_id="req-1",
         block_id_in_req=1,
@@ -139,19 +133,6 @@ def main() -> None:
         "native_block_id",
     ):
         assert not hasattr(record0, field_name)
-
-    stats = table.stats()
-    assert stats.num_block_records == 5
-    assert stats.num_pair_records == 3
-    assert stats.num_request_records == 1
-    assert stats.num_complete_pairs == 2
-    assert stats.num_incomplete_pairs == 1
-    assert stats.num_native_full_pairs == 2
-    assert stats.num_elastic_full_pairs == 0
-    assert stats.num_base_pairs == 0
-    assert stats.num_absent_pairs == 0
-    assert stats.num_gpu_block_mappings == 5
-    assert stats.num_demotable_pairs == 0
     table.check_invariants()
 
     manager_source = (repo_root / "vllm/v1/core/kv_cache_manager.py").read_text()

@@ -329,11 +329,6 @@ def main() -> None:
     table.register_native_block("req-1", 0, 101)
     table.register_native_block("req-1", 1, 102)
     table.register_native_block("req-2", 0, 201)
-    snapshot = table.get_backup_debug_snapshot()
-    assert snapshot["logical_blocks_registered_total"] == 3
-    assert snapshot["complete_pairs_total"] == 1
-    assert snapshot["cpu_native_full_pairs_total"] == 0
-    assert "cpu_native_to_elastic_candidates_added" not in snapshot
 
     pair = table.get_pair_by_request_pair_id_in_req("req-1", 0)
     incomplete_pair = table.get_pair_by_request_pair_id_in_req("req-2", 0)
