@@ -565,7 +565,9 @@ def test_gpu_prepare_eligibility_and_transition_completion():
     assert table.apply_transition_completion(success_event) == "applied"
     assert pair0.representation == state_mod.ElasticBlockRepresentation.ELASTIC_FULL
     assert pair0.in_flight is False
-    assert pair0.pair_id in table.get_request_entry("req-prepare").demotable_pair_ids
+    assert table.get_request_readiness("req-prepare") == (
+        state_mod.ElasticRequestReadiness.UNAVAILABLE
+    )
 
     table.mark_transition_submitted(
         pair1.pair_id, transition_mod.ElasticTransitionTaskType.GPU_NATIVE_TO_ELASTIC
@@ -603,7 +605,7 @@ def test_native_full_without_cpu_backing_is_exact_ready():
     )
 
 
-def test_manager_free_demotion_and_restore_cow():
+def test_manager_restore_cow_from_base_pair():
     _, state_mod, restore_mod, transition_mod = _load_state_modules()
     kv_manager_mod, KVCacheBlock = _load_kv_cache_manager_module()
 
@@ -682,9 +684,6 @@ def test_manager_free_demotion_and_restore_cow():
     manager.coordinator = FakeCoordinator()
     manager._logical_block_canonical_group_index = 0
     manager._pending_restore_targets = {}
-    manager.free_demotion_successes = 0
-    manager.free_demoted_pairs = 0
-    manager.free_demoted_blocks = 0
     manager.restore_candidates_checked = 0
     manager.restore_intents_emitted = 0
     manager.restore_load_tasks_submitted = 0
@@ -697,11 +696,14 @@ def test_manager_free_demotion_and_restore_cow():
     manager.restore_skipped_cpu_not_native_full = 0
     manager.restore_skipped_no_gpu_blocks = 0
 
-    assert manager.free_demote_pair(pair.pair_id) == 1
+    pair.representation = state_mod.ElasticBlockRepresentation.BASE
+    pair.pair_gpu_block_id2 = None
+    request_blocks[1] = manager.block_pool.null_block
+    manager.logical_block_state_table.gpu_block_to_pair_slot.pop(12, None)
+    table._refresh_request_entry("req-restore")
     assert pair.representation == state_mod.ElasticBlockRepresentation.BASE
     assert pair.pair_gpu_block_id2 is None
     assert request_blocks[1].is_null is True
-    assert manager.free_demoted_blocks == 1
 
     restore_intent = manager.build_restore_intent("req-restore", pair.pair_id)
     assert restore_intent is not None
@@ -1407,9 +1409,8 @@ def test_metadata_block_size_comes_from_single_type_manager_not_coordinator_attr
     assert manager.base_metadata_unsafe_base_pairs_detected == 1
 
 
-def test_scheduler_needs_elastic_decision_demotes_to_base():
+def test_scheduler_returns_none_for_active_elastic_full_pair():
     _, state_mod, _, _ = _load_state_modules()
-    output_mod = _load_output_module()
     scheduler_mod = _load_scheduler_module()
 
     table = state_mod.LogicalBlockStateTable()
@@ -1445,23 +1446,6 @@ def test_scheduler_needs_elastic_decision_demotes_to_base():
         def get_request_readiness(self, request_id: str):
             return table.get_request_readiness(request_id)
 
-        def free_demote_pair(self, pair_id: int) -> int:
-            pair = table.get_pair_by_id(pair_id)
-            assert pair is not None
-            if pair.representation != state_mod.ElasticBlockRepresentation.ELASTIC_FULL:
-                return 0
-            pair.representation = state_mod.ElasticBlockRepresentation.BASE
-            pair.pair_gpu_block_id2 = None
-            table._refresh_request_entry(pair.request_id)
-            return 1
-
-        def build_elastic_transition_intent(self, pair_id: int, task_type: str):
-            return output_mod.ElasticTransitionTaskIntent(
-                request_id="req-sched",
-                pair_id=pair_id,
-                task_type=task_type,
-            )
-
     scheduler = object.__new__(scheduler_mod.Scheduler)
     scheduler.kv_cache_manager = FakeManager()
     scheduler._elastic_backend_enabled = True
@@ -1469,47 +1453,11 @@ def test_scheduler_needs_elastic_decision_demotes_to_base():
 
     readiness = scheduler._resolve_request_readiness(
         SimpleNamespace(request_id="req-sched"),
-        [],
     )
-    assert readiness == state_mod.ElasticRequestReadiness.BASE_READY
-    assert table.get_request_readiness("req-sched") == state_mod.ElasticRequestReadiness.BASE_READY
-    assert scheduler._base_ready_requests_detected == 1
-
-
-def test_request_readiness_reports_needs_elastic_decision_for_active_elastic_full_pair():
-    _, state_mod, _, _ = _load_state_modules()
-    table = state_mod.LogicalBlockStateTable()
-    for block_id_in_req, gpu_block_id in enumerate((211, 212, 213, 214)):
-        table.register_native_block(
-            request_id="req-needs",
-            block_id_in_req=block_id_in_req,
-            native_block_id=gpu_block_id,
-        )
-    for block_id_in_req, cpu_block_id in enumerate((1211, 1212)):
-        assert (
-            table.mark_cpu_full_backup_completed(
-                request_id="req-needs",
-                block_id_in_req=block_id_in_req,
-                native_block_id=211 + block_id_in_req,
-                cpu_block_id=cpu_block_id,
-                cpu_block_sub_index=block_id_in_req,
-            )
-            == "applied"
-        )
-
-    elastic_pair = table.get_pair_by_request_pair_id_in_req("req-needs", 0)
-    native_pair = table.get_pair_by_request_pair_id_in_req("req-needs", 1)
-    assert elastic_pair is not None and native_pair is not None
-    elastic_pair.representation = state_mod.ElasticBlockRepresentation.ELASTIC_FULL
-    table._refresh_request_entry("req-needs")
-
-    assert native_pair.representation == state_mod.ElasticBlockRepresentation.NATIVE_FULL
-    assert table.get_request_readiness("req-needs") == (
-        state_mod.ElasticRequestReadiness.NEEDS_ELASTIC_DECISION
-    )
-    request_entry = table.get_request_entry("req-needs")
-    assert request_entry is not None
-    assert request_entry.num_elastic_full_pairs == 1
+    assert readiness is None
+    assert table.get_request_readiness("req-sched") == state_mod.ElasticRequestReadiness.UNAVAILABLE
+    assert pair.representation == state_mod.ElasticBlockRepresentation.ELASTIC_FULL
+    assert scheduler._base_ready_requests_detected == 0
 
 
 def test_scheduler_bypasses_readiness_for_request_without_metadata():
@@ -1530,86 +1478,9 @@ def test_scheduler_bypasses_readiness_for_request_without_metadata():
 
     readiness = scheduler._resolve_request_readiness(
         SimpleNamespace(request_id="req-new"),
-        [],
     )
     assert readiness == state_mod.ElasticRequestReadiness.EXACT_READY
     assert scheduler._base_ready_requests_detected == 0
-
-
-def test_scheduler_allocate_fail_tries_demotion_before_preempt():
-    _, state_mod, _, _ = _load_state_modules()
-    scheduler_mod = _load_scheduler_module()
-
-    table = state_mod.LogicalBlockStateTable()
-    for req_id, base_gpu in (("victim", 100), ("target", 200)):
-        for block_id_in_req, gpu_block_id in enumerate((base_gpu, base_gpu + 1)):
-            table.register_native_block(
-                request_id=req_id,
-                block_id_in_req=block_id_in_req,
-                native_block_id=gpu_block_id,
-            )
-        table.mark_cpu_full_backup_completed(
-            request_id=req_id,
-            block_id_in_req=0,
-            native_block_id=base_gpu,
-            cpu_block_id=base_gpu + 1000,
-            cpu_block_sub_index=0,
-        )
-        table.mark_cpu_full_backup_completed(
-            request_id=req_id,
-            block_id_in_req=1,
-            native_block_id=base_gpu + 1,
-            cpu_block_id=base_gpu + 1001,
-            cpu_block_sub_index=1,
-        )
-    victim_pair = table.get_pair_by_request_pair_id_in_req("victim", 0)
-    assert victim_pair is not None
-    victim_pair.representation = state_mod.ElasticBlockRepresentation.ELASTIC_FULL
-    table._refresh_request_entry("victim")
-
-    class FakeManager:
-        def __init__(self):
-            self.logical_block_state_table = table
-            self.allocate_calls = 1
-
-        def free_demote_pair(self, pair_id: int) -> int:
-            pair = table.get_pair_by_id(pair_id)
-            assert pair is not None
-            if pair.representation != state_mod.ElasticBlockRepresentation.ELASTIC_FULL:
-                return 0
-            pair.representation = state_mod.ElasticBlockRepresentation.BASE
-            pair.pair_gpu_block_id2 = None
-            table._refresh_request_entry(pair.request_id)
-            return 1
-
-        def allocate_slots(self, request, num_new_tokens: int, num_lookahead_tokens: int):
-            self.allocate_calls += 1
-            return None if self.allocate_calls == 1 else SimpleNamespace(ok=True)
-
-    scheduler = object.__new__(scheduler_mod.Scheduler)
-    scheduler.kv_cache_manager = FakeManager()
-    scheduler.running = [
-        SimpleNamespace(
-            request_id="victim",
-            priority=0,
-            arrival_time=0,
-            status="running",
-        )
-    ]
-    scheduler.policy = scheduler_mod.SchedulingPolicy.FCFS
-    scheduler.num_lookahead_tokens = 0
-    scheduler._elastic_preempt_avoided_count = 0
-    scheduler._free_demotion_before_preempt_success_count = 0
-
-    retry_blocks = scheduler._try_elastic_demotion_before_preempt(
-        SimpleNamespace(request_id="target", status="running"),
-        4,
-        set(),
-    )
-    assert retry_blocks is not None
-    assert scheduler._elastic_preempt_avoided_count == 1
-    assert scheduler._free_demotion_before_preempt_success_count == 1
-    assert table.get_request_readiness("victim") == state_mod.ElasticRequestReadiness.BASE_READY
 
 
 def test_gpu_prepare_main_path_is_disabled():
@@ -2110,7 +1981,6 @@ def test_cow_restore_inflight_base_pair_remains_base_ready():
 
 def test_scheduler_backend_guard_and_source_hooks():
     _, state_mod, _, _ = _load_state_modules()
-    output_mod = _load_output_module()
     scheduler_mod = _load_scheduler_module()
 
     table = state_mod.LogicalBlockStateTable()
@@ -2132,16 +2002,6 @@ def test_scheduler_backend_guard_and_source_hooks():
 
         logical_block_state_table = table
 
-        def build_elastic_transition_intent(self, pair_id: int, task_type: str):
-            return output_mod.ElasticTransitionTaskIntent(
-                request_id="req-guard",
-                pair_id=pair_id,
-                task_type=task_type,
-            )
-
-        def free_demote_pair(self, pair_id: int) -> int:
-            return 0
-
     scheduler = object.__new__(scheduler_mod.Scheduler)
     scheduler.kv_cache_manager = FakeManager()
     scheduler._elastic_backend_enabled = False
@@ -2149,13 +2009,11 @@ def test_scheduler_backend_guard_and_source_hooks():
     with pytest.raises(RuntimeError, match="ELASTIC_TRITON_ATTN"):
         scheduler._resolve_request_readiness(
             SimpleNamespace(request_id="req-guard"),
-            [],
         )
 
     scheduler_source = (
         ROOT / "vllm/v1/core/sched/scheduler.py"
     ).read_text()
-    assert scheduler_source.count("_try_elastic_demotion_before_preempt(") >= 3
     assert "ElasticKV BASE_READY execution requires" in scheduler_source
     assert "self._submit_elastic_transition_tasks(scheduler_output)" in (
         ROOT / "vllm/v1/worker/gpu_model_runner.py"
@@ -2871,4 +2729,7 @@ def test_manager_transition_events_track_prepare_success_failure_and_stale():
     )
 
     assert manager._elastic_transition_failed_event_count == 1
-    assert table.get_request_entry("req-transition").num_elastic_full_pairs == 1
+    assert pair0.representation == state_mod.ElasticBlockRepresentation.ELASTIC_FULL
+    assert table.get_request_readiness("req-transition") == (
+        state_mod.ElasticRequestReadiness.UNAVAILABLE
+    )

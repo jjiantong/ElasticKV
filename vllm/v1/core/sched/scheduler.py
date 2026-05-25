@@ -1087,7 +1087,6 @@ class Scheduler(SchedulerInterface):
     def _resolve_request_readiness(
         self,
         request: Request,
-        elastic_transition_tasks: list[ElasticTransitionTaskIntent],
     ) -> ElasticRequestReadiness | None:
         request_entry = self.kv_cache_manager.logical_block_state_table.get_request_entry(
             request.request_id
@@ -1107,81 +1106,6 @@ class Scheduler(SchedulerInterface):
             return readiness
         if readiness == ElasticRequestReadiness.UNAVAILABLE:
             return None
-
-        request_entry = self.kv_cache_manager.logical_block_state_table.get_request_entry(
-            request.request_id
-        )
-        if request_entry is None:
-            return None
-
-        blocked_pair_ids: list[int] = []
-        for pair_id in request_entry.pair_ids:
-            pair = self.kv_cache_manager.logical_block_state_table.get_pair_by_id(pair_id)
-            if (
-                pair is None
-                or pair.representation != pair.representation.ELASTIC_FULL
-                or not self.kv_cache_manager.logical_block_state_table._pair_is_complete(
-                    pair_id
-                )
-            ):
-                continue
-            freed_blocks = self.kv_cache_manager.free_demote_pair(pair_id)
-            if freed_blocks == 0:
-                blocked_pair_ids.append(pair_id)
-        readiness = self.kv_cache_manager.get_request_readiness(request.request_id)
-        if readiness == ElasticRequestReadiness.BASE_READY:
-            if not self._elastic_backend_enabled:
-                raise RuntimeError(
-                    "ElasticKV BASE_READY execution requires "
-                    "--attention-backend ELASTIC_TRITON_ATTN"
-                )
-            self._base_ready_requests_detected += 1
-            return readiness
-        if blocked_pair_ids:
-            for pair_id in blocked_pair_ids:
-                try:
-                    elastic_transition_tasks.append(
-                        self.kv_cache_manager.build_elastic_transition_intent(
-                            pair_id,
-                            "GPU_ELASTIC_TO_NATIVE",
-                        )
-                    )
-                except ValueError:
-                    continue
-        return None
-
-    def _try_elastic_demotion_before_preempt(
-        self,
-        request: Request,
-        num_new_tokens: int,
-        scheduled_req_ids: set[str],
-    ) -> KVCacheBlocks | None:
-        candidate_requests = list(self._iter_prepare_candidate_requests(scheduled_req_ids))
-        if request.request_id not in scheduled_req_ids:
-            candidate_requests.insert(0, request)
-        seen_req_ids: set[str] = set()
-        for victim in candidate_requests:
-            if victim.request_id in seen_req_ids:
-                continue
-            seen_req_ids.add(victim.request_id)
-            request_entry = self.kv_cache_manager.logical_block_state_table.get_request_entry(
-                victim.request_id
-            )
-            if request_entry is None:
-                continue
-            if not request_entry.demotable_pair_ids:
-                continue
-            for pair_id in tuple(sorted(request_entry.demotable_pair_ids)):
-                if self.kv_cache_manager.free_demote_pair(pair_id):
-                    retry_blocks = self.kv_cache_manager.allocate_slots(
-                        request,
-                        num_new_tokens,
-                        num_lookahead_tokens=self.num_lookahead_tokens,
-                    )
-                    if retry_blocks is not None:
-                        self._elastic_preempt_avoided_count += 1
-                        self._free_demotion_before_preempt_success_count += 1
-                        return retry_blocks
         return None
 
     def _emit_gpu_prepare_intents(
@@ -1476,7 +1400,7 @@ class Scheduler(SchedulerInterface):
             if self._hotpath_timing_debug:
                 readiness_t0 = time.perf_counter()
                 readiness = self._resolve_request_readiness(
-                    request, elastic_transition_tasks
+                    request
                 )
                 self._record_hotpath_time(
                     "running_request_readiness",
@@ -1484,7 +1408,7 @@ class Scheduler(SchedulerInterface):
                 )
             else:
                 readiness = self._resolve_request_readiness(
-                    request, elastic_transition_tasks
+                    request
                 )
             if readiness is None:
                 req_index += 1
@@ -1515,15 +1439,6 @@ class Scheduler(SchedulerInterface):
                         # The request can be scheduled.
                         break
                     self.kv_cache_manager.allocate_slots_failures_total += 1
-
-                    demoted_retry_blocks = self._try_elastic_demotion_before_preempt(
-                        request,
-                        num_new_tokens,
-                        set(num_scheduled_tokens),
-                    )
-                    if demoted_retry_blocks is not None:
-                        new_blocks = demoted_retry_blocks
-                        break
 
                     # The request cannot be scheduled.
                     # Preempt the lowest-priority request.
@@ -1797,7 +1712,7 @@ class Scheduler(SchedulerInterface):
                         break
 
                 readiness = self._resolve_request_readiness(
-                    request, elastic_transition_tasks
+                    request
                 )
                 if readiness is None:
                     self.waiting.pop_request()
@@ -1832,20 +1747,12 @@ class Scheduler(SchedulerInterface):
 
                 if new_blocks is None:
                     self.kv_cache_manager.allocate_slots_failures_total += 1
-                    demoted_retry_blocks = self._try_elastic_demotion_before_preempt(
-                        request,
-                        num_new_tokens,
-                        set(num_scheduled_tokens),
-                    )
-                    if demoted_retry_blocks is not None:
-                        new_blocks = demoted_retry_blocks
-                    else:
-                        # The request cannot be scheduled.
-                        # NOTE: we need to untouch the request from the encode
-                        # cache manager.
-                        if request.has_encoder_inputs:
-                            self.encoder_cache_manager.free(request)
-                        break
+                    # The request cannot be scheduled.
+                    # NOTE: we need to untouch the request from the encode
+                    # cache manager.
+                    if request.has_encoder_inputs:
+                        self.encoder_cache_manager.free(request)
+                    break
 
                 # KVTransfer: the connector uses this info to determine
                 # if a load is needed. Note that

@@ -21,7 +21,6 @@ from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.output import (
     ElasticKVRestoreTaskIntent,
-    ElasticTransitionTaskIntent,
 )
 from vllm.v1.kv_cache_interface import CrossAttentionSpec, KVCacheConfig
 from vllm.v1.kv_offload.elastic_cpu_backing import ElasticKVBackupCompletedEvent
@@ -956,29 +955,6 @@ class KVCacheManager:
     def get_request_readiness(self, request_id: str) -> ElasticRequestReadiness:
         return self.logical_block_state_table.get_request_readiness(request_id)
 
-    def build_elastic_transition_intent(
-        self, pair_id: int, task_type: str
-    ) -> ElasticTransitionTaskIntent:
-        pair = self.logical_block_state_table.get_pair_by_id(pair_id)
-        if pair is None:
-            raise ValueError(f"Unknown ElasticPair pair_id={pair_id}")
-        self.logical_block_state_table.mark_transition_submitted(pair_id, task_type)
-        return ElasticTransitionTaskIntent(
-            request_id=pair.request_id,
-            pair_id=pair_id,
-            task_type=task_type,
-            pair_gpu_block_id1=pair.pair_gpu_block_id1,
-            pair_gpu_block_id2=pair.pair_gpu_block_id2,
-            pair_cpu_block_id1=pair.pair_cpu_block_id1,
-            pair_cpu_block_sub_index1=self.logical_block_state_table.get_pair_cpu_block_sub_index(
-                pair_id, 0
-            ),
-            pair_cpu_block_id2=pair.pair_cpu_block_id2,
-            pair_cpu_block_sub_index2=self.logical_block_state_table.get_pair_cpu_block_sub_index(
-                pair_id, 1
-            ),
-        )
-
     def _get_request_block_list(self, request_id: str) -> list[KVCacheBlock]:
         if self._logical_block_canonical_group_index is None:
             raise RuntimeError("ElasticKV requires a canonical KV cache group")
@@ -1230,28 +1206,6 @@ class KVCacheManager:
         for request_id in dirty_request_ids:
             self.logical_block_state_table._refresh_request_entry(request_id)
         return demoted_pairs, freed_blocks
-
-    def free_demote_pair(self, pair_id: int) -> int:
-        pair = self.logical_block_state_table.get_pair_by_id(pair_id)
-        if pair is None or not self.logical_block_state_table._is_pair_demotable(pair):
-            return 0
-        request_blocks = self._get_request_block_list(pair.request_id)
-        slot_idx_b = pair.pair_id_in_req * 2 + 1
-        if slot_idx_b >= len(request_blocks):
-            return 0
-        block_to_free = request_blocks[slot_idx_b]
-        request_blocks[slot_idx_b] = self.block_pool.null_block
-        self.block_pool.free_blocks([block_to_free])
-        self.logical_block_state_table.gpu_block_to_pair_slot.pop(
-            pair.pair_gpu_block_id2, None
-        )
-        pair.pair_gpu_block_id2 = None
-        pair.representation = ElasticBlockRepresentation.BASE
-        self.logical_block_state_table._refresh_request_entry(pair.request_id)
-        self.free_demotion_successes += 1
-        self.free_demoted_pairs += 1
-        self.free_demoted_blocks += 1
-        return 1
 
     def build_restore_intent(
         self,
