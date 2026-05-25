@@ -76,7 +76,6 @@ class ElasticPairEntry:
     cpu_representation: ElasticBlockRepresentation | None = None
     pair_cpu_block_id1: int | None = None
     pair_cpu_block_id2: int | None = None
-    in_flight: bool = False
     keep_full: bool = False
     restore_target_gpu_block_id1: int | None = None
     restore_target_gpu_block_id2: int | None = None
@@ -88,7 +87,6 @@ class ElasticRequestEntry:
     base_pair_ids: list[int] = field(default_factory=list)
     num_native_full_pairs: int = 0
     num_base_pairs: int = 0
-    num_inflight_pairs: int = 0
 
 class LogicalBlockStateTable:
     def __init__(self) -> None:
@@ -183,7 +181,6 @@ class LogicalBlockStateTable:
         pair.pair_cpu_block_id2 = None
         self._set_pair_cpu_block_sub_index(pair.pair_id, 0, None)
         self._set_pair_cpu_block_sub_index(pair.pair_id, 1, None)
-        pair.in_flight = False
 
     def _clear_pair_restore_targets(self, pair: ElasticPairEntry) -> None:
         pair.restore_target_gpu_block_id1 = None
@@ -206,6 +203,7 @@ class LogicalBlockStateTable:
         pair = self.pairs_by_id[pair_id]
         if not is_complete:
             pair.cpu_representation = None
+            self._clear_pair_restore_targets(pair)
         if not slot0_present:
             pair.pair_gpu_block_id1 = None
             pair.pair_cpu_block_id1 = None
@@ -271,7 +269,6 @@ class LogicalBlockStateTable:
             self._pair_is_complete(pair.pair_id)
             and pair.representation == ElasticBlockRepresentation.NATIVE_FULL
             and self._has_pair_cpu_native_full_backing_ready(pair)
-            and not pair.in_flight
             and not pair.keep_full
             and pair.pair_gpu_block_id1 is not None
             and pair.pair_gpu_block_id2 is not None
@@ -282,23 +279,13 @@ class LogicalBlockStateTable:
             self._pair_is_complete(pair.pair_id)
             and pair.representation == ElasticBlockRepresentation.BASE
             and pair.cpu_representation == ElasticBlockRepresentation.NATIVE_FULL
-            and not pair.in_flight
             and not pair.keep_full
             and pair.pair_gpu_block_id1 is not None
             and pair.pair_gpu_block_id2 is None
             and pair.pair_cpu_block_id1 is not None
             and pair.pair_cpu_block_id2 is not None
-        )
-
-    def _is_safe_cow_restore_in_flight(self, pair: ElasticPairEntry) -> bool:
-        return (
-            self._pair_is_complete(pair.pair_id)
-            and pair.in_flight
-            and pair.representation == ElasticBlockRepresentation.BASE
-            and pair.pair_gpu_block_id1 is not None
-            and pair.pair_gpu_block_id2 is None
-            and pair.restore_target_gpu_block_id1 is not None
-            and pair.restore_target_gpu_block_id2 is not None
+            and pair.restore_target_gpu_block_id1 is None
+            and pair.restore_target_gpu_block_id2 is None
         )
 
     def _refresh_request_entry(self, request_id: str) -> None:
@@ -307,15 +294,12 @@ class LogicalBlockStateTable:
             return
         request_entry.num_native_full_pairs = 0
         request_entry.num_base_pairs = 0
-        request_entry.num_inflight_pairs = 0
         request_entry.base_pair_ids.clear()
 
         for pair_id in request_entry.pair_ids:
             pair = self.pairs_by_id.get(pair_id)
             if pair is None:
                 continue
-            if pair.in_flight:
-                request_entry.num_inflight_pairs += 1
             if not self._pair_is_complete(pair_id):
                 continue
             if pair.representation == ElasticBlockRepresentation.NATIVE_FULL:
@@ -376,6 +360,7 @@ class LogicalBlockStateTable:
         self._set_pair_gpu_block_id(pair, pair_slot, native_block_id)
         self.gpu_block_to_pair_slot[native_block_id] = pair_slot_key
         pair.representation = ElasticBlockRepresentation.NATIVE_FULL
+        self._clear_pair_restore_targets(pair)
         self._sync_pair_completeness(pair.pair_id)
         if refresh_request_entry:
             self._refresh_request_entry(request_id)
@@ -424,14 +409,12 @@ class LogicalBlockStateTable:
         if (
             num_pairs > 0
             and request_entry.num_base_pairs == 0
-            and request_entry.num_inflight_pairs == 0
             and request_entry.num_native_full_pairs == num_pairs
         ):
             return ElasticRequestReadiness.EXACT_READY
         if (
             num_pairs > 0
             and request_entry.num_base_pairs == 0
-            and request_entry.num_inflight_pairs == 0
             and request_entry.num_native_full_pairs + 1 == num_pairs
         ):
             tail_pair = self.pairs_by_id.get(request_entry.pair_ids[-1])
@@ -453,8 +436,6 @@ class LogicalBlockStateTable:
                 continue
             is_complete = self._pair_is_complete(pair_id)
             if not is_complete:
-                if pair.in_flight:
-                    return ElasticRequestReadiness.UNAVAILABLE
                 if pair.representation != ElasticBlockRepresentation.NATIVE_FULL:
                     return ElasticRequestReadiness.UNAVAILABLE
                 gpu_block_id = pair.pair_gpu_block_id1
@@ -464,10 +445,11 @@ class LogicalBlockStateTable:
                     return ElasticRequestReadiness.UNAVAILABLE
                 continue
 
-            if pair.in_flight:
-                if not self._is_safe_cow_restore_in_flight(pair):
-                    return ElasticRequestReadiness.UNAVAILABLE
             if pair.representation == ElasticBlockRepresentation.NATIVE_FULL:
+                # Current ElasticKV readiness assumes COW restore only.
+                # Restore-pending BASE pairs remain executable via the active
+                # BASE block, while GPU transition in-flight states are not a
+                # supported production readiness state.
                 if pair.pair_gpu_block_id1 is None or pair.pair_gpu_block_id2 is None:
                     return ElasticRequestReadiness.UNAVAILABLE
             elif pair.representation == ElasticBlockRepresentation.BASE:
@@ -597,7 +579,7 @@ class LogicalBlockStateTable:
         self._set_pair_cpu_block_id(pair, record.pair_slot, None)
         if not self._pair_is_complete(pair.pair_id):
             pair.cpu_representation = None
-            pair.in_flight = False
+            self._clear_pair_restore_targets(pair)
 
         if (
             self._get_pair_slot_key(pair.pair_id, 0) not in self.pair_slot_to_block_key
@@ -659,6 +641,9 @@ class LogicalBlockStateTable:
                     )
 
     def mark_transition_submitted(self, pair_id: int, task_type: object) -> None:
+        # GPU transition submission is retained only as a compatibility
+        # primitive. Current serving mode is COW-restore-only and does not
+        # expose a request-visible transition pending state.
         task_type_name = self._normalize_transition_task_type(task_type)
         pair = self.pairs_by_id.get(pair_id)
         if pair is None:
@@ -666,11 +651,6 @@ class LogicalBlockStateTable:
         if not self._pair_is_complete(pair_id):
             raise ValueError(
                 "Cannot submit ElasticTransition task for incomplete pair: "
-                f"pair_id={pair_id}"
-            )
-        if pair.in_flight:
-            raise ValueError(
-                "Cannot submit ElasticTransition task for in-flight pair: "
                 f"pair_id={pair_id}"
             )
 
@@ -707,16 +687,12 @@ class LogicalBlockStateTable:
         else:
             raise ValueError(f"Unsupported transition task type: {task_type_name}")
 
-        pair.in_flight = True
-        self._refresh_request_entry(pair.request_id)
-
     def apply_transition_completion(self, event: object) -> str:
         pair_id = getattr(event, "pair_id")
         pair = self.pairs_by_id.get(pair_id)
         if pair is None:
             return "missing"
 
-        pair.in_flight = False
         task_type_name = self._normalize_transition_task_type(getattr(event, "task_type"))
         if getattr(event, "success"):
             if task_type_name == "GPU_NATIVE_TO_ELASTIC":
@@ -737,7 +713,8 @@ class LogicalBlockStateTable:
         else:
             status = "failed"
 
-        self._refresh_request_entry(pair.request_id)
+        if status == "applied":
+            self._refresh_request_entry(pair.request_id)
         return status
 
     def mark_restore_submitted(
@@ -756,16 +733,18 @@ class LogicalBlockStateTable:
                 "Cannot submit ElasticKV restore for non-restorable pair: "
                 f"pair_id={pair_id}"
             )
-        if pair.in_flight:
+        if (
+            pair.restore_target_gpu_block_id1 is not None
+            or pair.restore_target_gpu_block_id2 is not None
+        ):
             raise ValueError(
-                "Cannot submit ElasticKV restore for in-flight pair: "
+                "Cannot submit ElasticKV restore for pair with pending restore "
+                "targets: "
                 f"pair_id={pair_id}"
             )
-        pair.in_flight = True
         pair.restore_target_gpu_block_id1 = target_gpu_block_id1
         pair.restore_target_gpu_block_id2 = target_gpu_block_id2
-        if refresh:
-            self._refresh_request_entry(pair.request_id)
+        del refresh
 
     def apply_restore_completion(self, event: object, *, refresh: bool = True) -> str:
         pair_id = getattr(event, "pair_id")
@@ -785,7 +764,6 @@ class LogicalBlockStateTable:
                 f"pair_id={pair_id}"
             )
 
-        pair.in_flight = False
         if getattr(event, "success"):
             old_gpu_block_id1 = pair.pair_gpu_block_id1
             if old_gpu_block_id1 is not None:
@@ -800,7 +778,7 @@ class LogicalBlockStateTable:
             status = "failed"
 
         self._clear_pair_restore_targets(pair)
-        if refresh:
+        if refresh and status == "applied":
             self._refresh_request_entry(request_id)
         return status
 
@@ -849,8 +827,7 @@ class LogicalBlockStateTable:
             pair.cpu_representation = ElasticBlockRepresentation.NATIVE_FULL
         else:
             pair.cpu_representation = None
-        if refresh:
-            self._refresh_request_entry(request_id)
+        del refresh
         return "applied"
 
     def check_invariants(self) -> None:

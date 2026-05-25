@@ -347,7 +347,6 @@ def main() -> None:
         pair.pair_id,
         transition_mod.ElasticTransitionTaskType.GPU_NATIVE_TO_ELASTIC,
     )
-    assert pair.in_flight is True
     gpu_prepare_success = transition_mod.ElasticTransitionCompletedEvent(
         request_id="req-1",
         pair_id=pair.pair_id,
@@ -357,7 +356,6 @@ def main() -> None:
     )
     assert table.apply_transition_completion(gpu_prepare_success) == "applied"
     assert pair.representation == block_mod.ElasticBlockRepresentation.ELASTIC_FULL
-    assert pair.in_flight is False
 
     assert (
         table.mark_cpu_full_backup_completed(
@@ -397,7 +395,6 @@ def main() -> None:
     )
     assert table.apply_transition_completion(cpu_completion) == "applied"
     assert pair.cpu_representation == block_mod.ElasticBlockRepresentation.NATIVE_FULL
-    assert pair.in_flight is False
     assert table._get_pair_cpu_block_sub_index(pair.pair_id, 0) == 0
     assert table._get_pair_cpu_block_sub_index(pair.pair_id, 1) == 0
 

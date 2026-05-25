@@ -1124,7 +1124,6 @@ class Scheduler(SchedulerInterface):
         metadata_by_request = elastic_attention_request_metadata or {}
         emitted = 0
         budget_hit = False
-        dirty_request_ids: set[str] = set()
 
         for request_id in scheduled_base_ready_req_ids_in_order:
             if emitted >= restore_budget_pairs:
@@ -1177,7 +1176,10 @@ class Scheduler(SchedulerInterface):
                     continue
                 if pair.representation != ElasticBlockRepresentation.BASE:
                     continue
-                if pair.in_flight:
+                if (
+                    pair.restore_target_gpu_block_id1 is not None
+                    or pair.restore_target_gpu_block_id2 is not None
+                ):
                     self.kv_cache_manager.restore_skipped_inflight += 1
                     continue
                 if (
@@ -1204,11 +1206,7 @@ class Scheduler(SchedulerInterface):
                 if restore_intent is None:
                     continue
                 elastic_restore_tasks.append(restore_intent)
-                dirty_request_ids.add(request_id)
                 emitted += 1
-
-        for request_id in dirty_request_ids:
-            state_table._refresh_request_entry(request_id)
 
         if debug_enabled and budget_hit:
             self.kv_cache_manager.restore_early_stop_budget_hit += 1

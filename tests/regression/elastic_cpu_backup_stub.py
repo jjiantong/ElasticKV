@@ -128,7 +128,6 @@ def main() -> None:
         "base_on_cpu",
         "refine_on_cpu",
         "cpu_full_on_cpu",
-        "in_flight",
         "representation",
         "native_block_id",
     ):

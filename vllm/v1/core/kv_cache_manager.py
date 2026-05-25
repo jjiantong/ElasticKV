@@ -534,10 +534,11 @@ class KVCacheManager:
                     block_id_in_req=(pair_id_in_req * 2) + (1 - pair_slot),
                 )
                 if (
-                    pair.in_flight
-                    or pair.representation
+                    pair.representation
                     != ElasticBlockRepresentation.NATIVE_FULL
                     or pair.cpu_representation is not None
+                    or pair.restore_target_gpu_block_id1 is not None
+                    or pair.restore_target_gpu_block_id2 is not None
                     or existing_gpu_block_id is not None
                     or existing_record is not None
                     or other_record is None
@@ -1154,7 +1155,7 @@ class KVCacheManager:
             pair
         ):
             return "cpu_backing_not_ready"
-        if pair.in_flight or pair.keep_full:
+        if pair.keep_full:
             return "inflight_or_protected"
         if historical_computed_frontier is None:
             return "not_historical_prefix"
@@ -1273,7 +1274,10 @@ class KVCacheManager:
             self._maybe_log_restore_debug_summary()
             return None
         self.restore_candidates_checked += 1
-        if pair.in_flight:
+        if (
+            pair.restore_target_gpu_block_id1 is not None
+            or pair.restore_target_gpu_block_id2 is not None
+        ):
             self.restore_skipped_inflight += 1
             self._maybe_log_restore_debug_summary()
             return None
@@ -1338,7 +1342,6 @@ class KVCacheManager:
     def apply_elastic_cpu_backup_events(
         self, events: Sequence[ElasticKVBackupCompletedEvent]
     ) -> None:
-        dirty_request_ids: set[str] = set()
         for event in events:
             try:
                 status = self.logical_block_state_table.mark_cpu_full_backup_completed(
@@ -1375,9 +1378,6 @@ class KVCacheManager:
                 continue
             if status == "duplicate_idempotent":
                 continue
-            dirty_request_ids.add(event.request_id)
-        for request_id in dirty_request_ids:
-            self.logical_block_state_table._refresh_request_entry(request_id)
         self._maybe_log_backup_debug_summary()
 
     def apply_elastic_transition_events(self, events: Sequence[object]) -> None:
@@ -1452,7 +1452,7 @@ class KVCacheManager:
                         ),
                         refresh=False,
                     )
-                    if cleanup_status in ("applied", "failed"):
+                    if cleanup_status == "applied":
                         dirty_request_ids.add(event.request_id)
                     self.restore_events_dropped_invalid += 1
                     continue
@@ -1467,7 +1467,6 @@ class KVCacheManager:
                 self.restore_success_pairs += 1
                 self.restore_events_applied_success += 1
             elif status == "failed":
-                dirty_request_ids.add(event.request_id)
                 self.restore_load_tasks_failed += 1
                 self.restore_failed_pairs += 1
         for request_id in dirty_request_ids:

@@ -564,7 +564,6 @@ def test_gpu_prepare_eligibility_and_transition_completion():
     )
     assert table.apply_transition_completion(success_event) == "applied"
     assert pair0.representation == state_mod.ElasticBlockRepresentation.ELASTIC_FULL
-    assert pair0.in_flight is False
     assert table.get_request_readiness("req-prepare") == (
         state_mod.ElasticRequestReadiness.UNAVAILABLE
     )
@@ -584,7 +583,6 @@ def test_gpu_prepare_eligibility_and_transition_completion():
     )
     assert table.apply_transition_completion(failure_event) == "failed"
     assert pair1.representation == state_mod.ElasticBlockRepresentation.NATIVE_FULL
-    assert pair1.in_flight is False
 
 
 def test_native_full_without_cpu_backing_is_exact_ready():
@@ -709,7 +707,8 @@ def test_manager_restore_cow_from_base_pair():
     assert restore_intent is not None
     assert restore_intent.pair_cpu_block_sub_index1 == 0
     assert restore_intent.pair_cpu_block_sub_index2 == 1
-    assert pair.in_flight is True
+    assert pair.restore_target_gpu_block_id1 == restore_intent.target_gpu_block_id1
+    assert pair.restore_target_gpu_block_id2 == restore_intent.target_gpu_block_id2
     assert pair.representation == state_mod.ElasticBlockRepresentation.BASE
     assert request_blocks[0].block_id == 11
     assert request_blocks[1].is_null is True
@@ -726,7 +725,8 @@ def test_manager_restore_cow_from_base_pair():
         ]
     )
     assert pair.representation == state_mod.ElasticBlockRepresentation.NATIVE_FULL
-    assert pair.in_flight is False
+    assert pair.restore_target_gpu_block_id1 is None
+    assert pair.restore_target_gpu_block_id2 is None
     assert request_blocks[0].block_id == restore_intent.target_gpu_block_id1
     assert request_blocks[1].block_id == restore_intent.target_gpu_block_id2
     assert manager.restore_cow_swaps == 1
@@ -754,7 +754,8 @@ def test_manager_restore_cow_from_base_pair():
     assert pair.representation == state_mod.ElasticBlockRepresentation.BASE
     assert pair.pair_gpu_block_id1 == request_blocks[0].block_id
     assert manager.restore_failed_pairs == 1
-    assert pair.in_flight is False
+    assert pair.restore_target_gpu_block_id1 is None
+    assert pair.restore_target_gpu_block_id2 is None
 
 
 def test_manager_restore_invalid_event_frees_target_blocks():
@@ -885,7 +886,6 @@ def test_scheduler_opportunistic_restore_respects_free_budget_cap_and_inflight()
 
     inflight_pair = table.get_pair_by_request_pair_id_in_req(request_id, 0)
     assert inflight_pair is not None
-    inflight_pair.in_flight = True
     inflight_pair.restore_target_gpu_block_id1 = 9001
     inflight_pair.restore_target_gpu_block_id2 = 9002
     no_cpu_pair = table.get_pair_by_request_pair_id_in_req(request_id, 1)
@@ -928,7 +928,6 @@ def test_scheduler_opportunistic_restore_respects_free_budget_cap_and_inflight()
             self.emitted_pair_ids.append(pair_id)
             pair = self.logical_block_state_table.get_pair_by_id(pair_id)
             assert pair is not None
-            pair.in_flight = True
             pair.restore_target_gpu_block_id1 = self._next_target
             pair.restore_target_gpu_block_id2 = self._next_target + 1
             intent = restore_mod.ElasticKVRestoreTarget(
@@ -1196,7 +1195,6 @@ def test_scheduler_opportunistic_restore_falls_back_to_bounded_pair_scan_without
             self.emitted_pair_ids.append(pair_id)
             pair = self.logical_block_state_table.get_pair_by_id(pair_id)
             assert pair is not None
-            pair.in_flight = True
             pair.restore_target_gpu_block_id1 = self._next_target
             pair.restore_target_gpu_block_id2 = self._next_target + 1
             intent = restore_mod.ElasticKVRestoreTarget(
@@ -1925,7 +1923,8 @@ def test_cow_restore_inflight_base_pair_remains_base_ready():
         target_gpu_block_id1=9001,
         target_gpu_block_id2=9002,
     )
-    assert pair.in_flight is True
+    assert pair.restore_target_gpu_block_id1 == 9001
+    assert pair.restore_target_gpu_block_id2 == 9002
     assert table.get_request_readiness("req-cow") == (
         state_mod.ElasticRequestReadiness.BASE_READY
     )
