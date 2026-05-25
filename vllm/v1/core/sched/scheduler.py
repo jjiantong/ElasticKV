@@ -145,7 +145,6 @@ class Scheduler(SchedulerInterface):
         self._exact_ready_requests_scheduled = 0
         self._base_ready_pairs_executed = 0
         self._base_ready_blocks_executed = 0
-        self._incomplete_native_tail_blocks_executed = 0
         self._scheduler_steps = 0
         self._shortage_estimator_steps = 0
         self._shortage_estimator_predicted_pressure_steps = 0
@@ -459,23 +458,6 @@ class Scheduler(SchedulerInterface):
             ):
                 pair_ids.append(pair_id)
         return pair_ids
-
-    def _count_incomplete_native_tail_blocks(self, request_id: str) -> int:
-        request_entry = self.kv_cache_manager.logical_block_state_table.get_request_entry(
-            request_id
-        )
-        if request_entry is None:
-            return 0
-        count = 0
-        for pair_id in request_entry.pair_ids:
-            if self.kv_cache_manager.logical_block_state_table._pair_is_complete(pair_id):
-                continue
-            pair = self.kv_cache_manager.logical_block_state_table.get_pair_by_id(pair_id)
-            if pair is None or pair.representation != pair.representation.NATIVE_FULL:
-                continue
-            count += int(pair.pair_gpu_block_id1 is not None)
-            count += int(pair.pair_gpu_block_id2 is not None)
-        return count
 
     def _get_shortage_estimator_safe_upper_bound(self) -> int:
         tokens_upper_bound = (
@@ -997,8 +979,6 @@ class Scheduler(SchedulerInterface):
             "running_schedule_other_total_time_ms",
             "running_elastic_attention_metadata_total_time_ms",
             "running_elastic_attention_metadata_calls",
-            "running_incomplete_tail_count_total_time_ms",
-            "running_incomplete_tail_count_calls",
             "running_restore_emit_total_time_ms",
             "running_restore_emit_calls",
             "waiting_schedule_total_time_ms",
@@ -1139,10 +1119,6 @@ class Scheduler(SchedulerInterface):
         if restore_budget_pairs <= 0:
             return
 
-        self.kv_cache_manager.record_restore_debug_pass_start(
-            free_blocks_before_restore,
-            restore_budget_pairs,
-        )
         debug_enabled = getattr(self.kv_cache_manager, "_restore_debug_enabled", False)
         state_table = self.kv_cache_manager.logical_block_state_table
         metadata_by_request = elastic_attention_request_metadata or {}
@@ -1181,7 +1157,13 @@ class Scheduler(SchedulerInterface):
                     is not None
                 )
             else:
-                pair_id_iter = reversed(request_entry.pair_ids)
+                if (
+                    request_entry.base_pair_ids
+                    and len(request_entry.base_pair_ids) == request_entry.num_base_pairs
+                ):
+                    pair_id_iter = reversed(request_entry.base_pair_ids)
+                else:
+                    pair_id_iter = reversed(request_entry.pair_ids)
 
             for pair_id in pair_id_iter:
                 if emitted >= restore_budget_pairs:
@@ -1943,22 +1925,6 @@ class Scheduler(SchedulerInterface):
                 )
                 self._base_ready_pairs_executed += num_base_pairs_executed
                 self._base_ready_blocks_executed += num_base_pairs_executed * 2
-                if self._hotpath_timing_debug:
-                    incomplete_tail_t0 = time.perf_counter()
-                    incomplete_tail_blocks = self._count_incomplete_native_tail_blocks(
-                        req_id
-                    )
-                    self._record_hotpath_time(
-                        "running_incomplete_tail_count",
-                        time.perf_counter() - incomplete_tail_t0,
-                    )
-                else:
-                    incomplete_tail_blocks = self._count_incomplete_native_tail_blocks(
-                        req_id
-                    )
-                self._incomplete_native_tail_blocks_executed += (
-                    incomplete_tail_blocks
-                )
 
         if shortage_blocks > 0:
             extra_blocks = max(0, demoted_pairs_this_step - shortage_blocks)
@@ -3035,7 +3001,6 @@ class Scheduler(SchedulerInterface):
             base_ready_requests_scheduled=self._base_ready_requests_scheduled,
             base_ready_pairs_executed=self._base_ready_pairs_executed,
             base_ready_blocks_executed=self._base_ready_blocks_executed,
-            incomplete_native_tail_blocks_executed=self._incomplete_native_tail_blocks_executed,
             free_demotion_successes=self.kv_cache_manager.free_demotion_successes,
             free_demoted_pairs=self.kv_cache_manager.free_demoted_pairs,
             free_demoted_blocks=self.kv_cache_manager.free_demoted_blocks,

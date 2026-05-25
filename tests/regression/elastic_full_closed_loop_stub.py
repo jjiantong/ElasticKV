@@ -910,8 +910,6 @@ def test_scheduler_opportunistic_restore_respects_free_budget_cap_and_inflight()
         def __init__(self):
             self.logical_block_state_table = table
             self._restore_debug_enabled = True
-            self.restore_budget_pairs_sum = 0
-            self.restore_budget_steps = 0
             self.restore_pairs_visited = 0
             self.restore_candidate_requests_visited = 0
             self.restore_early_stop_budget_hit = 0
@@ -920,23 +918,11 @@ def test_scheduler_opportunistic_restore_respects_free_budget_cap_and_inflight()
             self.restore_skipped_inflight = 0
             self.restore_skipped_cpu_not_native_full = 0
             self.restore_skipped_invalid_or_finished = 0
-            self.recorded_free_blocks: list[int] = []
-            self.recorded_restore_budgets: list[int] = []
             self.emitted_pair_ids: list[int] = []
             self._next_target = 3000
 
         def get_num_free_blocks(self):
             return 40
-
-        def record_restore_debug_pass_start(
-            self,
-            free_blocks_before_restore: int,
-            restore_budget_pairs: int,
-        ):
-            self.recorded_free_blocks.append(free_blocks_before_restore)
-            self.recorded_restore_budgets.append(restore_budget_pairs)
-            self.restore_budget_pairs_sum += restore_budget_pairs
-            self.restore_budget_steps += 1
 
         def build_restore_intent(self, request_id: str, pair_id: int):
             self.emitted_pair_ids.append(pair_id)
@@ -979,8 +965,6 @@ def test_scheduler_opportunistic_restore_respects_free_budget_cap_and_inflight()
         },
     )
 
-    assert scheduler.kv_cache_manager.recorded_free_blocks == [40]
-    assert scheduler.kv_cache_manager.recorded_restore_budgets == [8]
     assert len(restore_tasks) == 8
     assert scheduler.kv_cache_manager.restore_pairs_visited == 8
     assert scheduler.kv_cache_manager.restore_candidate_requests_visited == 1
@@ -1047,8 +1031,6 @@ def test_scheduler_opportunistic_restore_skips_when_free_blocks_too_low():
         def __init__(self):
             self.logical_block_state_table = table
             self._restore_debug_enabled = True
-            self.restore_budget_pairs_sum = 0
-            self.restore_budget_steps = 0
             self.restore_pairs_visited = 0
             self.restore_candidate_requests_visited = 0
             self.restore_early_stop_budget_hit = 0
@@ -1057,17 +1039,9 @@ def test_scheduler_opportunistic_restore_skips_when_free_blocks_too_low():
             self.restore_skipped_inflight = 0
             self.restore_skipped_cpu_not_native_full = 0
             self.restore_skipped_invalid_or_finished = 0
-            self.recorded_free_blocks: list[int] = []
 
         def get_num_free_blocks(self):
             return 1
-
-        def record_restore_debug_pass_start(
-            self,
-            free_blocks_before_restore: int,
-            restore_budget_pairs: int,
-        ):
-            self.recorded_free_blocks.append(free_blocks_before_restore)
 
         def build_restore_intent(self, request_id: str, pair_id: int):
             raise AssertionError("should not build restore intents without 2 free blocks")
@@ -1087,7 +1061,6 @@ def test_scheduler_opportunistic_restore_skips_when_free_blocks_too_low():
     scheduler._emit_restore_intents([request_id], restore_tasks)
 
     assert restore_tasks == []
-    assert scheduler.kv_cache_manager.recorded_free_blocks == []
     assert scheduler.kv_cache_manager.restore_pairs_visited == 0
     assert scheduler.kv_cache_manager.restore_candidate_requests_visited == 0
     assert scheduler.kv_cache_manager.restore_skipped_no_gpu_blocks == 0
@@ -1138,8 +1111,6 @@ def test_scheduler_opportunistic_restore_skips_when_cap_disabled():
         def __init__(self):
             self.logical_block_state_table = table
             self._restore_debug_enabled = True
-            self.restore_budget_pairs_sum = 0
-            self.restore_budget_steps = 0
             self.restore_pairs_visited = 0
             self.restore_candidate_requests_visited = 0
             self.restore_early_stop_budget_hit = 0
@@ -1148,17 +1119,9 @@ def test_scheduler_opportunistic_restore_skips_when_cap_disabled():
             self.restore_skipped_inflight = 0
             self.restore_skipped_cpu_not_native_full = 0
             self.restore_skipped_invalid_or_finished = 0
-            self.recorded_free_blocks: list[int] = []
 
         def get_num_free_blocks(self):
             return 40
-
-        def record_restore_debug_pass_start(
-            self,
-            free_blocks_before_restore: int,
-            restore_budget_pairs: int,
-        ):
-            self.recorded_free_blocks.append(free_blocks_before_restore)
 
         def build_restore_intent(self, request_id: str, pair_id: int):
             raise AssertionError("should not build restore intents when cap is zero")
@@ -1178,7 +1141,6 @@ def test_scheduler_opportunistic_restore_skips_when_cap_disabled():
     scheduler._emit_restore_intents([request_id], restore_tasks)
 
     assert restore_tasks == []
-    assert scheduler.kv_cache_manager.recorded_free_blocks == []
     assert scheduler.kv_cache_manager.restore_pairs_visited == 0
     assert scheduler.kv_cache_manager.restore_candidate_requests_visited == 0
 
@@ -1216,8 +1178,6 @@ def test_scheduler_opportunistic_restore_falls_back_to_bounded_pair_scan_without
         def __init__(self):
             self.logical_block_state_table = table
             self._restore_debug_enabled = True
-            self.restore_budget_pairs_sum = 0
-            self.restore_budget_steps = 0
             self.restore_pairs_visited = 0
             self.restore_candidate_requests_visited = 0
             self.restore_early_stop_budget_hit = 0
@@ -1231,14 +1191,6 @@ def test_scheduler_opportunistic_restore_falls_back_to_bounded_pair_scan_without
 
         def get_num_free_blocks(self):
             return 40
-
-        def record_restore_debug_pass_start(
-            self,
-            free_blocks_before_restore: int,
-            restore_budget_pairs: int,
-        ):
-            self.restore_budget_pairs_sum += restore_budget_pairs
-            self.restore_budget_steps += 1
 
         def build_restore_intent(self, request_id: str, pair_id: int):
             self.emitted_pair_ids.append(pair_id)

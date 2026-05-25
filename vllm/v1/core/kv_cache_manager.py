@@ -226,8 +226,6 @@ class KVCacheManager:
         self.restore_old_base_blocks_freed = 0
         self.restore_skipped_cpu_not_native_full = 0
         self.restore_skipped_no_gpu_blocks = 0
-        self.restore_budget_pairs_sum = 0
-        self.restore_budget_steps = 0
         self.restore_pairs_visited = 0
         self.restore_candidate_requests_visited = 0
         self.restore_early_stop_budget_hit = 0
@@ -237,7 +235,6 @@ class KVCacheManager:
         self.restore_events_completed = 0
         self.restore_events_applied_success = 0
         self.restore_events_dropped_invalid = 0
-        self._reset_restore_debug_interval_stats()
         self.base_metadata_unsafe_base_pairs_detected = 0
         self._logical_block_canonical_group_index = next(
             (
@@ -317,8 +314,6 @@ class KVCacheManager:
         self._restore_debug_enabled = False
         self._restore_debug_interval_sec = 20.0
         self._last_restore_debug_log_at = None
-        self.restore_budget_pairs_sum = 0
-        self.restore_budget_steps = 0
         self.restore_pairs_visited = 0
         self.restore_candidate_requests_visited = 0
         self.restore_early_stop_budget_hit = 0
@@ -347,7 +342,6 @@ class KVCacheManager:
                 "elastic_restore_batched_jobs_completed": 0,
                 "elastic_restore_batched_jobs_failed": 0,
             }
-        self._reset_restore_debug_interval_stats()
 
     def observe_restore_worker_debug_snapshot(
         self,
@@ -383,55 +377,11 @@ class KVCacheManager:
             ),
         }
 
-    def _reset_restore_debug_interval_stats(self) -> None:
-        self._restore_debug_free_blocks_before_sum = 0
-        self._restore_debug_free_blocks_before_steps = 0
-        self._restore_debug_free_blocks_before_min = 0
-        self._restore_debug_free_blocks_before_max = 0
-
-    def record_restore_debug_pass_start(
-        self,
-        free_blocks_before_restore: int,
-        restore_budget_pairs: int,
-    ) -> None:
-        self._ensure_restore_debug_fields_initialized()
-        if self._restore_debug_free_blocks_before_steps == 0:
-            self._restore_debug_free_blocks_before_min = free_blocks_before_restore
-            self._restore_debug_free_blocks_before_max = free_blocks_before_restore
-        else:
-            self._restore_debug_free_blocks_before_min = min(
-                self._restore_debug_free_blocks_before_min,
-                free_blocks_before_restore,
-            )
-            self._restore_debug_free_blocks_before_max = max(
-                self._restore_debug_free_blocks_before_max,
-                free_blocks_before_restore,
-            )
-        self._restore_debug_free_blocks_before_sum += free_blocks_before_restore
-        self._restore_debug_free_blocks_before_steps += 1
-        self.restore_budget_pairs_sum += restore_budget_pairs
-        self.restore_budget_steps += 1
-
     def _format_restore_debug_summary(self) -> str:
         self._ensure_restore_debug_fields_initialized()
-        steps = self._restore_debug_free_blocks_before_steps
-        avg = (
-            self._restore_debug_free_blocks_before_sum / steps
-            if steps > 0
-            else 0.0
-        )
-        min_free = self._restore_debug_free_blocks_before_min if steps > 0 else 0
-        max_free = self._restore_debug_free_blocks_before_max if steps > 0 else 0
         restore_worker_snapshot = self._restore_worker_debug_snapshot
         return (
             "[ElasticKV][BackupRestoreDebug] "
-            f"free_blocks_before_restore_sum={self._restore_debug_free_blocks_before_sum} "
-            f"free_blocks_before_restore_steps={steps} "
-            f"free_blocks_before_restore_avg={avg:.3f} "
-            f"free_blocks_before_restore_min={min_free} "
-            f"free_blocks_before_restore_max={max_free} "
-            f"restore_budget_pairs_sum={self.restore_budget_pairs_sum} "
-            f"restore_budget_steps={self.restore_budget_steps} "
             f"restore_pairs_visited={self.restore_pairs_visited} "
             f"restore_candidate_requests_visited={self.restore_candidate_requests_visited} "
             f"restore_intents_emitted={self.restore_intents_emitted} "
@@ -469,7 +419,6 @@ class KVCacheManager:
             return
         self._last_restore_debug_log_at = now
         logger.info("%s", self._format_restore_debug_summary())
-        self._reset_restore_debug_interval_stats()
 
     def maybe_log_restore_debug_summary(self) -> None:
         self._maybe_log_restore_debug_summary()
@@ -1038,6 +987,8 @@ class KVCacheManager:
         for request_id in request_ids_in_victim_order:
             request_entry = self.logical_block_state_table.get_request_entry(request_id)
             if request_entry is None:
+                continue
+            if request_entry.num_native_full_pairs == 0:
                 continue
             historical_computed_frontier = None
             if request_historical_frontiers is not None:

@@ -199,7 +199,6 @@ class SchedulerStats:
     base_ready_requests_scheduled: int = 0
     base_ready_pairs_executed: int = 0
     base_ready_blocks_executed: int = 0
-    incomplete_native_tail_blocks_executed: int = 0
     free_demotion_successes: int = 0
     free_demoted_pairs: int = 0
     free_demoted_blocks: int = 0

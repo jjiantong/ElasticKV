@@ -84,12 +84,10 @@ class ElasticPairEntry:
 
 @dataclass
 class ElasticRequestEntry:
-    request_id: str
     pair_ids: list[int] = field(default_factory=list)
     base_pair_ids: list[int] = field(default_factory=list)
     num_native_full_pairs: int = 0
     num_base_pairs: int = 0
-    num_absent_pairs: int = 0
     num_inflight_pairs: int = 0
 
 class LogicalBlockStateTable:
@@ -116,7 +114,7 @@ class LogicalBlockStateTable:
     def _get_or_create_request_entry(self, request_id: str) -> ElasticRequestEntry:
         request_entry = self.requests.get(request_id)
         if request_entry is None:
-            request_entry = ElasticRequestEntry(request_id=request_id)
+            request_entry = ElasticRequestEntry()
             self.requests[request_id] = request_entry
         return request_entry
 
@@ -309,7 +307,6 @@ class LogicalBlockStateTable:
             return
         request_entry.num_native_full_pairs = 0
         request_entry.num_base_pairs = 0
-        request_entry.num_absent_pairs = 0
         request_entry.num_inflight_pairs = 0
         request_entry.base_pair_ids.clear()
 
@@ -326,8 +323,6 @@ class LogicalBlockStateTable:
             elif pair.representation == ElasticBlockRepresentation.BASE:
                 request_entry.num_base_pairs += 1
                 request_entry.base_pair_ids.append(pair_id)
-            elif pair.representation == ElasticBlockRepresentation.ABSENT:
-                request_entry.num_absent_pairs += 1
 
     def register_native_block(
         self,
@@ -429,7 +424,6 @@ class LogicalBlockStateTable:
         if (
             num_pairs > 0
             and request_entry.num_base_pairs == 0
-            and request_entry.num_absent_pairs == 0
             and request_entry.num_inflight_pairs == 0
             and request_entry.num_native_full_pairs == num_pairs
         ):
@@ -437,7 +431,6 @@ class LogicalBlockStateTable:
         if (
             num_pairs > 0
             and request_entry.num_base_pairs == 0
-            and request_entry.num_absent_pairs == 0
             and request_entry.num_inflight_pairs == 0
             and request_entry.num_native_full_pairs + 1 == num_pairs
         ):
