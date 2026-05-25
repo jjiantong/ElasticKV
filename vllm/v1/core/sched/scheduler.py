@@ -990,6 +990,17 @@ class Scheduler(SchedulerInterface):
             "scheduler_update_from_output_elastic_backup_apply_total_time_ms",
             "running_schedule_total_time_ms",
             "running_schedule_calls",
+            "running_request_readiness_total_time_ms",
+            "running_request_readiness_calls",
+            "running_allocate_slots_total_time_ms",
+            "running_allocate_slots_calls",
+            "running_schedule_other_total_time_ms",
+            "running_elastic_attention_metadata_total_time_ms",
+            "running_elastic_attention_metadata_calls",
+            "running_incomplete_tail_count_total_time_ms",
+            "running_incomplete_tail_count_calls",
+            "running_restore_emit_total_time_ms",
+            "running_restore_emit_calls",
             "waiting_schedule_total_time_ms",
             "waiting_schedule_calls",
             "shortage_estimator_total_time_ms",
@@ -1021,6 +1032,18 @@ class Scheduler(SchedulerInterface):
             "remove_skipped_blocks_calls",
         ]
         tokens = []
+        if "running_schedule_total_time_ms" in fields:
+            running_total = float(fields["running_schedule_total_time_ms"])
+            running_readiness = float(
+                fields.get("running_request_readiness_total_time_ms", 0.0)
+            )
+            running_allocate = float(
+                fields.get("running_allocate_slots_total_time_ms", 0.0)
+            )
+            fields["running_schedule_other_total_time_ms"] = max(
+                0.0,
+                running_total - running_readiness - running_allocate,
+            )
         for key in ordered_fields:
             if key not in fields:
                 continue
@@ -1450,9 +1473,19 @@ class Scheduler(SchedulerInterface):
                 req_index += 1
                 continue
 
-            readiness = self._resolve_request_readiness(
-                request, elastic_transition_tasks
-            )
+            if self._hotpath_timing_debug:
+                readiness_t0 = time.perf_counter()
+                readiness = self._resolve_request_readiness(
+                    request, elastic_transition_tasks
+                )
+                self._record_hotpath_time(
+                    "running_request_readiness",
+                    time.perf_counter() - readiness_t0,
+                )
+            else:
+                readiness = self._resolve_request_readiness(
+                    request, elastic_transition_tasks
+                )
             if readiness is None:
                 req_index += 1
                 continue
@@ -1460,11 +1493,23 @@ class Scheduler(SchedulerInterface):
             # Schedule newly needed KV blocks for the request.
             with record_function_or_nullcontext("schedule: allocate_slots"):
                 while True:
-                    new_blocks = self.kv_cache_manager.allocate_slots(
-                        request,
-                        num_new_tokens,
-                        num_lookahead_tokens=self.num_lookahead_tokens,
-                    )
+                    if self._hotpath_timing_debug:
+                        allocate_t0 = time.perf_counter()
+                        new_blocks = self.kv_cache_manager.allocate_slots(
+                            request,
+                            num_new_tokens,
+                            num_lookahead_tokens=self.num_lookahead_tokens,
+                        )
+                        self._record_hotpath_time(
+                            "running_allocate_slots",
+                            time.perf_counter() - allocate_t0,
+                        )
+                    else:
+                        new_blocks = self.kv_cache_manager.allocate_slots(
+                            request,
+                            num_new_tokens,
+                            num_lookahead_tokens=self.num_lookahead_tokens,
+                        )
 
                     if new_blocks is not None:
                         # The request can be scheduled.
@@ -1941,19 +1986,39 @@ class Scheduler(SchedulerInterface):
         scheduled_req_ids_in_order = list(num_scheduled_tokens)
         scheduled_req_ids = set(scheduled_req_ids_in_order)
 
-        elastic_attention_request_metadata = {
-            req_id: metadata
-            for req_id in num_scheduled_tokens
-            if (
-                metadata := self.kv_cache_manager.get_elastic_attention_request_metadata(
-                    req_id,
-                    historical_computed_frontier=historical_computed_frontiers.get(
-                        req_id, 0
-                    ),
+        if self._hotpath_timing_debug:
+            elastic_metadata_t0 = time.perf_counter()
+            elastic_attention_request_metadata = {
+                req_id: metadata
+                for req_id in num_scheduled_tokens
+                if (
+                    metadata := self.kv_cache_manager.get_elastic_attention_request_metadata(
+                        req_id,
+                        historical_computed_frontier=historical_computed_frontiers.get(
+                            req_id, 0
+                        ),
+                    )
                 )
+                is not None
+            }
+            self._record_hotpath_time(
+                "running_elastic_attention_metadata",
+                time.perf_counter() - elastic_metadata_t0,
             )
-            is not None
-        }
+        else:
+            elastic_attention_request_metadata = {
+                req_id: metadata
+                for req_id in num_scheduled_tokens
+                if (
+                    metadata := self.kv_cache_manager.get_elastic_attention_request_metadata(
+                        req_id,
+                        historical_computed_frontier=historical_computed_frontiers.get(
+                            req_id, 0
+                        ),
+                    )
+                )
+                is not None
+            }
 
         scheduled_base_ready_req_ids_in_order: list[str] = []
         for req_id, readiness in scheduled_req_readiness.items():
@@ -1971,8 +2036,21 @@ class Scheduler(SchedulerInterface):
                 )
                 self._base_ready_pairs_executed += num_base_pairs_executed
                 self._base_ready_blocks_executed += num_base_pairs_executed * 2
+                if self._hotpath_timing_debug:
+                    incomplete_tail_t0 = time.perf_counter()
+                    incomplete_tail_blocks = self._count_incomplete_native_tail_blocks(
+                        req_id
+                    )
+                    self._record_hotpath_time(
+                        "running_incomplete_tail_count",
+                        time.perf_counter() - incomplete_tail_t0,
+                    )
+                else:
+                    incomplete_tail_blocks = self._count_incomplete_native_tail_blocks(
+                        req_id
+                    )
                 self._incomplete_native_tail_blocks_executed += (
-                    self._count_incomplete_native_tail_blocks(req_id)
+                    incomplete_tail_blocks
                 )
 
         if shortage_blocks > 0:
@@ -2007,9 +2085,14 @@ class Scheduler(SchedulerInterface):
                             elastic_attention_request_metadata=elastic_attention_request_metadata,
                             free_blocks_before_restore=effective_free_blocks,
                         )
+                        restore_elapsed = time.perf_counter() - restore_t0
                         self._record_hotpath_time(
                             "restore_intent_emit",
-                            time.perf_counter() - restore_t0,
+                            restore_elapsed,
+                        )
+                        self._record_hotpath_time(
+                            "running_restore_emit",
+                            restore_elapsed,
                         )
                     else:
                         self._emit_restore_intents(
