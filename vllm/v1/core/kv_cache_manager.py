@@ -154,6 +154,12 @@ class HotpathNativeFullDemotionCandidate:
     pair_gpu_block_id2: int
 
 
+@dataclass(frozen=True)
+class NativeRegisterSummaryUpdate:
+    native_full_pair_delta: int = 0
+    needs_full_refresh: bool = False
+
+
 class KVCacheManager:
     def __init__(
         self,
@@ -486,23 +492,66 @@ class KVCacheManager:
         request_id: str,
         blocks: Sequence[KVCacheBlock],
         start_block_id_in_req: int,
-    ) -> bool:
+    ) -> NativeRegisterSummaryUpdate:
         if self._logical_block_canonical_group_index is None:
-            return False
-        registered_any = False
+            return NativeRegisterSummaryUpdate()
+
+        state_table = self.logical_block_state_table
+        native_full_pair_delta = 0
+        needs_full_refresh = False
+        touched_pair_before_counted: dict[int, bool] = {}
+        touched_pair_requires_full_refresh: set[int] = set()
+
         for offset, block in enumerate(blocks):
             if block.is_null:
                 continue
             block_id_in_req = start_block_id_in_req + offset
+            pair_id_in_req = block_id_in_req // 2
+            pair_slot = block_id_in_req % 2
+            pair = state_table.get_pair_by_request_pair_id_in_req(
+                request_id, pair_id_in_req
+            )
+            if pair is not None:
+                pair_id = pair.pair_id
+                if pair_id not in touched_pair_before_counted:
+                    touched_pair_before_counted[pair_id] = (
+                        state_table._pair_is_complete(pair_id)
+                        and pair.representation
+                        == ElasticBlockRepresentation.NATIVE_FULL
+                    )
+
+                existing_gpu_block_id = (
+                    pair.pair_gpu_block_id1
+                    if pair_slot == 0
+                    else pair.pair_gpu_block_id2
+                )
+                existing_record = state_table.get_by_request_block(
+                    request_id=request_id,
+                    block_id_in_req=block_id_in_req,
+                )
+                other_record = state_table.get_by_request_block(
+                    request_id=request_id,
+                    block_id_in_req=(pair_id_in_req * 2) + (1 - pair_slot),
+                )
+                if (
+                    pair.in_flight
+                    or pair.representation
+                    != ElasticBlockRepresentation.NATIVE_FULL
+                    or pair.cpu_representation is not None
+                    or existing_gpu_block_id is not None
+                    or existing_record is not None
+                    or other_record is None
+                ):
+                    touched_pair_requires_full_refresh.add(pair_id)
+
             if not self.enable_caching:
                 try:
-                    self.logical_block_state_table.register_native_block(
+                    state_table.register_native_block(
                         request_id=request_id,
                         block_id_in_req=block_id_in_req,
                         native_block_id=block.block_id,
                         refresh_request_entry=False,
                     )
-                    registered_any = True
                 except ValueError as exc:
                     raise ValueError(
                         "Failed to register native logical block with prefix "
@@ -511,27 +560,59 @@ class KVCacheManager:
                         f"block_id_in_req={block_id_in_req}, "
                         f"native_block_id={block.block_id}"
                     ) from exc
+            else:
+                try:
+                    state_table.register_native_block(
+                        request_id=request_id,
+                        block_id_in_req=block_id_in_req,
+                        native_block_id=block.block_id,
+                        refresh_request_entry=False,
+                    )
+                except ValueError:
+                    # Prefix-cache hits can legitimately share a native block across
+                    # requests. Keep the state table scoped to uniquely-owned native
+                    # blocks for now and skip those shared aliases.
+                    needs_full_refresh = True
+                    logger.debug(
+                        "Skipping shared native block registration for request_id=%s "
+                        "block_id_in_req=%d native_block_id=%d",
+                        request_id,
+                        block_id_in_req,
+                        block.block_id,
+                    )
+                    continue
+
+            pair_after = state_table.get_pair_by_request_pair_id_in_req(
+                request_id, pair_id_in_req
+            )
+            if pair_after is None:
+                needs_full_refresh = True
                 continue
-            try:
-                self.logical_block_state_table.register_native_block(
-                    request_id=request_id,
-                    block_id_in_req=block_id_in_req,
-                    native_block_id=block.block_id,
-                    refresh_request_entry=False,
-                )
-                registered_any = True
-            except ValueError:
-                # Prefix-cache hits can legitimately share a native block across
-                # requests. Keep the state table scoped to uniquely-owned native
-                # blocks for now and skip those shared aliases.
-                logger.debug(
-                    "Skipping shared native block registration for request_id=%s "
-                    "block_id_in_req=%d native_block_id=%d",
-                    request_id,
-                    block_id_in_req,
-                    block.block_id,
-                )
-        return registered_any
+            touched_pair_before_counted.setdefault(pair_after.pair_id, False)
+
+        for pair_id, before_counted in touched_pair_before_counted.items():
+            pair = state_table.get_pair_by_id(pair_id)
+            if pair is None:
+                needs_full_refresh = True
+                continue
+            after_counted = (
+                state_table._pair_is_complete(pair_id)
+                and pair.representation == ElasticBlockRepresentation.NATIVE_FULL
+            )
+            if pair_id in touched_pair_requires_full_refresh:
+                needs_full_refresh = True
+                continue
+            if before_counted:
+                if not after_counted:
+                    needs_full_refresh = True
+                continue
+            if after_counted:
+                native_full_pair_delta += 1
+
+        return NativeRegisterSummaryUpdate(
+            native_full_pair_delta=native_full_pair_delta,
+            needs_full_refresh=needs_full_refresh,
+        )
 
     def _sync_existing_logical_blocks(self, request_id: str) -> None:
         """Best-effort resync helper for LogicalBlockStateTable.
@@ -765,6 +846,7 @@ class KVCacheManager:
             new_computed_block_list is not self.empty_kv_cache_blocks.blocks
             or num_external_computed_tokens > 0
         ):
+            request_summary_native_full_delta = 0
             request_summary_needs_refresh = False
             canonical_blocks_before_computed = len(
                 self._get_canonical_request_blocks(request.request_id)
@@ -780,12 +862,17 @@ class KVCacheManager:
             canonical_blocks_after_computed = self._get_canonical_request_blocks(
                 request.request_id
             )
-            request_summary_needs_refresh |= self._register_canonical_block_range(
+            summary_update = self._register_canonical_block_range(
                 request_id=request.request_id,
                 blocks=canonical_blocks_after_computed[canonical_blocks_before_computed:],
                 start_block_id_in_req=canonical_blocks_before_computed,
             )
+            request_summary_native_full_delta += (
+                summary_update.native_full_pair_delta
+            )
+            request_summary_needs_refresh |= summary_update.needs_full_refresh
         else:
+            request_summary_native_full_delta = 0
             request_summary_needs_refresh = False
 
         new_blocks = self.coordinator.allocate_new_blocks(
@@ -806,13 +893,27 @@ class KVCacheManager:
             canonical_start_index = (
                 len(canonical_blocks_after_allocation) - len(canonical_new_blocks)
             )
-            request_summary_needs_refresh |= self._register_canonical_block_range(
+            summary_update = self._register_canonical_block_range(
                 request_id=request.request_id,
                 blocks=canonical_new_blocks,
                 start_block_id_in_req=canonical_start_index,
             )
+            request_summary_native_full_delta += (
+                summary_update.native_full_pair_delta
+            )
+            request_summary_needs_refresh |= summary_update.needs_full_refresh
         if request_summary_needs_refresh:
             self.logical_block_state_table._refresh_request_entry(request.request_id)
+        elif request_summary_native_full_delta > 0:
+            request_entry = self.logical_block_state_table.get_request_entry(
+                request.request_id
+            )
+            if request_entry is None:
+                self.logical_block_state_table._refresh_request_entry(
+                    request.request_id
+                )
+            else:
+                request_entry.num_native_full_pairs += request_summary_native_full_delta
 
         # P/D: delay caching blocks if we have to recv from
         # remote. Update state for locally cached blocks.
