@@ -538,9 +538,10 @@ class KVCacheManager:
         request_id: str,
         blocks: Sequence[KVCacheBlock],
         start_block_id_in_req: int,
-    ) -> None:
+    ) -> bool:
         if self._logical_block_canonical_group_index is None:
-            return
+            return False
+        registered_any = False
         for offset, block in enumerate(blocks):
             if block.is_null:
                 continue
@@ -553,6 +554,7 @@ class KVCacheManager:
                         native_block_id=block.block_id,
                         refresh_request_entry=False,
                     )
+                    registered_any = True
                 except ValueError as exc:
                     raise ValueError(
                         "Failed to register native logical block with prefix "
@@ -569,6 +571,7 @@ class KVCacheManager:
                     native_block_id=block.block_id,
                     refresh_request_entry=False,
                 )
+                registered_any = True
             except ValueError:
                 # Prefix-cache hits can legitimately share a native block across
                 # requests. Keep the state table scoped to uniquely-owned native
@@ -580,6 +583,7 @@ class KVCacheManager:
                     block_id_in_req,
                     block.block_id,
                 )
+        return registered_any
 
     def _sync_existing_logical_blocks(self, request_id: str) -> None:
         """Best-effort resync helper for LogicalBlockStateTable.
@@ -602,6 +606,7 @@ class KVCacheManager:
         }
 
         request_records = self.logical_block_state_table.get_request_records(request_id)
+        registered_any = False
         for record in request_records:
             native_block_id = current_native_block_ids.get(record.block_id_in_req)
             if native_block_id is None:
@@ -623,6 +628,9 @@ class KVCacheManager:
                     native_block_id=native_block_id,
                     refresh_request_entry=False,
                 )
+                registered_any = True
+        if registered_any:
+            self.logical_block_state_table._refresh_request_entry(request_id)
 
     def get_computed_blocks(self, request: Request) -> tuple[KVCacheBlocks, int]:
         """Get the computed (cached) blocks for the request.
@@ -809,6 +817,7 @@ class KVCacheManager:
             new_computed_block_list is not self.empty_kv_cache_blocks.blocks
             or num_external_computed_tokens > 0
         ):
+            request_summary_needs_refresh = False
             canonical_blocks_before_computed = len(
                 self._get_canonical_request_blocks(request.request_id)
             )
@@ -823,11 +832,13 @@ class KVCacheManager:
             canonical_blocks_after_computed = self._get_canonical_request_blocks(
                 request.request_id
             )
-            self._register_canonical_block_range(
+            request_summary_needs_refresh |= self._register_canonical_block_range(
                 request_id=request.request_id,
                 blocks=canonical_blocks_after_computed[canonical_blocks_before_computed:],
                 start_block_id_in_req=canonical_blocks_before_computed,
             )
+        else:
+            request_summary_needs_refresh = False
 
         new_blocks = self.coordinator.allocate_new_blocks(
             request.request_id,
@@ -847,11 +858,13 @@ class KVCacheManager:
             canonical_start_index = (
                 len(canonical_blocks_after_allocation) - len(canonical_new_blocks)
             )
-            self._register_canonical_block_range(
+            request_summary_needs_refresh |= self._register_canonical_block_range(
                 request_id=request.request_id,
                 blocks=canonical_new_blocks,
                 start_block_id_in_req=canonical_start_index,
             )
+        if request_summary_needs_refresh:
+            self.logical_block_state_table._refresh_request_entry(request.request_id)
 
         # P/D: delay caching blocks if we have to recv from
         # remote. Update state for locally cached blocks.

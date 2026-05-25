@@ -87,6 +87,7 @@ class ElasticPairEntry:
 class ElasticRequestEntry:
     request_id: str
     pair_ids: list[int] = field(default_factory=list)
+    base_pair_ids: list[int] = field(default_factory=list)
     num_native_full_pairs: int = 0
     num_elastic_full_pairs: int = 0
     num_base_pairs: int = 0
@@ -327,6 +328,7 @@ class LogicalBlockStateTable:
         request_entry.num_base_pairs = 0
         request_entry.num_absent_pairs = 0
         request_entry.num_inflight_pairs = 0
+        request_entry.base_pair_ids.clear()
         request_entry.demotable_pair_ids.clear()
 
         for pair_id in request_entry.pair_ids:
@@ -343,6 +345,7 @@ class LogicalBlockStateTable:
                 request_entry.num_elastic_full_pairs += 1
             elif pair.representation == ElasticBlockRepresentation.BASE:
                 request_entry.num_base_pairs += 1
+                request_entry.base_pair_ids.append(pair_id)
             elif pair.representation == ElasticBlockRepresentation.ABSENT:
                 request_entry.num_absent_pairs += 1
             if self._is_pair_demotable(pair):
@@ -444,7 +447,35 @@ class LogicalBlockStateTable:
         request_entry = self.requests.get(request_id)
         if request_entry is None:
             return ElasticRequestReadiness.UNAVAILABLE
-
+        num_pairs = len(request_entry.pair_ids)
+        if (
+            num_pairs > 0
+            and request_entry.num_base_pairs == 0
+            and request_entry.num_elastic_full_pairs == 0
+            and request_entry.num_absent_pairs == 0
+            and request_entry.num_inflight_pairs == 0
+            and request_entry.num_native_full_pairs == num_pairs
+        ):
+            return ElasticRequestReadiness.EXACT_READY
+        if (
+            num_pairs > 0
+            and request_entry.num_base_pairs == 0
+            and request_entry.num_elastic_full_pairs == 0
+            and request_entry.num_absent_pairs == 0
+            and request_entry.num_inflight_pairs == 0
+            and request_entry.num_native_full_pairs + 1 == num_pairs
+        ):
+            tail_pair = self.pairs_by_id.get(request_entry.pair_ids[-1])
+            if (
+                tail_pair is not None
+                and not self._pair_is_complete(tail_pair.pair_id)
+                and tail_pair.representation == ElasticBlockRepresentation.NATIVE_FULL
+                and (
+                    tail_pair.pair_gpu_block_id1 is not None
+                    or tail_pair.pair_gpu_block_id2 is not None
+                )
+            ):
+                return ElasticRequestReadiness.EXACT_READY
         has_base = False
         has_elastic_full = False
         for pair_id in request_entry.pair_ids:
@@ -500,25 +531,50 @@ class LogicalBlockStateTable:
 
         base_pair_ids_in_req: list[int] = []
         base_pair_block_ids: list[int] = []
-        for pair_id in request_entry.pair_ids:
-            pair = self.pairs_by_id.get(pair_id)
-            if pair is None or not self._pair_is_complete(pair_id):
-                continue
-            if pair.representation != ElasticBlockRepresentation.BASE:
-                continue
-            if not self._is_pair_within_historical_prefix(
-                pair,
-                block_size=block_size,
-                historical_computed_frontier=historical_computed_frontier,
-            ):
-                continue
-            if pair.pair_gpu_block_id1 is None:
-                raise ValueError(
-                    "BASE pair must expose pair_gpu_block_id1 for attention: "
-                    f"request_id={request_id} pair_id={pair_id}"
-                )
-            base_pair_ids_in_req.append(pair.pair_id_in_req)
-            base_pair_block_ids.append(pair.pair_gpu_block_id1)
+        candidate_pair_ids: list[int] | None = None
+        if (
+            request_entry.base_pair_ids
+            and len(request_entry.base_pair_ids) == request_entry.num_base_pairs
+        ):
+            candidate_pair_ids = request_entry.base_pair_ids
+        else:
+            candidate_pair_ids = None
+
+        def collect_from_pair_ids(pair_ids: list[int], *, require_base_cache: bool) -> bool:
+            for pair_id in pair_ids:
+                pair = self.pairs_by_id.get(pair_id)
+                if require_base_cache and (
+                    pair is None
+                    or not self._pair_is_complete(pair_id)
+                    or pair.representation != ElasticBlockRepresentation.BASE
+                ):
+                    return False
+                if pair is None or not self._pair_is_complete(pair_id):
+                    continue
+                if pair.representation != ElasticBlockRepresentation.BASE:
+                    continue
+                if not self._is_pair_within_historical_prefix(
+                    pair,
+                    block_size=block_size,
+                    historical_computed_frontier=historical_computed_frontier,
+                ):
+                    continue
+                if pair.pair_gpu_block_id1 is None:
+                    raise ValueError(
+                        "BASE pair must expose pair_gpu_block_id1 for attention: "
+                        f"request_id={request_id} pair_id={pair_id}"
+                    )
+                base_pair_ids_in_req.append(pair.pair_id_in_req)
+                base_pair_block_ids.append(pair.pair_gpu_block_id1)
+            return True
+
+        if candidate_pair_ids is not None:
+            if not collect_from_pair_ids(candidate_pair_ids, require_base_cache=True):
+                base_pair_ids_in_req.clear()
+                base_pair_block_ids.clear()
+                collect_from_pair_ids(request_entry.pair_ids, require_base_cache=False)
+        else:
+            collect_from_pair_ids(request_entry.pair_ids, require_base_cache=False)
 
         if not base_pair_ids_in_req:
             return None
@@ -872,6 +928,18 @@ class LogicalBlockStateTable:
                         pair_id_in_req=pair.pair_id_in_req,
                     )
                 ] == pair_id
+            expected_base_pair_ids = [
+                pair_id
+                for pair_id in request_entry.pair_ids
+                if (
+                    pair_id in self.pairs_by_id
+                    and self._pair_is_complete(pair_id)
+                    and self.pairs_by_id[pair_id].representation
+                    == ElasticBlockRepresentation.BASE
+                )
+            ]
+            assert request_entry.base_pair_ids == expected_base_pair_ids
+            assert len(request_entry.base_pair_ids) == request_entry.num_base_pairs
             recomputed_demotable_pair_ids = {
                 pair_id
                 for pair_id in request_entry.pair_ids
