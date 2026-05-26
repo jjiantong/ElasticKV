@@ -1956,16 +1956,51 @@ class GPUModelRunner(
                 elastic_base_prefix_pair_count_cpu[req_idx] = (
                     elastic_metadata.base_prefix_pair_count
                 )
+                dense_block_table: list[int] | None = None
+                pair_mode_table: list[int] | None = None
                 if elastic_metadata.layout_kind == LAYOUT_PREFIX_BASE_TAIL_FULL:
-                    dense_block_table, visible_base_pair_ids = (
-                        build_dense_block_table_for_prefix_base_request(
-                            native_block_table_row=block_table_cpu[req_idx].tolist(),
-                            num_logical_blocks=num_logical_blocks,
-                            elastic_metadata=elastic_metadata,
-                        )
+                    visible_prefix_pair_count = min(
+                        elastic_metadata.base_prefix_pair_count,
+                        num_pairs,
+                        len(elastic_metadata.base_pair_block_ids),
                     )
-                    has_base = bool(visible_base_pair_ids)
-                    pair_mode_table = None
+                    expected_visible_base_pair_ids = tuple(
+                        range(visible_prefix_pair_count)
+                    )
+                    if (
+                        visible_prefix_pair_count > 0
+                        and elastic_metadata.base_pair_ids_in_req[
+                            :visible_prefix_pair_count
+                        ]
+                        == expected_visible_base_pair_ids
+                    ):
+                        visible_base_pair_ids = expected_visible_base_pair_ids
+                        has_base = True
+                        override_len = min(
+                            num_logical_blocks, visible_prefix_pair_count * 2
+                        )
+                        repeated_base_block_ids = torch.repeat_interleave(
+                            block_table_cpu.new_tensor(
+                                elastic_metadata.base_pair_block_ids[
+                                    :visible_prefix_pair_count
+                                ]
+                            ),
+                            2,
+                        )
+                        block_table_cpu[req_idx, :override_len] = (
+                            repeated_base_block_ids[:override_len]
+                        )
+                    else:
+                        dense_block_table, visible_base_pair_ids = (
+                            build_dense_block_table_for_prefix_base_request(
+                                native_block_table_row=block_table_cpu[
+                                    req_idx
+                                ].tolist(),
+                                num_logical_blocks=num_logical_blocks,
+                                elastic_metadata=elastic_metadata,
+                            )
+                        )
+                        has_base = bool(visible_base_pair_ids)
                 else:
                     (
                         dense_block_table,
@@ -2074,9 +2109,10 @@ class GPUModelRunner(
                         split_is_tile_aligned = (split_token % 32) == 0
                 if prefix_tail_row_stats is not None and split_is_tile_aligned:
                     prefix_tail_seq_cpu[req_idx] = True
-                block_table_cpu[req_idx, :num_logical_blocks] = torch.tensor(
-                    dense_block_table, dtype=torch.int32, device="cpu"
-                )
+                if dense_block_table is not None:
+                    block_table_cpu[req_idx, :num_logical_blocks] = torch.tensor(
+                        dense_block_table, dtype=torch.int32, device="cpu"
+                    )
                 if pair_mode_table is not None:
                     if pair_mode_table_cpu is None:
                         pair_mode_table_cpu = torch.zeros(
