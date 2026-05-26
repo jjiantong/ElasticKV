@@ -100,11 +100,14 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.attention.elastic_metadata import (
     ElasticAttentionRequestMetadata,
+    LAYOUT_GENERAL_MIXED,
+    LAYOUT_NATIVE_ONLY,
+    LAYOUT_PREFIX_BASE_TAIL_FULL,
     PrefixTailExecRowStats,
     base_exec_debug_enabled,
-    compute_base_exec_debug_row_pattern_stats,
-    build_pair_mode_table_for_request,
+    build_dense_block_table_for_prefix_base_request,
     build_pair_mode_table_for_request_with_visible_base_pair_ids,
+    compute_base_exec_debug_row_pattern_stats,
     compute_prefix_tail_exec_candidate_stats,
     compute_base_exec_debug_row_stats,
     record_base_exec_debug_step,
@@ -1870,6 +1873,8 @@ class GPUModelRunner(
         elastic_block_table_gid_0: torch.Tensor | None = None
         pair_mode_table_gid_0: torch.Tensor | None = None
         has_base_seq_gid_0: torch.Tensor | None = None
+        elastic_layout_kind_gid_0: torch.Tensor | None = None
+        elastic_base_prefix_pair_count_gid_0: torch.Tensor | None = None
         prefix_tail_seq_gid_0: torch.Tensor | None = None
         batch_has_base = False
 
@@ -1903,13 +1908,18 @@ class GPUModelRunner(
             block_table_cpu[num_reqs:num_reqs_padded].fill_(-1)
             max_num_blocks = block_table_cpu.shape[1]
             max_num_pairs = (max_num_blocks + 1) // 2
-            pair_mode_table_cpu = torch.zeros(
-                (num_reqs_padded, max_num_pairs),
+            pair_mode_table_cpu: torch.Tensor | None = None
+            has_base_seq_cpu = torch.zeros(
+                (num_reqs_padded,), dtype=torch.bool, device="cpu"
+            )
+            elastic_layout_kind_cpu = torch.full(
+                (num_reqs_padded,),
+                LAYOUT_NATIVE_ONLY,
                 dtype=torch.int32,
                 device="cpu",
             )
-            has_base_seq_cpu = torch.zeros(
-                (num_reqs_padded,), dtype=torch.bool, device="cpu"
+            elastic_base_prefix_pair_count_cpu = torch.zeros(
+                (num_reqs_padded,), dtype=torch.int32, device="cpu"
             )
             prefix_tail_seq_cpu = torch.zeros(
                 (num_reqs_padded,), dtype=torch.bool, device="cpu"
@@ -1923,6 +1933,9 @@ class GPUModelRunner(
             prefix_tail_path_row_stats = []
             multi_tail_rows_fallback_this_step = 0
             all_base_rows_fallback_this_step = 0
+            prefix_tail_segmented_rows_this_step = 0
+            prefix_tail_segmented_tail_pairs_sum_this_step = 0
+            general_mixed_dense_rows_this_step = 0
 
             if should_record_base_exec_debug:
                 for req_idx, req_id in enumerate(scheduled_req_ids):
@@ -1939,20 +1952,39 @@ class GPUModelRunner(
                     int(self.seq_lens.cpu[req_idx].item()), kernel_block_size
                 )
                 num_pairs = (num_logical_blocks + 1) // 2
-                (
-                    dense_block_table,
-                    pair_mode_table,
-                    has_base,
-                    visible_base_pair_ids,
-                ) = build_pair_mode_table_for_request_with_visible_base_pair_ids(
+                elastic_layout_kind_cpu[req_idx] = elastic_metadata.layout_kind
+                elastic_base_prefix_pair_count_cpu[req_idx] = (
+                    elastic_metadata.base_prefix_pair_count
+                )
+                if elastic_metadata.layout_kind == LAYOUT_PREFIX_BASE_TAIL_FULL:
+                    dense_block_table, visible_base_pair_ids = (
+                        build_dense_block_table_for_prefix_base_request(
+                            native_block_table_row=block_table_cpu[req_idx].tolist(),
+                            num_logical_blocks=num_logical_blocks,
+                            elastic_metadata=elastic_metadata,
+                        )
+                    )
+                    has_base = bool(visible_base_pair_ids)
+                    pair_mode_table = None
+                else:
+                    (
+                        dense_block_table,
+                        pair_mode_table,
+                        has_base,
+                        visible_base_pair_ids,
+                    ) = build_pair_mode_table_for_request_with_visible_base_pair_ids(
                         native_block_table_row=block_table_cpu[req_idx].tolist(),
                         num_logical_blocks=num_logical_blocks,
                         elastic_metadata=elastic_metadata,
-                )
+                    )
                 if not has_base:
+                    elastic_layout_kind_cpu[req_idx] = LAYOUT_NATIVE_ONLY
+                    elastic_base_prefix_pair_count_cpu[req_idx] = 0
                     continue
                 batch_has_base = True
                 has_base_seq_cpu[req_idx] = True
+                if elastic_metadata.layout_kind == LAYOUT_GENERAL_MIXED:
+                    general_mixed_dense_rows_this_step += 1
                 if should_record_base_exec_debug:
                     row_stats = compute_base_exec_debug_row_stats(
                         num_logical_blocks=num_logical_blocks,
@@ -1990,6 +2022,11 @@ class GPUModelRunner(
                             ),
                         )
                     if prefix_tail_candidate_stats is not None:
+                        if prefix_tail_candidate_stats.num_full_pairs > 0:
+                            prefix_tail_segmented_rows_this_step += 1
+                            prefix_tail_segmented_tail_pairs_sum_this_step += (
+                                prefix_tail_candidate_stats.num_full_pairs
+                            )
                         if prefix_tail_candidate_stats.is_multi_tail:
                             multi_tail_rows_fallback_this_step += 1
                         if prefix_tail_candidate_stats.is_all_base:
@@ -2040,25 +2077,47 @@ class GPUModelRunner(
                 block_table_cpu[req_idx, :num_logical_blocks] = torch.tensor(
                     dense_block_table, dtype=torch.int32, device="cpu"
                 )
-                pair_mode_table_cpu[req_idx, :num_pairs] = torch.tensor(
-                    pair_mode_table, dtype=torch.int32, device="cpu"
-                )
+                if pair_mode_table is not None:
+                    if pair_mode_table_cpu is None:
+                        pair_mode_table_cpu = torch.zeros(
+                            (num_reqs_padded, max_num_pairs),
+                            dtype=torch.int32,
+                            device="cpu",
+                        )
+                    pair_mode_table_cpu[req_idx, :num_pairs] = torch.tensor(
+                        pair_mode_table, dtype=torch.int32, device="cpu"
+                    )
 
             if batch_has_base:
                 elastic_block_table_gid_0 = block_table_cpu.to(
                     self.device, non_blocking=True
                 )
-                pair_mode_table_gid_0 = pair_mode_table_cpu.to(
-                    self.device, non_blocking=True
-                )
+                if pair_mode_table_cpu is not None:
+                    pair_mode_table_gid_0 = pair_mode_table_cpu.to(
+                        self.device, non_blocking=True
+                    )
                 has_base_seq_gid_0 = has_base_seq_cpu.to(
                     self.device, non_blocking=True
+                )
+                elastic_layout_kind_gid_0 = elastic_layout_kind_cpu.to(
+                    self.device, non_blocking=True
+                )
+                elastic_base_prefix_pair_count_gid_0 = (
+                    elastic_base_prefix_pair_count_cpu.to(
+                        self.device, non_blocking=True
+                    )
                 )
                 prefix_tail_seq_gid_0 = prefix_tail_seq_cpu.to(
                     self.device, non_blocking=True
                 )
 
         if should_record_base_exec_debug and base_reqs:
+            pair_mode_table_built_batches = (
+                1 if batch_has_base and pair_mode_table_cpu is not None else 0
+            )
+            pair_mode_table_skipped_batches = (
+                1 if batch_has_base and pair_mode_table_cpu is None else 0
+            )
             record_base_exec_debug_step(
                 active_rows=active_rows_this_step,
                 base_row_stats=base_row_stats,
@@ -2073,6 +2132,13 @@ class GPUModelRunner(
                 multi_tail_rows_fallback=multi_tail_rows_fallback_this_step,
                 all_base_rows_fallback=all_base_rows_fallback_this_step,
                 single_tail_path_row_stats=prefix_tail_path_row_stats,
+                prefix_tail_segmented_rows=prefix_tail_segmented_rows_this_step,
+                prefix_tail_segmented_tail_pairs_sum=(
+                    prefix_tail_segmented_tail_pairs_sum_this_step
+                ),
+                general_mixed_dense_rows=general_mixed_dense_rows_this_step,
+                pair_mode_table_built_batches=pair_mode_table_built_batches,
+                pair_mode_table_skipped_batches=pair_mode_table_skipped_batches,
             )
 
         if self.model_config.enable_return_routed_experts:
@@ -2094,6 +2160,8 @@ class GPUModelRunner(
             elastic_block_table_tensor=elastic_block_table_gid_0,
             pair_mode_table=pair_mode_table_gid_0,
             has_base_seq=has_base_seq_gid_0,
+            elastic_layout_kind=elastic_layout_kind_gid_0,
+            elastic_base_prefix_pair_count=elastic_base_prefix_pair_count_gid_0,
             prefix_tail_seq=prefix_tail_seq_gid_0,
             batch_has_base=batch_has_base,
             causal=True,

@@ -11,7 +11,12 @@ import torch
 
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
-from vllm.v1.attention.elastic_metadata import BASE
+from vllm.v1.attention.elastic_metadata import (
+    BASE,
+    LAYOUT_GENERAL_MIXED,
+    LAYOUT_NATIVE_ONLY,
+    LAYOUT_PREFIX_BASE_TAIL_FULL,
+)
 from vllm.triton_utils import tl, triton
 
 logger = init_logger(__name__)
@@ -66,6 +71,8 @@ def kernel_unified_attention_2d(
     block_tables_ptr,  # [num_seqs, max_num_blocks_per_seq]
     pair_mode_table_ptr,  # [num_seqs, max_num_pairs_per_seq]
     has_base_seq_ptr,  # [num_seqs]
+    layout_kind_ptr,  # [num_seqs]
+    base_prefix_pair_count_ptr,  # [num_seqs]
     prefix_tail_seq_ptr,  # [num_seqs]
     seq_lens_ptr,  # [num_seqs]
     alibi_slopes_ptr,  # [num_query_heads]
@@ -113,6 +120,9 @@ def kernel_unified_attention_2d(
     BLOCK_M: tl.constexpr,  # int
     num_kv_heads: tl.constexpr,  # int
     BASE_MODE: tl.constexpr,  # int
+    LAYOUT_NATIVE_ONLY_MODE: tl.constexpr,  # int
+    LAYOUT_PREFIX_BASE_TAIL_FULL_MODE: tl.constexpr,  # int
+    LAYOUT_GENERAL_MIXED_MODE: tl.constexpr,  # int
     USE_FP8: tl.constexpr,  # bool
     FP8_MIN: tl.constexpr = float8_info.min,
     FP8_MAX: tl.constexpr = float8_info.max,
@@ -163,6 +173,10 @@ def kernel_unified_attention_2d(
     block_table_offset = seq_idx * block_table_stride
     pair_mode_offset = seq_idx * pair_mode_table_stride
     seq_has_base = tl.load(has_base_seq_ptr + seq_idx).to(tl.int1)
+    seq_layout_kind = tl.load(layout_kind_ptr + seq_idx).to(tl.int32)
+    seq_base_prefix_pair_count = tl.load(
+        base_prefix_pair_count_ptr + seq_idx
+    ).to(tl.int32)
 
     if not USE_SINKS:
         M = tl.full([BLOCK_M], float("-inf"), dtype=tl.float32)
@@ -708,11 +722,19 @@ def kernel_unified_attention_2d(
                             + block_table_offset
                             + logical_block_idx_scalar
                         ).to(tl.int64)
-                        pair_mode_scalar = tl.load(
-                            pair_mode_table_ptr
-                            + pair_mode_offset
-                            + (logical_block_idx_scalar >> 1)
-                        ).to(tl.int32)
+                        pair_idx_scalar = logical_block_idx_scalar >> 1
+                        if seq_layout_kind == LAYOUT_PREFIX_BASE_TAIL_FULL_MODE:
+                            pair_mode_scalar = tl.where(
+                                pair_idx_scalar < seq_base_prefix_pair_count,
+                                BASE_MODE,
+                                LAYOUT_NATIVE_ONLY_MODE,
+                            )
+                        else:
+                            pair_mode_scalar = tl.load(
+                                pair_mode_table_ptr
+                                + pair_mode_offset
+                                + pair_idx_scalar
+                            ).to(tl.int32)
                         physical_block_idx = tl.full(
                             [TILE_SIZE], physical_block_idx_scalar, tl.int64
                         )
@@ -725,13 +747,21 @@ def kernel_unified_attention_2d(
                         physical_block_idx = tl.load(
                             block_tables_ptr + block_table_offset + logical_block_idx
                         ).to(tl.int64)
-                        pair_mode = tl.load(
-                            pair_mode_table_ptr
-                            + pair_mode_offset
-                            + (logical_block_idx >> 1),
-                            mask=tile_mask,
-                            other=0,
-                        ).to(tl.int32)
+                        pair_idx = logical_block_idx >> 1
+                        if seq_layout_kind == LAYOUT_PREFIX_BASE_TAIL_FULL_MODE:
+                            pair_mode = tl.where(
+                                pair_idx < seq_base_prefix_pair_count,
+                                BASE_MODE,
+                                LAYOUT_NATIVE_ONLY_MODE,
+                            ).to(tl.int32)
+                        else:
+                            pair_mode = tl.load(
+                                pair_mode_table_ptr
+                                + pair_mode_offset
+                                + pair_idx,
+                                mask=tile_mask,
+                                other=0,
+                            ).to(tl.int32)
                         base_slot = (logical_block_idx & 1).to(tl.int64)
 
                     v_offset = (
@@ -935,6 +965,8 @@ def kernel_unified_attention_3d(
     block_tables_ptr,  # [num_seqs, max_num_blocks_per_seq]
     pair_mode_table_ptr,  # [num_seqs, max_num_pairs_per_seq]
     has_base_seq_ptr,  # [num_seqs]
+    layout_kind_ptr,  # [num_seqs]
+    base_prefix_pair_count_ptr,  # [num_seqs]
     prefix_tail_seq_ptr,  # [num_seqs]
     seq_lens_ptr,  # [num_seqs]
     alibi_slopes_ptr,  # [num_query_heads]
@@ -976,6 +1008,9 @@ def kernel_unified_attention_3d(
     BLOCK_M: tl.constexpr,  # int
     num_kv_heads: tl.constexpr,  # int
     BASE_MODE: tl.constexpr,  # int
+    LAYOUT_NATIVE_ONLY_MODE: tl.constexpr,  # int
+    LAYOUT_PREFIX_BASE_TAIL_FULL_MODE: tl.constexpr,  # int
+    LAYOUT_GENERAL_MIXED_MODE: tl.constexpr,  # int
     NUM_SEGMENTS_PER_SEQ: tl.constexpr,  # int
     USE_MM_PREFIX: tl.constexpr,  # bool
     MAX_MM_RANGES: tl.constexpr,  # int
@@ -1038,6 +1073,10 @@ def kernel_unified_attention_3d(
     block_table_offset = seq_idx * block_table_stride
     pair_mode_offset = seq_idx * pair_mode_table_stride
     seq_has_base = tl.load(has_base_seq_ptr + seq_idx).to(tl.int1)
+    seq_layout_kind = tl.load(layout_kind_ptr + seq_idx).to(tl.int32)
+    seq_base_prefix_pair_count = tl.load(
+        base_prefix_pair_count_ptr + seq_idx
+    ).to(tl.int32)
 
     if USE_SINKS:
         if segm_idx == 0:
@@ -1563,11 +1602,19 @@ def kernel_unified_attention_3d(
                     physical_block_idx_scalar = tl.load(
                         block_tables_ptr + block_table_offset + logical_block_idx_scalar
                     ).to(tl.int64)
-                    pair_mode_scalar = tl.load(
-                        pair_mode_table_ptr
-                        + pair_mode_offset
-                        + (logical_block_idx_scalar >> 1)
-                    ).to(tl.int32)
+                    pair_idx_scalar = logical_block_idx_scalar >> 1
+                    if seq_layout_kind == LAYOUT_PREFIX_BASE_TAIL_FULL_MODE:
+                        pair_mode_scalar = tl.where(
+                            pair_idx_scalar < seq_base_prefix_pair_count,
+                            BASE_MODE,
+                            LAYOUT_NATIVE_ONLY_MODE,
+                        )
+                    else:
+                        pair_mode_scalar = tl.load(
+                            pair_mode_table_ptr
+                            + pair_mode_offset
+                            + pair_idx_scalar
+                        ).to(tl.int32)
                     physical_block_idx = tl.full(
                         [TILE_SIZE], physical_block_idx_scalar, tl.int64
                     )
@@ -1580,13 +1627,21 @@ def kernel_unified_attention_3d(
                     physical_block_idx = tl.load(
                         block_tables_ptr + block_table_offset + logical_block_idx
                     ).to(tl.int64)
-                    pair_mode = tl.load(
-                        pair_mode_table_ptr
-                        + pair_mode_offset
-                        + (logical_block_idx >> 1),
-                        mask=tile_mask,
-                        other=0,
-                    ).to(tl.int32)
+                    pair_idx = logical_block_idx >> 1
+                    if seq_layout_kind == LAYOUT_PREFIX_BASE_TAIL_FULL_MODE:
+                        pair_mode = tl.where(
+                            pair_idx < seq_base_prefix_pair_count,
+                            BASE_MODE,
+                            LAYOUT_NATIVE_ONLY_MODE,
+                        ).to(tl.int32)
+                    else:
+                        pair_mode = tl.load(
+                            pair_mode_table_ptr
+                            + pair_mode_offset
+                            + pair_idx,
+                            mask=tile_mask,
+                            other=0,
+                        ).to(tl.int32)
                     base_slot = (logical_block_idx & 1).to(tl.int64)
 
                 v_offset = (
@@ -1911,6 +1966,8 @@ def elastic_unified_attention(
     block_table,
     pair_mode_table,
     has_base_seq,
+    elastic_layout_kind,
+    elastic_base_prefix_pair_count,
     prefix_tail_seq,
     softcap,
     q_descale,
@@ -1932,8 +1989,9 @@ def elastic_unified_attention(
 ):
     assert causal, "Only causal attention is supported"
     assert q_descale is None, "Q scales not supported"
-    assert pair_mode_table is not None
     assert has_base_seq is not None
+    assert elastic_layout_kind is not None
+    assert elastic_base_prefix_pair_count is not None
     assert prefix_tail_seq is not None
     if k.dtype not in (torch.float16, torch.bfloat16):
         raise NotImplementedError(
@@ -1965,6 +2023,11 @@ def elastic_unified_attention(
     head_size = q.shape[2]
     k_bytes = k.view(torch.uint8).reshape(k.shape[0], -1)
     v_bytes = v.view(torch.uint8).reshape(v.shape[0], -1)
+
+    if pair_mode_table is None:
+        pair_mode_table = torch.zeros(
+            (1, 1), dtype=torch.int32, device=block_table.device
+        )
 
     BLOCK_M = (
         16 if num_queries_per_kv <= 16 else triton.next_power_of_2(num_queries_per_kv)
@@ -2027,6 +2090,8 @@ def elastic_unified_attention(
             block_tables_ptr=block_table,
             pair_mode_table_ptr=pair_mode_table,
             has_base_seq_ptr=has_base_seq,
+            layout_kind_ptr=elastic_layout_kind,
+            base_prefix_pair_count_ptr=elastic_base_prefix_pair_count,
             prefix_tail_seq_ptr=prefix_tail_seq,
             seq_lens_ptr=seqused_k,
             alibi_slopes_ptr=alibi_slopes,
@@ -2074,6 +2139,9 @@ def elastic_unified_attention(
             BLOCK_M=BLOCK_M,
             num_kv_heads=num_kv_heads,
             BASE_MODE=BASE,
+            LAYOUT_NATIVE_ONLY_MODE=LAYOUT_NATIVE_ONLY,
+            LAYOUT_PREFIX_BASE_TAIL_FULL_MODE=LAYOUT_PREFIX_BASE_TAIL_FULL,
+            LAYOUT_GENERAL_MIXED_MODE=LAYOUT_GENERAL_MIXED,
             USE_FP8=output_scale is not None,
         )
     else:
@@ -2092,6 +2160,8 @@ def elastic_unified_attention(
             block_tables_ptr=block_table,
             pair_mode_table_ptr=pair_mode_table,
             has_base_seq_ptr=has_base_seq,
+            layout_kind_ptr=elastic_layout_kind,
+            base_prefix_pair_count_ptr=elastic_base_prefix_pair_count,
             prefix_tail_seq_ptr=prefix_tail_seq,
             seq_lens_ptr=seqused_k,
             alibi_slopes_ptr=alibi_slopes,
@@ -2136,6 +2206,9 @@ def elastic_unified_attention(
             BLOCK_M=BLOCK_M,
             num_kv_heads=num_kv_heads,
             BASE_MODE=BASE,
+            LAYOUT_NATIVE_ONLY_MODE=LAYOUT_NATIVE_ONLY,
+            LAYOUT_PREFIX_BASE_TAIL_FULL_MODE=LAYOUT_PREFIX_BASE_TAIL_FULL,
+            LAYOUT_GENERAL_MIXED_MODE=LAYOUT_GENERAL_MIXED,
             NUM_SEGMENTS_PER_SEQ=num_par_softmax_segments,
         )
         reduce_segments[(q.shape[0], num_query_heads)](

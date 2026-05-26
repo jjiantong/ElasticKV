@@ -225,6 +225,16 @@ def _make_metadata_with_slice(
         if attn_metadata.has_base_seq is not None
         else None
     )
+    elastic_layout_kind = (
+        attn_metadata.elastic_layout_kind[request_slice]
+        if attn_metadata.elastic_layout_kind is not None
+        else None
+    )
+    elastic_base_prefix_pair_count = (
+        attn_metadata.elastic_base_prefix_pair_count[request_slice]
+        if attn_metadata.elastic_base_prefix_pair_count is not None
+        else None
+    )
     prefix_tail_seq = (
         attn_metadata.prefix_tail_seq[request_slice]
         if attn_metadata.prefix_tail_seq is not None
@@ -244,6 +254,8 @@ def _make_metadata_with_slice(
         elastic_block_table_tensor=elastic_block_table_tensor,
         pair_mode_table=pair_mode_table,
         has_base_seq=has_base_seq,
+        elastic_layout_kind=elastic_layout_kind,
+        elastic_base_prefix_pair_count=elastic_base_prefix_pair_count,
         prefix_tail_seq=prefix_tail_seq,
         batch_has_base=attn_metadata.batch_has_base,
         _seq_lens_cpu=seq_lens_cpu,

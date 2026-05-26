@@ -243,6 +243,12 @@ def _make_metadata(
     has_base_seq = (
         torch.tensor([True, False], dtype=torch.bool) if batch_has_base else None
     )
+    elastic_layout_kind = (
+        torch.tensor([1, 0], dtype=torch.int32) if batch_has_base else None
+    )
+    elastic_base_prefix_pair_count = (
+        torch.tensor([1, 0], dtype=torch.int32) if batch_has_base else None
+    )
     prefix_tail_seq = (
         torch.tensor([True, False], dtype=torch.bool) if batch_has_base else None
     )
@@ -258,6 +264,8 @@ def _make_metadata(
         slot_mapping=torch.tensor([0, 4], dtype=torch.int64),
         pair_mode_table=pair_mode_table,
         has_base_seq=has_base_seq,
+        elastic_layout_kind=elastic_layout_kind,
+        elastic_base_prefix_pair_count=elastic_base_prefix_pair_count,
         prefix_tail_seq=prefix_tail_seq,
         batch_has_base=batch_has_base,
         seq_threshold_3D=8,
@@ -697,7 +705,8 @@ def test_kernel_source_has_no_base_dense_or_full_exception_residual_paths():
     assert "base_only" not in source
     assert "base_slot_table" not in source
     assert "prefix_tail_seq_ptr" in source
-    assert "base_prefix_pair_count_ptr" not in source
+    assert "base_prefix_pair_count_ptr" in source
+    assert "layout_kind_ptr" in source
 
 
 def test_kernel_source_has_no_break_or_continue_in_triton_kernels():
@@ -722,7 +731,8 @@ def test_gpu_model_runner_keeps_pair_mode_metadata_without_base_dense_fields():
     assert "full_exception_count" not in source
     assert "full_exception_pair_ids" not in source
     assert "prefix_tail_seq_cpu" in source
-    assert "base_prefix_pair_count" not in source
+    assert "elastic_base_prefix_pair_count_cpu" in source
+    assert "elastic_layout_kind_cpu" in source
 
 
 def test_base_exec_debug_disabled_by_default(monkeypatch):
@@ -1209,6 +1219,12 @@ def test_elastic_triton_kernel_mixed_native_base_matches_reference():
         block_table=block_table,
         pair_mode_table=pair_mode_table,
         has_base_seq=has_base_seq,
+        elastic_layout_kind=torch.tensor(
+            [2] + [0] * (batch - 1), device=device, dtype=torch.int32
+        ),
+        elastic_base_prefix_pair_count=torch.zeros(
+            batch, device=device, dtype=torch.int32
+        ),
         prefix_tail_seq=torch.zeros_like(has_base_seq),
         softcap=0.0,
         q_descale=None,
@@ -1331,6 +1347,12 @@ def test_elastic_triton_kernel_native_majority_mixed_2d_matches_reference():
         block_table=block_table,
         pair_mode_table=pair_mode_table,
         has_base_seq=has_base_seq,
+        elastic_layout_kind=torch.tensor(
+            [2] + [0] * (batch - 1), device=device, dtype=torch.int32
+        ),
+        elastic_base_prefix_pair_count=torch.zeros(
+            batch, device=device, dtype=torch.int32
+        ),
         prefix_tail_seq=torch.zeros_like(has_base_seq),
         softcap=0.0,
         q_descale=None,
@@ -1433,6 +1455,12 @@ def test_elastic_triton_kernel_mixed_native_base_matches_reference_3d():
         block_table=block_table,
         pair_mode_table=pair_mode_table,
         has_base_seq=has_base_seq,
+        elastic_layout_kind=torch.tensor(
+            [2] + [0] * (batch - 1), device=device, dtype=torch.int32
+        ),
+        elastic_base_prefix_pair_count=torch.zeros(
+            batch, device=device, dtype=torch.int32
+        ),
         prefix_tail_seq=torch.zeros_like(has_base_seq),
         softcap=0.0,
         q_descale=None,
@@ -1530,6 +1558,12 @@ def test_elastic_triton_kernel_non_decode_base_matches_reference():
         block_table=block_table,
         pair_mode_table=pair_mode_table,
         has_base_seq=has_base_seq,
+        elastic_layout_kind=torch.tensor(
+            [2] + [0] * (batch - 1), device=device, dtype=torch.int32
+        ),
+        elastic_base_prefix_pair_count=torch.zeros(
+            batch, device=device, dtype=torch.int32
+        ),
         prefix_tail_seq=torch.zeros_like(has_base_seq),
         softcap=0.0,
         q_descale=None,

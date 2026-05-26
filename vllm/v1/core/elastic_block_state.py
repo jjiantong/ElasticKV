@@ -6,12 +6,29 @@ from dataclasses import dataclass, field
 from enum import Enum
 
 try:
-    from vllm.v1.attention.elastic_metadata import ElasticAttentionRequestMetadata
+    from vllm.v1.attention.elastic_metadata import (
+        ElasticAttentionRequestMetadata,
+        classify_base_pair_layout,
+    )
 except ModuleNotFoundError:
     @dataclass(frozen=True)
     class ElasticAttentionRequestMetadata:
         base_pair_ids_in_req: tuple[int, ...]
         base_pair_block_ids: tuple[int, ...]
+        layout_kind: int = 2
+        base_prefix_pair_count: int = 0
+
+    def classify_base_pair_layout(
+        base_pair_ids_in_req: tuple[int, ...],
+    ) -> tuple[int, int]:
+        if not base_pair_ids_in_req:
+            return 0, 0
+        expected_pair_id = 0
+        for pair_id in base_pair_ids_in_req:
+            if pair_id != expected_pair_id:
+                return 2, 0
+            expected_pair_id += 1
+        return 1, expected_pair_id
 
 
 class ElasticBlockRepresentation(str, Enum):
@@ -501,9 +518,14 @@ class LogicalBlockStateTable:
 
         if not base_pair_ids_in_req:
             return None
+        layout_kind, base_prefix_pair_count = classify_base_pair_layout(
+            base_pair_ids_in_req
+        )
         return ElasticAttentionRequestMetadata(
             base_pair_ids_in_req=tuple(base_pair_ids_in_req),
             base_pair_block_ids=tuple(base_pair_block_ids),
+            layout_kind=layout_kind,
+            base_prefix_pair_count=base_prefix_pair_count,
         )
 
     def get_request_records(self, request_id: str) -> list[LogicalBlockRecord]:

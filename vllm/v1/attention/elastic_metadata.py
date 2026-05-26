@@ -10,6 +10,10 @@ logger = init_logger(__name__)
 NATIVE_FULL = 0
 BASE = 1
 
+LAYOUT_NATIVE_ONLY = 0
+LAYOUT_PREFIX_BASE_TAIL_FULL = 1
+LAYOUT_GENERAL_MIXED = 2
+
 
 def _env_flag(name: str, default: bool = False) -> bool:
     value = os.getenv(name)
@@ -77,6 +81,11 @@ class PrefixTailExecCumulativeStats:
     single_tail_split_not_aligned_rows: int = 0
     multi_tail_rows_fallback: int = 0
     all_base_rows_fallback: int = 0
+    prefix_tail_segmented_rows: int = 0
+    prefix_tail_segmented_tail_pairs_sum: int = 0
+    general_mixed_dense_rows: int = 0
+    pair_mode_table_built_batches: int = 0
+    pair_mode_table_skipped_batches: int = 0
 
 
 _prefix_tail_exec_cumulative_stats = PrefixTailExecCumulativeStats()
@@ -477,6 +486,11 @@ def record_prefix_tail_exec_step(
     multi_tail_rows_fallback: int,
     all_base_rows_fallback: int,
     single_tail_path_row_stats: Sequence[PrefixTailExecRowStats],
+    prefix_tail_segmented_rows: int = 0,
+    prefix_tail_segmented_tail_pairs_sum: int = 0,
+    general_mixed_dense_rows: int = 0,
+    pair_mode_table_built_batches: int = 0,
+    pair_mode_table_skipped_batches: int = 0,
 ) -> None:
     if not _BASE_EXEC_DEBUG_ENABLED:
         return
@@ -491,6 +505,13 @@ def record_prefix_tail_exec_step(
     )
     stats.multi_tail_rows_fallback += multi_tail_rows_fallback
     stats.all_base_rows_fallback += all_base_rows_fallback
+    stats.prefix_tail_segmented_rows += prefix_tail_segmented_rows
+    stats.prefix_tail_segmented_tail_pairs_sum += (
+        prefix_tail_segmented_tail_pairs_sum
+    )
+    stats.general_mixed_dense_rows += general_mixed_dense_rows
+    stats.pair_mode_table_built_batches += pair_mode_table_built_batches
+    stats.pair_mode_table_skipped_batches += pair_mode_table_skipped_batches
 
     for row_stats in single_tail_path_row_stats:
         num_visible_pairs = row_stats.num_visible_pairs
@@ -507,6 +528,11 @@ def format_prefix_tail_exec_summary() -> str | None:
         return None
 
     stats = _prefix_tail_exec_cumulative_stats
+    prefix_tail_segmented_tail_run_len_mean = (
+        stats.prefix_tail_segmented_tail_pairs_sum / stats.prefix_tail_segmented_rows
+        if stats.prefix_tail_segmented_rows > 0
+        else 0.0
+    )
     return (
         "[ElasticKV][PrefixTailExecSummary] "
         "single_tail_candidate_rows=%d "
@@ -516,7 +542,13 @@ def format_prefix_tail_exec_summary() -> str | None:
         "single_tail_full_pairs_sum=%d "
         "single_tail_split_not_aligned_rows=%d "
         "multi_tail_rows_fallback=%d "
-        "all_base_rows_fallback=%d"
+        "all_base_rows_fallback=%d "
+        "prefix_tail_segmented_rows=%d "
+        "prefix_tail_segmented_tail_pairs_sum=%d "
+        "prefix_tail_segmented_tail_run_len_mean=%.6f "
+        "general_mixed_dense_rows=%d "
+        "pair_mode_table_built_batches=%d "
+        "pair_mode_table_skipped_batches=%d"
     ) % (
         stats.single_tail_candidate_rows,
         stats.single_tail_path_rows,
@@ -526,6 +558,12 @@ def format_prefix_tail_exec_summary() -> str | None:
         stats.single_tail_split_not_aligned_rows,
         stats.multi_tail_rows_fallback,
         stats.all_base_rows_fallback,
+        stats.prefix_tail_segmented_rows,
+        stats.prefix_tail_segmented_tail_pairs_sum,
+        prefix_tail_segmented_tail_run_len_mean,
+        stats.general_mixed_dense_rows,
+        stats.pair_mode_table_built_batches,
+        stats.pair_mode_table_skipped_batches,
     )
 
 
@@ -552,6 +590,8 @@ class ElasticAttentionRequestMetadata:
 
     base_pair_ids_in_req: tuple[int, ...]
     base_pair_block_ids: tuple[int, ...]
+    layout_kind: int = LAYOUT_GENERAL_MIXED
+    base_prefix_pair_count: int = 0
 
     def __post_init__(self) -> None:
         if len(self.base_pair_ids_in_req) != len(self.base_pair_block_ids):
@@ -559,10 +599,63 @@ class ElasticAttentionRequestMetadata:
                 "base_pair_ids_in_req and base_pair_block_ids must have matching "
                 "lengths"
             )
+        if self.layout_kind not in (
+            LAYOUT_NATIVE_ONLY,
+            LAYOUT_PREFIX_BASE_TAIL_FULL,
+            LAYOUT_GENERAL_MIXED,
+        ):
+            raise ValueError(f"Unsupported layout_kind: {self.layout_kind}")
+        if self.base_prefix_pair_count < 0:
+            raise ValueError("base_prefix_pair_count must be non-negative")
 
     @property
     def has_base(self) -> bool:
         return bool(self.base_pair_ids_in_req)
+
+
+def classify_base_pair_layout(
+    base_pair_ids_in_req: Sequence[int],
+) -> tuple[int, int]:
+    if not base_pair_ids_in_req:
+        return LAYOUT_NATIVE_ONLY, 0
+
+    expected_pair_id = 0
+    for pair_id in base_pair_ids_in_req:
+        if pair_id != expected_pair_id:
+            return LAYOUT_GENERAL_MIXED, 0
+        expected_pair_id += 1
+    return LAYOUT_PREFIX_BASE_TAIL_FULL, expected_pair_id
+
+
+def build_dense_block_table_for_prefix_base_request(
+    native_block_table_row: Sequence[int],
+    num_logical_blocks: int,
+    elastic_metadata: ElasticAttentionRequestMetadata | None,
+) -> tuple[list[int], tuple[int, ...]]:
+    dense_block_table = list(native_block_table_row[:num_logical_blocks])
+    visible_base_pair_ids: list[int] = []
+
+    if elastic_metadata is None or not elastic_metadata.has_base:
+        return dense_block_table, ()
+
+    num_pairs = (num_logical_blocks + 1) // 2
+    for pair_id_in_req, pair_gpu_block_id1 in zip(
+        elastic_metadata.base_pair_ids_in_req,
+        elastic_metadata.base_pair_block_ids,
+    ):
+        if pair_id_in_req >= num_pairs:
+            continue
+        logical_block_a = pair_id_in_req * 2
+        if logical_block_a >= num_logical_blocks:
+            continue
+        dense_block_table[logical_block_a] = pair_gpu_block_id1
+        visible_base_pair_ids.append(pair_id_in_req)
+
+        logical_block_b = logical_block_a + 1
+        if logical_block_b < num_logical_blocks:
+            dense_block_table[logical_block_b] = pair_gpu_block_id1
+
+    return dense_block_table, tuple(visible_base_pair_ids)
 
 
 def build_pair_mode_table_for_request(

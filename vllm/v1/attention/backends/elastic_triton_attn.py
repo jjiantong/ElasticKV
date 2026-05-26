@@ -124,6 +124,8 @@ class ElasticTritonAttentionMetadata:
     slot_mapping: torch.Tensor
     pair_mode_table: torch.Tensor | None
     has_base_seq: torch.Tensor | None
+    elastic_layout_kind: torch.Tensor | None
+    elastic_base_prefix_pair_count: torch.Tensor | None
     prefix_tail_seq: torch.Tensor | None
     batch_has_base: bool
 
@@ -287,6 +289,10 @@ class ElasticTritonAttentionMetadataBuilder(
         slot_mapping = common_attn_metadata.slot_mapping
         pair_mode_table = common_attn_metadata.pair_mode_table
         has_base_seq = common_attn_metadata.has_base_seq
+        elastic_layout_kind = common_attn_metadata.elastic_layout_kind
+        elastic_base_prefix_pair_count = (
+            common_attn_metadata.elastic_base_prefix_pair_count
+        )
         prefix_tail_seq = common_attn_metadata.prefix_tail_seq
         batch_has_base = common_attn_metadata.batch_has_base
 
@@ -318,6 +324,8 @@ class ElasticTritonAttentionMetadataBuilder(
             slot_mapping=slot_mapping,
             pair_mode_table=pair_mode_table,
             has_base_seq=has_base_seq,
+            elastic_layout_kind=elastic_layout_kind,
+            elastic_base_prefix_pair_count=elastic_base_prefix_pair_count,
             prefix_tail_seq=prefix_tail_seq,
             batch_has_base=batch_has_base,
             use_cascade=use_cascade,
@@ -583,6 +591,8 @@ class ElasticTritonAttentionImpl(AttentionImpl):
         block_table = attn_metadata.block_table
         pair_mode_table = attn_metadata.pair_mode_table
         has_base_seq = attn_metadata.has_base_seq
+        elastic_layout_kind = attn_metadata.elastic_layout_kind
+        elastic_base_prefix_pair_count = attn_metadata.elastic_base_prefix_pair_count
         prefix_tail_seq = attn_metadata.prefix_tail_seq
 
         seq_threshold_3D = attn_metadata.seq_threshold_3D
@@ -646,15 +656,16 @@ class ElasticTritonAttentionImpl(AttentionImpl):
                 "KV cache."
             )
         if (
-            pair_mode_table is None
-            or has_base_seq is None
+            has_base_seq is None
+            or elastic_layout_kind is None
+            or elastic_base_prefix_pair_count is None
         ):
             if max_seqlen_q != 1:
                 _bump_debug_counter("base_ready_non_decode_backend_violations")
             _bump_debug_counter("elastic_triton_fallback_failures")
             raise ValueError(
                 "ELASTIC_TRITON_ATTN base-ready path requires "
-                "pair_mode_table/has_base_seq metadata."
+                "has_base_seq/layout_kind/base_prefix_pair_count metadata."
             )
 
         if max_seqlen_q != 1:
@@ -703,6 +714,8 @@ class ElasticTritonAttentionImpl(AttentionImpl):
                 block_table=block_table,
                 pair_mode_table=pair_mode_table,
                 has_base_seq=has_base_seq,
+                elastic_layout_kind=elastic_layout_kind,
+                elastic_base_prefix_pair_count=elastic_base_prefix_pair_count,
                 prefix_tail_seq=prefix_tail_seq,
                 softcap=self.logits_soft_cap,
                 q_descale=None,  # Not supported
