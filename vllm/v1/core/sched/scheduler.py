@@ -441,24 +441,6 @@ class Scheduler(SchedulerInterface):
     ) -> None:
         self._hotpath_native_full_demoter = callback
 
-    def _get_request_base_pair_ids(self, request_id: str) -> list[int]:
-        request_entry = self.kv_cache_manager.logical_block_state_table.get_request_entry(
-            request_id
-        )
-        if request_entry is None:
-            return []
-        pair_ids: list[int] = []
-        for pair_id in request_entry.pair_ids:
-            pair = self.kv_cache_manager.logical_block_state_table.get_pair_by_id(pair_id)
-            if pair is None:
-                continue
-            if (
-                self.kv_cache_manager.logical_block_state_table._pair_is_complete(pair_id)
-                and pair.representation.name == "BASE"
-            ):
-                pair_ids.append(pair_id)
-        return pair_ids
-
     def _get_shortage_estimator_safe_upper_bound(self) -> int:
         tokens_upper_bound = (
             (self.max_num_scheduled_tokens + self.block_size - 1) // self.block_size
@@ -1156,13 +1138,7 @@ class Scheduler(SchedulerInterface):
                     is not None
                 )
             else:
-                if (
-                    request_entry.base_pair_ids
-                    and len(request_entry.base_pair_ids) == request_entry.num_base_pairs
-                ):
-                    pair_id_iter = reversed(request_entry.base_pair_ids)
-                else:
-                    pair_id_iter = reversed(request_entry.pair_ids)
+                pair_id_iter = reversed(request_entry.pair_ids)
 
             for pair_id in pair_id_iter:
                 if emitted >= restore_budget_pairs:
