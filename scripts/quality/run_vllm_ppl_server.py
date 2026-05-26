@@ -171,9 +171,15 @@ async def main_async(args):
                 )
 
         tasks = [asyncio.create_task(wrapped(item)) for item in items]
-
-        for coro in tqdm(asyncio.as_completed(tasks), total=len(tasks)):
-            results.append(await coro)
+        try:
+            for coro in tqdm(asyncio.as_completed(tasks), total=len(tasks)):
+                results.append(await coro)
+        except Exception:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
 
     results.sort(key=lambda x: x["id"])
 
@@ -210,7 +216,7 @@ def main():
     parser.add_argument("--output", required=True)
     parser.add_argument("--concurrency", type=int, default=1)
     parser.add_argument("--limit", type=int, default=-1)
-    parser.add_argument("--max-tokens", type=int, default=0)
+    parser.add_argument("--max-tokens", type=int, default=1)
     parser.add_argument("--prompt-logprobs", type=int, default=1)
     args = parser.parse_args()
 
