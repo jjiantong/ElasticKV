@@ -242,8 +242,7 @@ vllm/grpc/vllm_engine_pb2.pyi
 # Downloaded wheels and data
 _wheels/
 sharegpt.json
-c4_val_1M_seq4096_stride1024.jsonl
-wikitext2_test_seq4096_stride1024.jsonl
+data/quality
 
 # Generated results
 results/
