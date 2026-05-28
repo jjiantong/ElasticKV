@@ -35,6 +35,8 @@ from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 from vllm.v1.attention.elastic_metadata import (
     drain_base_exec_summary,
     drain_prefix_tail_exec_summary,
+    drain_quality_exposure_summary,
+    quality_exposure_stats_enabled,
 )
 from vllm.v1.core.encoder_cache_manager import (
     EncoderCacheManager,
@@ -711,6 +713,7 @@ class Scheduler(SchedulerInterface):
         if not (
             self._closed_loop_debug_enabled
             or getattr(self, "_hotpath_timing_debug", False)
+            or quality_exposure_stats_enabled()
         ):
             return
         self._ensure_run_summary_fields_initialized()
@@ -807,7 +810,8 @@ class Scheduler(SchedulerInterface):
 
     def _observe_run_summary_queue_state(self) -> None:
         hotpath_debug = getattr(self, "_hotpath_timing_debug", False)
-        if not (self._closed_loop_debug_enabled or hotpath_debug):
+        quality_exposure_debug = quality_exposure_stats_enabled()
+        if not (self._closed_loop_debug_enabled or hotpath_debug or quality_exposure_debug):
             return
         self._ensure_run_summary_fields_initialized()
         busy = len(self.running) > 0 or len(self.waiting) > 0
@@ -827,6 +831,13 @@ class Scheduler(SchedulerInterface):
                 summary = self._format_hotpath_timing_summary()
                 if summary is not None:
                     logger.info("%s", summary)
+            if quality_exposure_debug:
+                quality_exposure_summary = drain_quality_exposure_summary(
+                    demoted_pairs=self.kv_cache_manager.free_demoted_pairs,
+                    restored_pairs=self.kv_cache_manager.restore_success_pairs,
+                )
+                if quality_exposure_summary is not None:
+                    logger.info("%s", quality_exposure_summary)
             self._reset_run_summary_counters()
             self._run_summary_seen_activity = False
         self._run_summary_prev_busy = False
