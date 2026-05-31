@@ -246,3 +246,6 @@ data/quality
 
 # Generated results
 results/
+
+# Scripts for exp
+scripts
