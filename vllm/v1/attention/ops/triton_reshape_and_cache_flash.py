@@ -73,21 +73,24 @@ def reshape_and_cache_kernel_flash(
         tgt_idx_k = tgt_base + tile_pos
         tgt_idx_v = tgt_base + tile_pos
 
+    tile_mask = tile_pos < (num_heads * head_size)
+
     # [TILE_SIZE]
-    key_load = tl.load(
-        key_ptr + src_key_idx + tile_pos, mask=tile_pos < (num_heads * head_size)
-    )
+    key_load = tl.load(key_ptr + src_key_idx + tile_pos, mask=tile_mask)
     if FP8_KV_CACHE:
         # tl.store will do the correct implicit cast to fp8,
         # based on the key_cache_ptr.dtype.element_ty
         key_tile = key_load if key_load.dtype.is_fp8() else key_load / tl.load(k_scale)
     else:
         key_tile = key_load
+        if key_tile.dtype.is_fp16() or key_tile.dtype.is_bf16():
+            # Force write-time low8-zero truncation for 16-bit KV values.
+            key_bits = key_tile.to(tl.uint16, bitcast=True)
+            key_bits = key_bits & tl.full(key_bits.shape, 0xFF00, tl.uint16)
+            key_tile = key_bits.to(key_tile.dtype, bitcast=True)
 
     # [TILE_SIZE]
-    value_load = tl.load(
-        value_ptr + src_value_idx + tile_pos, mask=tile_pos < (num_heads * head_size)
-    )
+    value_load = tl.load(value_ptr + src_value_idx + tile_pos, mask=tile_mask)
     if FP8_KV_CACHE:
         if value_load.dtype.is_fp8():
             value_tile = value_load
@@ -97,16 +100,20 @@ def reshape_and_cache_kernel_flash(
             value_tile = value_load / tl.load(v_scale)
     else:
         value_tile = value_load
+        if value_tile.dtype.is_fp16() or value_tile.dtype.is_bf16():
+            value_bits = value_tile.to(tl.uint16, bitcast=True)
+            value_bits = value_bits & tl.full(value_bits.shape, 0xFF00, tl.uint16)
+            value_tile = value_bits.to(value_tile.dtype, bitcast=True)
 
     tl.store(
         key_cache_ptr + tgt_idx_k,
         key_tile,
-        mask=tile_pos < (num_heads * head_size),
+        mask=tile_mask,
     )
     tl.store(
         value_cache_ptr + tgt_idx_v,
         value_tile,
-        mask=tile_pos < (num_heads * head_size),
+        mask=tile_mask,
     )
     return
 
