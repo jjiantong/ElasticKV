@@ -247,3 +247,7 @@ wikitext2_test_seq4096_stride1024.jsonl
 
 # Generated results
 results/
+data/quality/
+
+# Exp scripts
+scripts/
