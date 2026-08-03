@@ -1,0 +1,18 @@
+schema_version: 1
+
+model:
+  id: llama31_8b_instruct
+  display_name: Llama-3.1-8B-Instruct
+
+  model_id: meta-llama/Llama-3.1-8B-Instruct
+  tokenizer_id: meta-llama/Llama-3.1-8B-Instruct
+
+  # 正式冻结实验时建议填入具体 Hugging Face revision/hash。
+  revision: null
+  tokenizer_revision: null
+
+  trust_remote_code: false
+
+  prompt:
+    chat_template: model_default
+    chat_template_kwargs: {}
