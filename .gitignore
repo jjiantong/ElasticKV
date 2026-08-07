@@ -158,9 +158,6 @@ venv.bak/
 
 # mkdocs documentation
 /site
-docs/argparse
-docs/examples/*
-!docs/examples/README.md
 
 # mypy
 .mypy_cache/
@@ -242,10 +239,29 @@ vllm/grpc/vllm_engine_pb2.pyi
 # Downloaded wheels and data
 _wheels/
 sharegpt.json
-data/quality
+data/quality/
 
 # Generated results
 results/
+logs/
 
-# Scripts for exp
-scripts
+# Documentation is local only
+/docs/
+
+# Ignore all scripts by default
+/scripts/*
+
+# Track maintained quality scripts
+!/scripts/quality/
+!/scripts/quality/**
+
+# Track maintained benchmark infrastructure
+!/scripts/benchmarks/
+!/scripts/benchmarks/**
+
+# Keep historical LongBench scripts local only
+/scripts/quality/longbench/legacy/
+
+# Re-apply generated Python exclusions after directory allow rules.
+**/__pycache__/
+*.py[cod]

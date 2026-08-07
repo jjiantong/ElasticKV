@@ -3,17 +3,8 @@ schema_version: 1
 model:
   id: qwen3_8b
   display_name: Qwen3-8B
-
   model_id: Qwen/Qwen3-8B
   tokenizer_id: Qwen/Qwen3-8B
-
-  # 正式冻结实验时建议填入具体 Hugging Face revision/hash。
-  revision: null
-  tokenizer_revision: null
-
+  revision: b968826d9c46dd6066d109eabc6255188de91218
+  tokenizer_revision: b968826d9c46dd6066d109eabc6255188de91218
   trust_remote_code: false
-
-  prompt:
-    chat_template: model_default
-    chat_template_kwargs:
-      enable_thinking: false
