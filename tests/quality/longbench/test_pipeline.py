@@ -167,6 +167,12 @@ def test_external_provenance_and_two_request_pipeline(config, monkeypatch):
     )
     assert len(summary) == 1
     assert summary[0]["request_concurrency"] == 2
+    assert summary[0]["base_ratio"] is None
+    manifest["base_ratio"] = 0.05
+    write_json(run_dir / "run_manifest.json", manifest)
+    assert summarize(config, {task["id"]: prepared_manifest["protocol_sha256"]})[
+        0
+    ]["base_ratio"] == 0.05
 
 
 def test_stage_all_marks_manifest_failed_when_score_fails(
