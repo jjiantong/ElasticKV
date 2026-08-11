@@ -251,6 +251,10 @@ logs/
 # Ignore all scripts by default
 /scripts/*
 
+# Track reproducible regression and performance anchor runners
+!/scripts/regression/
+!/scripts/regression/**
+
 # Track maintained quality scripts
 !/scripts/quality/
 !/scripts/quality/**

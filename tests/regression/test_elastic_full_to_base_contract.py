@@ -1,0 +1,461 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+"""Pre-fix regression anchors for the production FULL -> BASE contract.
+
+These tests intentionally assert the consumer-visible physical contract. They
+are expected to fail before the cross-layer owner enumeration and K/V packing
+bugs are fixed.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import types
+from collections.abc import Iterator
+from dataclasses import dataclass
+
+import pytest
+import torch
+
+from vllm.v1.attention.backends.elastic_triton_attn import (
+    ElasticTritonAttentionBackend,
+    ElasticTritonAttentionImpl,
+    ElasticTritonAttentionMetadata,
+)
+from vllm.v1.attention.elastic_metadata import (
+    BASE,
+    LAYOUT_PREFIX_BASE_TAIL_FULL,
+    NATIVE_FULL,
+)
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheConfig,
+    KVCacheGroupSpec,
+    KVCacheTensor,
+)
+from vllm.v1.worker.elastic_transition_engine import ElasticTransitionEngine
+from vllm.v1.worker.gpu_model_runner import GPUModelRunner
+from vllm.v1.worker.kv_connector_model_runner_mixin import (
+    KVConnectorModelRunnerMixin,
+)
+from vllm.v1.worker.utils import AttentionGroup
+
+
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA is required"
+)
+
+BLOCKS = 4
+BLOCK_SIZE = 16
+NUM_KV_HEADS = 8
+HEAD_DIM = 128
+DTYPE = torch.float16
+DEVICE = torch.device("cuda:0")
+
+
+@dataclass
+class _ProductionCacheHarness:
+    runner: GPUModelRunner
+    kv_caches: dict[str, torch.Tensor]
+    physical_owner_names: list[str]
+    backing: torch.Tensor
+
+
+@contextlib.contextmanager
+def _production_cache(
+    *,
+    num_physical_layers: int,
+    exact_alias_for_layer0: bool = False,
+) -> Iterator[_ProductionCacheHarness]:
+    spec = AttentionSpec(
+        block_size=BLOCK_SIZE,
+        num_kv_heads=NUM_KV_HEADS,
+        head_size=HEAD_DIM,
+        dtype=DTYPE,
+    )
+    physical_owner_names = [f"layer{i}" for i in range(num_physical_layers)]
+    cache_tensors: list[KVCacheTensor] = []
+    semantic_names: list[str] = []
+    for layer_idx, owner_name in enumerate(physical_owner_names):
+        shared_by = [owner_name]
+        if layer_idx == 0 and exact_alias_for_layer0:
+            shared_by.append(f"{owner_name}_alias")
+        cache_tensors.append(
+            KVCacheTensor(
+                size=BLOCKS * spec.page_size_bytes,
+                shared_by=shared_by,
+            )
+        )
+        semantic_names.extend(shared_by)
+
+    kv_cache_config = KVCacheConfig(
+        num_blocks=BLOCKS,
+        kv_cache_tensors=cache_tensors,
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                layer_names=semantic_names,
+                kv_cache_spec=spec,
+            )
+        ],
+    )
+    attention_group = AttentionGroup(
+        backend=ElasticTritonAttentionBackend,
+        layer_names=semantic_names,
+        kv_cache_spec=spec,
+        kv_cache_group_id=0,
+    )
+    kv_caches, backing, _ = (
+        KVConnectorModelRunnerMixin.allocate_uniform_kv_caches(
+            kv_cache_config,
+            [[attention_group]],
+            "auto",
+            DEVICE,
+            [BLOCK_SIZE],
+        )
+    )
+
+    # Lock the test fixture to the production blocks-first allocation rather
+    # than a convenient layer-major test-only tensor.
+    assert backing.shape == (
+        BLOCKS,
+        num_physical_layers,
+        2,
+        BLOCK_SIZE,
+        NUM_KV_HEADS,
+        HEAD_DIM,
+    )
+    expected_layer_stride = (
+        num_physical_layers * 2 * BLOCK_SIZE * NUM_KV_HEADS * HEAD_DIM,
+        BLOCK_SIZE * NUM_KV_HEADS * HEAD_DIM,
+        NUM_KV_HEADS * HEAD_DIM,
+        HEAD_DIM,
+        1,
+    )
+    for owner_name in physical_owner_names:
+        owner = kv_caches[owner_name]
+        assert owner.shape == (
+            BLOCKS,
+            2,
+            BLOCK_SIZE,
+            NUM_KV_HEADS,
+            HEAD_DIM,
+        )
+        assert owner.stride() == expected_layer_stride
+
+    runner = object.__new__(GPUModelRunner)
+    runner.elastic_kv_caches_dict = kv_caches
+    runner.elastic_transition_engine = ElasticTransitionEngine(device=DEVICE)
+    runner._last_kv_use_event = None
+    runner._last_kv_use_event_recorded = False
+    try:
+        yield _ProductionCacheHarness(
+            runner=runner,
+            kv_caches=kv_caches,
+            physical_owner_names=physical_owner_names,
+            backing=backing,
+        )
+    finally:
+        runner.elastic_transition_engine.shutdown()
+
+
+def _signed_int16_bits(high_byte: int, low_byte: int) -> int:
+    raw = ((high_byte & 0xFF) << 8) | (low_byte & 0xFF)
+    return raw if raw < (1 << 15) else raw - (1 << 16)
+
+
+def _fill_sentinels(
+    harness: _ProductionCacheHarness,
+) -> dict[str, torch.Tensor]:
+    originals: dict[str, torch.Tensor] = {}
+    for layer_idx, owner_name in enumerate(harness.physical_owner_names):
+        owner = harness.kv_caches[owner_name]
+        for kind_idx, (block_idx, kv_idx) in enumerate(
+            ((0, 0), (0, 1), (1, 0), (1, 1))
+        ):
+            high_byte = layer_idx * 4 + kind_idx + 1
+            low_byte = 0xA1 + kind_idx
+            owner[block_idx, kv_idx].view(torch.int16).fill_(
+                _signed_int16_bits(high_byte, low_byte)
+            )
+        originals[owner_name] = owner.clone()
+    return originals
+
+
+def _high_bytes(tensor: torch.Tensor) -> torch.Tensor:
+    return tensor.view(torch.uint8).reshape(-1, 2)[:, 1]
+
+
+def _expected_base_container(
+    original: torch.Tensor,
+    *,
+    kv_idx: int,
+) -> torch.Tensor:
+    return torch.cat(
+        (_high_bytes(original[0, kv_idx]), _high_bytes(original[1, kv_idx]))
+    )
+
+
+def _assert_owner_contract(
+    owner: torch.Tensor,
+    original: torch.Tensor,
+    *,
+    context: str,
+) -> None:
+    actual_k = owner[0, 0].view(torch.uint8).reshape(-1)
+    actual_v = owner[0, 1].view(torch.uint8).reshape(-1)
+    expected_k = _expected_base_container(original, kv_idx=0)
+    expected_v = _expected_base_container(original, kv_idx=1)
+    assert torch.equal(actual_k, expected_k), (
+        f"{context}: K container violates K_A_hi || K_B_hi"
+    )
+    assert torch.equal(actual_v, expected_v), (
+        f"{context}: V container violates V_A_hi || V_B_hi"
+    )
+
+
+@pytest.mark.parametrize("num_physical_layers", [2, 32])
+def test_production_hotpath_transitions_every_physical_layer_owner(
+    num_physical_layers: int,
+) -> None:
+    """Bug 1 anchor: every blocks-first layer owner must be touched."""
+
+    with _production_cache(num_physical_layers=num_physical_layers) as harness:
+        originals = _fill_sentinels(harness)
+        metrics = harness.runner.hotpath_demote_native_full_pairs_to_base_sync(
+            [0], [1]
+        )
+        assert metrics.success is True
+        assert metrics.demoted_pairs == 1
+
+        untouched_owners = []
+        for owner_name in harness.physical_owner_names:
+            actual_a = harness.kv_caches[owner_name][0].view(torch.uint8)
+            original_a = originals[owner_name][0].view(torch.uint8)
+            if torch.equal(actual_a, original_a):
+                untouched_owners.append(owner_name)
+        assert not untouched_owners, (
+            "FULL -> BASE skipped physical layer owners: "
+            f"{untouched_owners}"
+        )
+
+
+def test_production_hotpath_packs_k_and_v_as_independent_containers() -> None:
+    """Bug 2 anchor: the producer must match the unbind(1) consumer layout."""
+
+    with _production_cache(num_physical_layers=1) as harness:
+        originals = _fill_sentinels(harness)
+        metrics = harness.runner.hotpath_demote_native_full_pairs_to_base_sync(
+            [0], [1]
+        )
+        assert metrics.success is True
+        _assert_owner_contract(
+            harness.kv_caches["layer0"],
+            originals["layer0"],
+            context="layer0",
+        )
+
+
+def test_exact_shared_by_alias_is_transitioned_exactly_once() -> None:
+    """Future fixes must retain dedup for a real exact shared_by alias."""
+
+    with _production_cache(
+        num_physical_layers=1,
+        exact_alias_for_layer0=True,
+    ) as harness:
+        owner = harness.kv_caches["layer0"]
+        alias = harness.kv_caches["layer0_alias"]
+        assert alias is owner
+        assert alias.data_ptr() == owner.data_ptr()
+        assert alias.storage_offset() == owner.storage_offset()
+        assert alias.shape == owner.shape
+        assert alias.stride() == owner.stride()
+
+        originals = _fill_sentinels(harness)
+        metrics = harness.runner.hotpath_demote_native_full_pairs_to_base_sync(
+            [0], [1]
+        )
+        assert metrics.success is True
+        _assert_owner_contract(
+            owner,
+            originals["layer0"],
+            context="exact shared_by owner",
+        )
+
+
+def _truncate_low8(tensor: torch.Tensor) -> torch.Tensor:
+    bits = tensor.view(torch.int16).to(torch.int32)
+    return (bits & 0xFF00).to(torch.int16).view(tensor.dtype)
+
+
+def _dense_gqa_reference(
+    query: torch.Tensor,
+    original: torch.Tensor,
+) -> torch.Tensor:
+    q_len, num_query_heads, head_dim = query.shape
+    queries_per_kv = num_query_heads // NUM_KV_HEADS
+    k_seq = torch.cat(
+        (
+            _truncate_low8(original[0, 0]),
+            _truncate_low8(original[1, 0]),
+            original[2, 0],
+        ),
+        dim=0,
+    ).repeat_interleave(queries_per_kv, dim=1)
+    v_seq = torch.cat(
+        (
+            _truncate_low8(original[0, 1]),
+            _truncate_low8(original[1, 1]),
+            original[2, 1],
+        ),
+        dim=0,
+    ).repeat_interleave(queries_per_kv, dim=1)
+
+    seq_len = 3 * BLOCK_SIZE
+    context_len = seq_len - q_len
+    output = torch.empty_like(query)
+    for query_idx in range(q_len):
+        visible_tokens = context_len + query_idx + 1
+        scores = torch.einsum(
+            "hd,thd->ht",
+            query[query_idx].float() * (head_dim**-0.5),
+            k_seq[:visible_tokens].float(),
+        )
+        probabilities = torch.softmax(scores, dim=-1)
+        output[query_idx] = torch.einsum(
+            "ht,thd->hd",
+            probabilities,
+            v_seq[:visible_tokens].float(),
+        ).to(query.dtype)
+    return output
+
+
+def _make_attention_metadata(
+    *,
+    query_len: int,
+    seq_threshold_3d: int,
+) -> ElasticTritonAttentionMetadata:
+    return ElasticTritonAttentionMetadata(
+        num_actual_tokens=query_len,
+        max_query_len=query_len,
+        query_start_loc=torch.tensor(
+            [0, query_len], device=DEVICE, dtype=torch.int32
+        ),
+        max_seq_len=3 * BLOCK_SIZE,
+        seq_lens=torch.tensor(
+            [3 * BLOCK_SIZE], device=DEVICE, dtype=torch.int32
+        ),
+        block_table=torch.tensor([[0, 0, 2]], device=DEVICE, dtype=torch.int32),
+        slot_mapping=torch.full(
+            (query_len,), -1, device=DEVICE, dtype=torch.int64
+        ),
+        pair_mode_table=torch.tensor(
+            [[BASE, NATIVE_FULL]], device=DEVICE, dtype=torch.int32
+        ),
+        has_base_seq=torch.tensor([True], device=DEVICE, dtype=torch.bool),
+        elastic_layout_kind=torch.tensor(
+            [LAYOUT_PREFIX_BASE_TAIL_FULL], device=DEVICE, dtype=torch.int32
+        ),
+        elastic_base_prefix_pair_count=torch.tensor(
+            [1], device=DEVICE, dtype=torch.int32
+        ),
+        prefix_tail_seq=torch.tensor([True], device=DEVICE, dtype=torch.bool),
+        batch_has_base=True,
+        seq_threshold_3D=seq_threshold_3d,
+        num_par_softmax_segments=2,
+        softmax_segm_output=torch.empty(
+            (1, 32, 2, HEAD_DIM), device=DEVICE, dtype=torch.float32
+        ),
+        softmax_segm_max=torch.empty(
+            (1, 32, 2), device=DEVICE, dtype=torch.float32
+        ),
+        softmax_segm_expsum=torch.empty(
+            (1, 32, 2), device=DEVICE, dtype=torch.float32
+        ),
+        use_cascade=False,
+        common_prefix_len=0,
+        cu_prefix_query_lens=None,
+        prefix_kv_lens=None,
+        suffix_kv_lens=None,
+        scheduler_metadata=None,
+        prefix_scheduler_metadata=None,
+        mm_prefix_range=None,
+    )
+
+
+@pytest.mark.parametrize(
+    ("path", "query_len", "seq_threshold_3d"),
+    (
+        ("2d_decode", 1, 0),
+        ("3d_decode", 1, 1),
+        ("chunked_prefill", 2, 1),
+    ),
+)
+def test_production_transition_then_elastic_attention_matches_reference(
+    path: str,
+    query_len: int,
+    seq_threshold_3d: int,
+) -> None:
+    """Cross-boundary anchor: production transition feeds attention.forward."""
+
+    with _production_cache(num_physical_layers=1) as harness:
+        cache = harness.kv_caches["layer0"]
+        torch.manual_seed(20260811)
+        cache[0, 0].normal_(mean=0.0, std=0.15)
+        cache[0, 1].normal_(mean=1.0, std=0.05)
+        cache[1, 0].normal_(mean=-1.0, std=0.05)
+        cache[1, 1].normal_(mean=2.0, std=0.05)
+        cache[2, 0].normal_(mean=0.25, std=0.15)
+        cache[2, 1].normal_(mean=-0.5, std=0.05)
+        original = cache.clone()
+
+        metrics = harness.runner.hotpath_demote_native_full_pairs_to_base_sync(
+            [0], [1]
+        )
+        assert metrics.success is True
+        cache[1].fill_(float("nan"))
+
+        query = (
+            torch.randn(
+                (query_len, 32, HEAD_DIM),
+                device=DEVICE,
+                dtype=DTYPE,
+            )
+            * 0.2
+        )
+        metadata = _make_attention_metadata(
+            query_len=query_len,
+            seq_threshold_3d=seq_threshold_3d,
+        )
+        implementation = ElasticTritonAttentionImpl(
+            num_heads=32,
+            head_size=HEAD_DIM,
+            scale=HEAD_DIM**-0.5,
+            num_kv_heads=NUM_KV_HEADS,
+            alibi_slopes=None,
+            sliding_window=None,
+            kv_cache_dtype="auto",
+            kv_sharing_target_layer_name=0,
+        )
+        layer = types.SimpleNamespace(
+            _k_scale=torch.ones((1,), device=DEVICE, dtype=torch.float32),
+            _v_scale=torch.ones((1,), device=DEVICE, dtype=torch.float32),
+            _q_scale_float=1.0,
+        )
+        actual = torch.empty_like(query)
+        implementation.forward(
+            layer,
+            query,
+            None,
+            None,
+            cache,
+            metadata,
+            output=actual,
+        )
+        expected = _dense_gqa_reference(query, original)
+        torch.testing.assert_close(
+            actual,
+            expected,
+            atol=3e-2,
+            rtol=3e-2,
+        )
