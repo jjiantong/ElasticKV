@@ -175,6 +175,180 @@ def test_external_provenance_and_two_request_pipeline(config, monkeypatch):
     ]["base_ratio"] == 0.05
 
 
+def test_empty_predictions_are_successful_and_score_zero(config, tmp_path):
+    task = config["suite"]["tasks"][0]
+    rows = [
+        {
+            "ordinal": index,
+            "source_index": index,
+            "prompt_token_ids": [index + 1],
+            "answers": ["answer"],
+        }
+        for index in range(2)
+    ]
+    prepared_manifest = {
+        "prepared_input_sha256": "input-sha",
+        "protocol_sha256": "protocol-sha",
+    }
+    prepared = {task["id"]: (rows, prepared_manifest)}
+    config["client"]["max_retries"] = 2
+    predictions_path = tmp_path / "predictions.jsonl"
+    calls = 0
+
+    async def exercise():
+        nonlocal calls
+
+        async def completion(_request):
+            nonlocal calls
+            text = ("", " \n\t")[calls]
+            finish_reason = ("stop", "length")[calls]
+            calls += 1
+            return web.json_response(
+                {
+                    "choices": [
+                        {
+                            "text": text,
+                            "token_ids": [],
+                            "finish_reason": finish_reason,
+                        }
+                    ],
+                    "usage": {"completion_tokens": 0},
+                }
+            )
+
+        app = web.Application()
+        app.router.add_post("/v1/completions", completion)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        try:
+            return await run_requests(
+                config,
+                prepared,
+                predictions_path,
+                f"http://127.0.0.1:{port}",
+            )
+        finally:
+            await runner.cleanup()
+
+    predictions = asyncio.run(exercise())
+    assert calls == 2
+    assert [row["raw_generated_text"] for row in predictions] == ["", " \n\t"]
+    assert [row["finish_reason"] for row in predictions] == ["stop", "length"]
+    assert all(row["error"] is None for row in predictions)
+    assert read_jsonl(predictions_path) == predictions
+
+    run_manifest = {
+        "experiment_id": config["experiment"]["id"],
+        "suite_id": config["suite"]["id"],
+        "model_id": config["model"]["model_id"],
+        "mode": config["mode"]["id"],
+        "status": "success",
+        "protocols": {task["id"]: "protocol-sha"},
+        "run_id": "empty-predictions",
+        "client_git_commit": "client-commit",
+        "server_git_commit": "server-commit",
+        "server_provenance_verified": True,
+    }
+    metrics = score_run(
+        config,
+        [task],
+        prepared,
+        predictions_path,
+        tmp_path,
+        run_manifest,
+    )
+    assert metrics["tasks"][0]["score"] == 0
+    assert [row["score"] for row in read_jsonl(tmp_path / "per_example_metrics.jsonl")] == [
+        0,
+        0,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("status", "text", "expected_error", "expected_finish_reason"),
+    [
+        (200, None, "generated text is not a string", "stop"),
+        (500, "answer", "HTTP 500", None),
+    ],
+)
+def test_invalid_completion_responses_still_fail(
+    config,
+    tmp_path,
+    status,
+    text,
+    expected_error,
+    expected_finish_reason,
+):
+    task = config["suite"]["tasks"][0]
+    rows = [
+        {
+            "ordinal": 0,
+            "source_index": 0,
+            "prompt_token_ids": [1],
+            "answers": ["answer"],
+        }
+    ]
+    prepared = {
+        task["id"]: (
+            rows,
+            {
+                "prepared_input_sha256": "input-sha",
+                "protocol_sha256": "protocol-sha",
+            },
+        )
+    }
+    config["client"]["max_retries"] = 1
+    predictions_path = tmp_path / "predictions.jsonl"
+    calls = 0
+
+    async def exercise():
+        nonlocal calls
+
+        async def completion(_request):
+            nonlocal calls
+            calls += 1
+            return web.json_response(
+                {
+                    "choices": [
+                        {
+                            "text": text,
+                            "token_ids": [],
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"completion_tokens": 0},
+                },
+                status=status,
+            )
+
+        app = web.Application()
+        app.router.add_post("/v1/completions", completion)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        try:
+            await run_requests(
+                config,
+                prepared,
+                predictions_path,
+                f"http://127.0.0.1:{port}",
+            )
+        finally:
+            await runner.cleanup()
+
+    with pytest.raises(RuntimeError, match=r"request\(s\) failed"):
+        asyncio.run(exercise())
+    assert calls == 2
+    artifact = read_jsonl(predictions_path)[0]
+    assert expected_error in artifact["error"]
+    assert artifact["finish_reason"] == expected_finish_reason
+
+
 def test_stage_all_marks_manifest_failed_when_score_fails(
     config, tmp_path, monkeypatch
 ):

@@ -10,6 +10,10 @@ from typing import Any, Mapping, Sequence
 from .utils import hash_file, hash_json, read_json, read_jsonl, write_json, write_jsonl
 
 PREPARED_SCHEMA = 1
+NO_CHAT_TASKS = frozenset({"triviaqa"})
+TRUNCATION_POLICY = "longbench_raw_prompt_middle_before_model_adaptation"
+
+
 def sample_indices(total: int, maximum: int, seed: int) -> list[int]:
     if total <= maximum:
         return list(range(total))
@@ -24,6 +28,78 @@ def middle_truncate(ids: Sequence[int], maximum: int) -> tuple[list[int], bool]:
         return ids, False
     left = maximum // 2
     return ids[:left] + ids[-(maximum - left) :], True
+
+
+def uses_chat_wrapper(config: Mapping[str, Any], task: Mapping[str, Any]) -> bool:
+    return (
+        config["experiment"]["prompt_policy"] == "model_chat_template"
+        and task["id"] not in NO_CHAT_TASKS
+    )
+
+
+def _apply_chat_template(tokenizer: Any, prompt: str) -> list[int]:
+    return [
+        int(value)
+        for value in tokenizer.apply_chat_template(
+            [{"role": "user", "content": prompt}],
+            tokenize=True,
+            add_generation_prompt=True,
+        )
+    ]
+
+
+def _chat_prompt_ids(
+    tokenizer: Any,
+    prompt: str,
+    raw_ids: Sequence[int],
+    maximum: int,
+) -> tuple[list[int], list[int], bool]:
+    original = _apply_chat_template(tokenizer, prompt)
+    if len(original) <= maximum:
+        return original, original, False
+
+    # LongBench truncates the official formatted prompt before model-specific
+    # chat adaptation. Reserve the exact deterministic wrapper cost by reducing
+    # the raw middle-truncation budget until the rendered model input fits.
+    raw_budget = min(len(raw_ids), maximum)
+    while raw_budget > 0:
+        candidate_ids, _ = middle_truncate(raw_ids, raw_budget)
+        candidate_prompt = tokenizer.decode(candidate_ids, skip_special_tokens=True)
+        candidate = _apply_chat_template(tokenizer, candidate_prompt)
+        excess = len(candidate) - maximum
+        if excess <= 0:
+            # Recover any token unnecessarily reserved by decode/re-tokenize
+            # boundary effects, while keeping truncation on the raw prompt.
+            while raw_budget < min(len(raw_ids), maximum):
+                next_ids, _ = middle_truncate(raw_ids, raw_budget + 1)
+                next_prompt = tokenizer.decode(next_ids, skip_special_tokens=True)
+                next_candidate = _apply_chat_template(tokenizer, next_prompt)
+                if len(next_candidate) > maximum:
+                    break
+                raw_budget += 1
+                candidate = next_candidate
+            return candidate, original, True
+        raw_budget -= max(1, excess)
+    raise ValueError("chat template alone exceeds the prompt token budget")
+
+
+def _no_chat_prompt_ids(
+    tokenizer: Any, raw_ids: Sequence[int], maximum: int
+) -> tuple[list[int], list[int], bool]:
+    original = [int(value) for value in raw_ids]
+    candidate_ids, truncated = middle_truncate(original, maximum)
+    if not truncated:
+        return candidate_ids, original, False
+    candidate_prompt = tokenizer.decode(candidate_ids, skip_special_tokens=True)
+    token_ids = [
+        int(value)
+        for value in tokenizer.encode(candidate_prompt, add_special_tokens=True)
+    ]
+    if len(token_ids) > maximum:
+        raise ValueError(
+            "no-chat prompt exceeds the token budget after re-tokenization"
+        )
+    return token_ids, original, True
 
 
 def task_paths(config: Mapping[str, Any], task: str) -> tuple[Path, Path]:
@@ -140,23 +216,28 @@ def build_rows(
             original = tokenizer.encode(prompt, add_special_tokens=False)
             token_ids, truncated = middle_truncate(original, task["max_prompt_tokens"])
         else:
+            raw_ids = tokenizer.encode(prompt, add_special_tokens=True)
             try:
-                original = tokenizer.apply_chat_template(
-                    [{"role": "user", "content": prompt}],
-                    tokenize=True,
-                    add_generation_prompt=True,
-                )
+                if uses_chat_wrapper(config, task):
+                    token_ids, original, truncated = _chat_prompt_ids(
+                        tokenizer,
+                        prompt,
+                        raw_ids,
+                        task["max_prompt_tokens"],
+                    )
+                else:
+                    token_ids, original, truncated = _no_chat_prompt_ids(
+                        tokenizer, raw_ids, task["max_prompt_tokens"]
+                    )
             except Exception as exc:
                 raise ValueError(
-                    f"{task['id']} tokenizer has no usable chat template: {exc}"
+                    f"{task['id']} tokenizer/model prompt adaptation failed: {exc}"
                 ) from exc
-            token_ids = [int(value) for value in original]
             if len(token_ids) > task["max_prompt_tokens"]:
                 raise ValueError(
-                    f"{task['id']} row {source_index} chat prompt has "
+                    f"{task['id']} row {source_index} model prompt has "
                     f"{len(token_ids)} tokens, exceeds {task['max_prompt_tokens']}"
                 )
-            original, truncated = token_ids, False
         answers = example.get("answers")
         if not isinstance(answers, list) or not answers:
             raise ValueError(f"{task['id']} row {source_index} has no answers")
@@ -194,24 +275,30 @@ def _protocol(
     task: Mapping[str, Any],
     manifest: Mapping[str, Any],
 ) -> str:
-    return hash_json(
-        {
-            "dataset_repo": manifest["dataset_repo"],
-            "dataset_revision": manifest["dataset_resolved_revision"],
-            "archive_sha256": manifest["archive_sha256"],
-            "task_jsonl_sha256": manifest["task_jsonl_sha256"],
-            "model_id": config["model"]["model_id"],
-            "model_revision": manifest["model_resolved_revision"],
-            "tokenizer_id": config["model"]["tokenizer_id"],
-            "tokenizer_revision": manifest["tokenizer_resolved_revision"],
-            "prompt_policy": config["experiment"]["prompt_policy"],
-            "prompt_sha256": hash_json(task["prompt"]),
-            "source_indices_sha256": manifest["source_indices_sha256"],
-            "max_model_len": config["suite"]["max_model_len"],
-            "max_new_tokens": task["max_new_tokens"],
-            "generation": config["generation"],
-        }
-    )
+    protocol = {
+        "dataset_repo": manifest["dataset_repo"],
+        "dataset_revision": manifest["dataset_resolved_revision"],
+        "archive_sha256": manifest["archive_sha256"],
+        "task_jsonl_sha256": manifest["task_jsonl_sha256"],
+        "model_id": config["model"]["model_id"],
+        "model_revision": manifest["model_resolved_revision"],
+        "tokenizer_id": config["model"]["tokenizer_id"],
+        "tokenizer_revision": manifest["tokenizer_resolved_revision"],
+        "prompt_policy": config["experiment"]["prompt_policy"],
+        "prompt_sha256": hash_json(task["prompt"]),
+        "source_indices_sha256": manifest["source_indices_sha256"],
+        "max_model_len": config["suite"]["max_model_len"],
+        "max_new_tokens": task["max_new_tokens"],
+        "generation": config["generation"],
+    }
+    if config["experiment"]["prompt_policy"] == "model_chat_template":
+        protocol.update(
+            {
+                "chat_wrapper": uses_chat_wrapper(config, task),
+                "truncation_policy": TRUNCATION_POLICY,
+            }
+        )
+    return hash_json(protocol)
 
 
 def prepare_task(

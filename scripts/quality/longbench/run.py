@@ -32,10 +32,11 @@ async def _one(
         "seed": config["generation"]["seed"],
         "stream": False,
     }
-    status, error, body = None, None, None
+    status, error, body, finish_reason = None, None, None, None
     started = time.perf_counter()
     async with semaphore:
         for attempt in range(config["client"]["max_retries"] + 1):
+            finish_reason = None
             try:
                 async with session.post(endpoint, json=payload) as response:
                     status = response.status
@@ -44,8 +45,9 @@ async def _one(
                         raise RuntimeError(f"HTTP {status}: {body}")
                 choice = body["choices"][0]
                 text = choice["text"]
-                if not isinstance(text, str) or not text.strip():
-                    raise RuntimeError("empty generated text")
+                finish_reason = choice.get("finish_reason")
+                if not isinstance(text, str):
+                    raise RuntimeError("generated text is not a string")
                 output_tokens = (body.get("usage") or {}).get("completion_tokens")
                 if not isinstance(output_tokens, int):
                     raise RuntimeError("response lacks completion_tokens")
@@ -56,6 +58,7 @@ async def _one(
                     "source_index": row["source_index"],
                     "raw_generated_text": text,
                     "generated_token_ids": choice.get("token_ids"),
+                    "finish_reason": finish_reason,
                     "output_token_count": output_tokens,
                     "request_latency_seconds": time.perf_counter() - started,
                     "http_status": status,
@@ -74,6 +77,7 @@ async def _one(
         "source_index": row["source_index"],
         "raw_generated_text": None,
         "generated_token_ids": None,
+        "finish_reason": finish_reason,
         "output_token_count": None,
         "request_latency_seconds": time.perf_counter() - started,
         "http_status": status,

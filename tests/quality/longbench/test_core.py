@@ -21,6 +21,7 @@ from scripts.quality.longbench.prepare import (
     prepare_task,
     sample_indices,
     task_paths,
+    uses_chat_wrapper,
     validate_prepared,
 )
 
@@ -43,6 +44,25 @@ class PolicyTokenizer:
         if self.error:
             raise self.error
         return self.chat_ids
+
+
+class BudgetTokenizer:
+    bos_token_id = 99
+
+    def encode(self, prompt, *, add_special_tokens):
+        ids = [int(value) for value in prompt.split()]
+        return ([self.bos_token_id] if add_special_tokens else []) + ids
+
+    def decode(self, ids, *, skip_special_tokens):
+        values = [int(value) for value in ids]
+        if skip_special_tokens:
+            values = [value for value in values if value != self.bos_token_id]
+        return " ".join(str(value) for value in values)
+
+    def apply_chat_template(self, messages, *, tokenize, add_generation_prompt):
+        assert tokenize is True and add_generation_prompt is True
+        content = self.encode(messages[0]["content"], add_special_tokens=False)
+        return [100, *content, 200]
 
 
 def _examples(count):
@@ -84,19 +104,38 @@ def test_chat_policy_uses_template_and_separate_path(config):
     assert chat_path.parent.name == "model_chat_template"
 
 
-def test_chat_policy_reports_missing_template_and_oversize(config):
+def test_chat_policy_reports_missing_template(config):
     config["experiment"]["prompt_policy"] = "model_chat_template"
     task = copy.deepcopy(config["suite"]["tasks"][1])
     task["prompt"] = "{context} {input}"
-    with pytest.raises(ValueError, match="no usable chat template"):
+    with pytest.raises(ValueError, match="prompt adaptation failed"):
         build_rows(
             _examples(1), PolicyTokenizer(error=ValueError("missing")), task, config
         )
+
+
+def test_chat_policy_middle_truncates_raw_prompt_before_wrapper(config):
+    config["experiment"]["prompt_policy"] = "model_chat_template"
+    task = copy.deepcopy(config["suite"]["tasks"][1])
+    task["prompt"] = "{context}"
+    task["max_prompt_tokens"] = 5
+    examples = [{"context": "1 2 3 4 5 6", "answers": ["answer"]}]
+    rows = build_rows(examples, BudgetTokenizer(), task, config)
+    assert rows[0]["prompt_token_ids"] == [100, 1, 5, 6, 200]
+    assert rows[0]["prompt_length"] == 5
+    assert rows[0]["original_prompt_length"] == 8
+    assert rows[0]["truncated"] is True
+
+
+def test_triviaqa_uses_official_no_chat_path(config):
+    config["experiment"]["prompt_policy"] = "model_chat_template"
+    task = copy.deepcopy(config["suite"]["tasks"][5])
+    task["prompt"] = "{context}"
     task["max_prompt_tokens"] = 2
-    with pytest.raises(
-        ValueError, match=r"qasper row 0 chat prompt has 3 tokens, exceeds 2"
-    ):
-        build_rows(_examples(1), PolicyTokenizer(), task, config)
+    examples = [{"context": "1", "answers": ["answer"]}]
+    rows = build_rows(examples, BudgetTokenizer(), task, config)
+    assert uses_chat_wrapper(config, task) is False
+    assert rows[0]["prompt_token_ids"] == [99, 1]
 
 
 def test_sampling_uses_all_150_multifield_examples(config):
