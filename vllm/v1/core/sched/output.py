@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 from vllm._bc_linter import bc_linter_include
 from vllm.v1.attention.elastic_metadata import ElasticAttentionRequestMetadata
+from vllm.v1.kv_offload.elastic_restore import ElasticKVBlockTableRemap
 
 if TYPE_CHECKING:
     import numpy as np
@@ -278,6 +279,7 @@ class SchedulerOutput:
     elastic_restore_tasks: list[ElasticKVRestoreTaskIntent] = field(
         default_factory=list
     )
+    elastic_block_table_remaps: tuple[ElasticKVBlockTableRemap, ...] = ()
 
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":
@@ -294,6 +296,7 @@ class SchedulerOutput:
             elastic_attention_request_metadata={},
             elastic_transition_tasks=[],
             elastic_restore_tasks=[],
+            elastic_block_table_remaps=(),
         )
 
 

@@ -1053,6 +1053,58 @@ class GPUModelRunner(
     def _sync_device(self) -> None:
         torch.cuda.synchronize()
 
+    def _apply_elastic_block_table_remaps(
+        self, scheduler_output: "SchedulerOutput"
+    ) -> None:
+        """Apply sparse restore remaps to cached and persistent worker state."""
+        remaps = scheduler_output.elastic_block_table_remaps
+        if not remaps:
+            return
+
+        finished_req_ids = scheduler_output.finished_req_ids
+        for remap in remaps:
+            if remap.request_id in finished_req_ids:
+                # The old request cannot execute again. This also handles the
+                # native same-request-id finish/add edge case safely.
+                continue
+            req_state = self.requests.get(remap.request_id)
+            if req_state is None:
+                raise RuntimeError(
+                    "ElasticKV block-table remap references missing worker state: "
+                    f"request_id={remap.request_id} pair_id={remap.pair_id}"
+                )
+
+            group_index = remap.kv_cache_group_index
+            if group_index >= len(req_state.block_ids):
+                raise IndexError(
+                    "ElasticKV block-table remap references missing KV cache group: "
+                    f"request_id={remap.request_id} group={group_index}"
+                )
+            start_block_idx = remap.pair_id_in_req * 2
+            request_group_block_ids = req_state.block_ids[group_index]
+            if start_block_idx + 2 > len(request_group_block_ids):
+                raise IndexError(
+                    "ElasticKV block-table remap is outside cached request state: "
+                    f"request_id={remap.request_id} pair_id_in_req="
+                    f"{remap.pair_id_in_req}"
+                )
+            new_block_ids = [
+                remap.target_gpu_block_id1,
+                remap.target_gpu_block_id2,
+            ]
+            request_group_block_ids[start_block_idx : start_block_idx + 2] = (
+                new_block_ids
+            )
+
+            req_index = self.input_batch.req_id_to_index.get(remap.request_id)
+            if req_index is not None:
+                self.input_batch.block_table.update_row_blocks(
+                    group_index,
+                    new_block_ids,
+                    req_index,
+                    start_block_idx,
+                )
+
     def _update_states(self, scheduler_output: "SchedulerOutput") -> None:
         """Update the cached states and the persistent batch with the scheduler
         output.
@@ -1075,6 +1127,9 @@ class GPUModelRunner(
         # and handling the second as a new request.
         for req_id in scheduler_output.finished_req_ids:
             self.input_batch.remove_request(req_id)
+
+        if scheduler_output.elastic_block_table_remaps:
+            self._apply_elastic_block_table_remaps(scheduler_output)
 
         # Free the cached encoder outputs.
         for mm_hash in scheduler_output.free_encoder_mm_hashes:

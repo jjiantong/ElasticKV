@@ -62,6 +62,7 @@ from vllm.v1.core.sched.request_queue import SchedulingPolicy, create_request_qu
 from vllm.v1.core.sched.utils import check_stop, remove_all
 from vllm.v1.engine import EngineCoreEventType, EngineCoreOutput, EngineCoreOutputs
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
+from vllm.v1.kv_offload.elastic_restore import ElasticKVBlockTableRemap
 from vllm.v1.metrics.perf import ModelMetrics, PerfStats
 from vllm.v1.metrics.stats import PrefixCacheStats, SchedulerStats
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
@@ -193,6 +194,9 @@ class Scheduler(SchedulerInterface):
         self._hotpath_demotion_failed_steps = 0
         self.demotion_reserve_blocks = 0
         self.max_restore_pairs_per_step = RESTORE_MAX_PAIRS_PER_STEP
+        self._pending_elastic_block_table_remaps: list[
+            ElasticKVBlockTableRemap
+        ] = []
 
         # Scheduling constraints.
         self.max_num_running_reqs = self.scheduler_config.max_num_seqs
@@ -1201,6 +1205,15 @@ class Scheduler(SchedulerInterface):
                 self.kv_cache_manager.restore_skipped_cap_limit += 1
         self.kv_cache_manager.maybe_log_restore_debug_summary()
 
+    def _take_pending_elastic_block_table_remaps(
+        self,
+    ) -> tuple[ElasticKVBlockTableRemap, ...]:
+        remaps = self._pending_elastic_block_table_remaps
+        if not remaps:
+            return ()
+        self._pending_elastic_block_table_remaps = []
+        return tuple(remaps)
+
     def schedule(self) -> SchedulerOutput:
         schedule_t0 = (
             time.perf_counter() if self._hotpath_timing_debug else None
@@ -1985,6 +1998,11 @@ class Scheduler(SchedulerInterface):
             step_base_ready_requests=step_base_ready_requests,
         )
 
+        elastic_block_table_remaps = (
+            self._take_pending_elastic_block_table_remaps()
+            if self._pending_elastic_block_table_remaps
+            else ()
+        )
         scheduler_output = SchedulerOutput(
             scheduled_new_reqs=new_reqs_data,
             scheduled_cached_reqs=cached_reqs_data,
@@ -2003,6 +2021,7 @@ class Scheduler(SchedulerInterface):
             elastic_attention_request_metadata=elastic_attention_request_metadata,
             elastic_transition_tasks=elastic_transition_tasks,
             elastic_restore_tasks=elastic_restore_tasks,
+            elastic_block_table_remaps=elastic_block_table_remaps,
         )
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
@@ -2396,6 +2415,14 @@ class Scheduler(SchedulerInterface):
         num_nans_in_logits = model_runner_output.num_nans_in_logits
         kv_connector_output = model_runner_output.kv_connector_output
         cudagraph_stats = model_runner_output.cudagraph_stats
+
+        # execute_model() has returned on every worker, so any sparse restore
+        # remaps carried by this output are now installed in worker execution
+        # state and their COW source pages can be reused safely.
+        if scheduler_output.elastic_block_table_remaps:
+            self.kv_cache_manager.acknowledge_elastic_block_table_remaps(
+                scheduler_output.elastic_block_table_remaps
+            )
 
         perf_stats: PerfStats | None = None
         if self.perf_metrics and self.perf_metrics.is_enabled():
@@ -3172,9 +3199,13 @@ class Scheduler(SchedulerInterface):
             restore_pairs_dropped_invalid_before = (
                 self.kv_cache_manager.restore_events_dropped_invalid
             )
-            self.kv_cache_manager.apply_elastic_restore_events(
+            block_table_remaps = self.kv_cache_manager.apply_elastic_restore_events(
                 kv_connector_output.elastic_restore_completed_events
             )
+            if block_table_remaps:
+                if not hasattr(self, "_pending_elastic_block_table_remaps"):
+                    self._pending_elastic_block_table_remaps = []
+                self._pending_elastic_block_table_remaps.extend(block_table_remaps)
             self._run_summary_restore_pairs_completed_sum += max(
                 0,
                 self.kv_cache_manager.restore_success_pairs

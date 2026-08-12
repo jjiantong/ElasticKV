@@ -27,3 +27,15 @@ class ElasticKVRestoreCompletedEvent:
     target_gpu_block_id2: int
     success: bool
     error_message: str | None = None
+
+
+@dataclass(frozen=True)
+class ElasticKVBlockTableRemap:
+    """Sparse scheduler-to-worker mapping update committed by a COW restore."""
+
+    request_id: str
+    pair_id: int
+    pair_id_in_req: int
+    kv_cache_group_index: int
+    target_gpu_block_id1: int
+    target_gpu_block_id2: int

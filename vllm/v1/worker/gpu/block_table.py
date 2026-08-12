@@ -88,6 +88,24 @@ class BlockTables:
             self.block_tables[i].stage_write(req_index, start, block_ids)
             self.num_blocks.np[i, req_index] = start + len(block_ids)
 
+    def update_block_ids(
+        self,
+        req_index: int,
+        kv_cache_group_index: int,
+        start_block_idx: int,
+        block_ids: list[int],
+    ) -> None:
+        end = start_block_idx + len(block_ids)
+        if end > self.num_blocks.np[kv_cache_group_index, req_index]:
+            raise IndexError(
+                "block-table remap is outside the populated request row: "
+                f"req_index={req_index} group={kv_cache_group_index} "
+                f"start={start_block_idx} end={end}"
+            )
+        self.block_tables[kv_cache_group_index].stage_write(
+            req_index, start_block_idx, block_ids
+        )
+
     def apply_staged_writes(self) -> None:
         # TODO(woosuk): This can be inefficient since it launches one kernel per
         # block table. Implement a kernel to handle all block tables at once.

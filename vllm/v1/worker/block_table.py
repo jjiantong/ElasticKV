@@ -119,6 +119,31 @@ class BlockTable:
         self.num_blocks_per_row[row_idx] = 0
         self.append_row(block_ids, row_idx)
 
+    def update_row_blocks(
+        self,
+        block_ids: list[int],
+        row_idx: int,
+        start_block_idx: int,
+    ) -> None:
+        """Overwrite existing KV-manager block entries without rebuilding a row."""
+        if not block_ids:
+            return
+
+        if self.use_hybrid_blocks:
+            block_ids = self.map_to_kernel_blocks(
+                np.array(block_ids), self.blocks_per_kv_block, self._kernel_block_arange
+            ).tolist()
+
+        start = start_block_idx * self.blocks_per_kv_block
+        end = start + len(block_ids)
+        if end > self.num_blocks_per_row[row_idx]:
+            raise IndexError(
+                "block-table remap is outside the populated request row: "
+                f"row_idx={row_idx} start={start} end={end} "
+                f"num_blocks={self.num_blocks_per_row[row_idx]}"
+            )
+        self.block_table.np[row_idx, start:end] = block_ids
+
     def move_row(self, src: int, tgt: int) -> None:
         num_blocks = self.num_blocks_per_row[src]
         block_table_np = self.block_table.np
@@ -310,6 +335,17 @@ class MultiGroupBlockTable:
     def add_row(self, block_ids: tuple[list[int], ...], row_idx: int) -> None:
         for i, block_table in enumerate(self.block_tables):
             block_table.add_row(block_ids[i], row_idx)
+
+    def update_row_blocks(
+        self,
+        kv_cache_group_index: int,
+        block_ids: list[int],
+        row_idx: int,
+        start_block_idx: int,
+    ) -> None:
+        self.block_tables[kv_cache_group_index].update_row_blocks(
+            block_ids, row_idx, start_block_idx
+        )
 
     def move_row(self, src: int, tgt: int) -> None:
         for block_table in self.block_tables:

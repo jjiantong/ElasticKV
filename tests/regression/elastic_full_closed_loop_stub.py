@@ -713,7 +713,7 @@ def test_manager_restore_cow_from_base_pair():
     assert request_blocks[0].block_id == 11
     assert request_blocks[1].is_null is True
 
-    manager.apply_elastic_restore_events(
+    block_table_remaps = manager.apply_elastic_restore_events(
         [
             restore_mod.ElasticKVRestoreCompletedEvent(
                 request_id="req-restore",
@@ -730,6 +730,8 @@ def test_manager_restore_cow_from_base_pair():
     assert request_blocks[0].block_id == restore_intent.target_gpu_block_id1
     assert request_blocks[1].block_id == restore_intent.target_gpu_block_id2
     assert manager.restore_cow_swaps == 1
+    assert manager.restore_old_base_blocks_freed == 0
+    manager.acknowledge_elastic_block_table_remaps(block_table_remaps)
     assert manager.restore_old_base_blocks_freed == 1
     assert manager.restore_events_completed == 1
     assert manager.restore_events_applied_success == 1

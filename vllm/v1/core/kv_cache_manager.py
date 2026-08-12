@@ -24,7 +24,10 @@ from vllm.v1.core.sched.output import (
 )
 from vllm.v1.kv_cache_interface import CrossAttentionSpec, KVCacheConfig
 from vllm.v1.kv_offload.elastic_cpu_backing import ElasticKVBackupCompletedEvent
-from vllm.v1.kv_offload.elastic_restore import ElasticKVRestoreCompletedEvent
+from vllm.v1.kv_offload.elastic_restore import (
+    ElasticKVBlockTableRemap,
+    ElasticKVRestoreCompletedEvent,
+)
 from vllm.v1.metrics.stats import PrefixCacheStats
 from vllm.v1.request import Request
 
@@ -217,6 +220,9 @@ class KVCacheManager:
         self._last_restore_debug_log_at: float | None = None
         self._cpu_full_backup_mismatch_events_total = 0
         self._pending_restore_targets: dict[tuple[str, int], tuple[KVCacheBlock, KVCacheBlock]] = {}
+        self._pending_restore_old_blocks: dict[
+            ElasticKVBlockTableRemap, KVCacheBlock
+        ] = {}
         self.free_demotion_successes = 0
         self.free_demoted_pairs = 0
         self.free_demoted_blocks = 0
@@ -1408,9 +1414,36 @@ class KVCacheManager:
                 self._elastic_transition_failed_event_count += 1
         self._maybe_log_backup_debug_summary()
 
-    def apply_elastic_restore_events(self, events: Sequence[ElasticKVRestoreCompletedEvent]) -> None:
+    def _ensure_restore_remap_fields_initialized(self) -> None:
+        # Some focused tests construct the manager without calling __init__.
+        if not hasattr(self, "_pending_restore_old_blocks"):
+            self._pending_restore_old_blocks = {}
+
+    def acknowledge_elastic_block_table_remaps(
+        self, remaps: Sequence[ElasticKVBlockTableRemap]
+    ) -> None:
+        """Release COW source pages after every worker applied the remap."""
+        if not remaps:
+            return
         self._ensure_restore_debug_fields_initialized()
+        self._ensure_restore_remap_fields_initialized()
+        old_blocks = [
+            old_block
+            for remap in remaps
+            if (old_block := self._pending_restore_old_blocks.pop(remap, None))
+            is not None
+        ]
+        if old_blocks:
+            self.block_pool.free_blocks(old_blocks)
+            self.restore_old_base_blocks_freed += len(old_blocks)
+
+    def apply_elastic_restore_events(
+        self, events: Sequence[ElasticKVRestoreCompletedEvent]
+    ) -> list[ElasticKVBlockTableRemap]:
+        self._ensure_restore_debug_fields_initialized()
+        self._ensure_restore_remap_fields_initialized()
         dirty_request_ids: set[str] = set()
+        block_table_remaps: list[ElasticKVBlockTableRemap] = []
         for event in events:
             self.restore_events_completed += 1
             key = (event.request_id, event.pair_id)
@@ -1432,21 +1465,31 @@ class KVCacheManager:
                     if slot_idx_a >= len(request_blocks):
                         raise IndexError("restore target slot is out of range")
                     old_base_block = request_blocks[slot_idx_a]
-                    request_blocks[slot_idx_a] = target_block1
                     if slot_idx_b >= len(request_blocks):
                         raise IndexError("restore pair tail slot is out of range")
-                    request_blocks[slot_idx_b] = target_block2
-                    self.block_pool.free_blocks([old_base_block])
-                    self.restore_old_base_blocks_freed += 1
-                    self.restore_cow_swaps += 1
+                    if old_base_block.block_id != pair.pair_gpu_block_id1:
+                        raise ValueError(
+                            "restore source block does not match logical BASE state"
+                        )
+                    if not request_blocks[slot_idx_b].is_null:
+                        raise ValueError(
+                            "restore pair tail slot must contain the null block"
+                        )
+                    if (
+                        target_block1.block_id != event.target_gpu_block_id1
+                        or target_block2.block_id != event.target_gpu_block_id2
+                    ):
+                        raise ValueError(
+                            "restore completion block IDs do not match allocated targets"
+                        )
                 except Exception:
                     self.block_pool.free_blocks([target_block2, target_block1])
                     cleanup_status = self.logical_block_state_table.apply_restore_completion(
                         ElasticKVRestoreCompletedEvent(
                             request_id=event.request_id,
                             pair_id=event.pair_id,
-                            target_gpu_block_id1=event.target_gpu_block_id1,
-                            target_gpu_block_id2=event.target_gpu_block_id2,
+                            target_gpu_block_id1=target_block1.block_id,
+                            target_gpu_block_id2=target_block2.block_id,
                             success=False,
                             error_message="restore_apply_invalid_request_or_pair",
                         ),
@@ -1456,11 +1499,33 @@ class KVCacheManager:
                         dirty_request_ids.add(event.request_id)
                     self.restore_events_dropped_invalid += 1
                     continue
+                status = self.logical_block_state_table.apply_restore_completion(
+                    event, refresh=False
+                )
+                if status != "applied":
+                    raise RuntimeError(
+                        "successful restore completion did not update logical state"
+                    )
+                request_blocks[slot_idx_a] = target_block1
+                request_blocks[slot_idx_b] = target_block2
+                canonical_group_index = self._logical_block_canonical_group_index
+                assert canonical_group_index is not None
+                remap = ElasticKVBlockTableRemap(
+                    request_id=event.request_id,
+                    pair_id=event.pair_id,
+                    pair_id_in_req=pair.pair_id_in_req,
+                    kv_cache_group_index=canonical_group_index,
+                    target_gpu_block_id1=event.target_gpu_block_id1,
+                    target_gpu_block_id2=event.target_gpu_block_id2,
+                )
+                self._pending_restore_old_blocks[remap] = old_base_block
+                block_table_remaps.append(remap)
+                self.restore_cow_swaps += 1
             else:
                 self.block_pool.free_blocks([target_block2, target_block1])
-            status = self.logical_block_state_table.apply_restore_completion(
-                event, refresh=False
-            )
+                status = self.logical_block_state_table.apply_restore_completion(
+                    event, refresh=False
+                )
             if status == "applied":
                 dirty_request_ids.add(event.request_id)
                 self.restore_load_tasks_completed += 1
@@ -1472,6 +1537,7 @@ class KVCacheManager:
         for request_id in dirty_request_ids:
             self.logical_block_state_table._refresh_request_entry(request_id)
         self._maybe_log_restore_debug_summary()
+        return block_table_remaps
 
     def remove_skipped_blocks(
         self, request_id: str, total_computed_tokens: int

@@ -637,6 +637,27 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     req_index, req_new_block_ids, overwrite=False
                 )
 
+        # BASE -> FULL COW restore replaces existing logical slots, so it
+        # cannot use the append-only native new_block_ids path above.
+        for remap in scheduler_output.elastic_block_table_remaps:
+            if remap.request_id in scheduler_output.finished_req_ids:
+                continue
+            req_index = self.req_states.req_id_to_index.get(remap.request_id)
+            if req_index is None:
+                raise RuntimeError(
+                    "ElasticKV block-table remap references missing worker state: "
+                    f"request_id={remap.request_id} pair_id={remap.pair_id}"
+                )
+            self.block_tables.update_block_ids(
+                req_index=req_index,
+                kv_cache_group_index=remap.kv_cache_group_index,
+                start_block_idx=remap.pair_id_in_req * 2,
+                block_ids=[
+                    remap.target_gpu_block_id1,
+                    remap.target_gpu_block_id2,
+                ],
+            )
+
     def prepare_inputs(
         self,
         scheduler_output: SchedulerOutput,
