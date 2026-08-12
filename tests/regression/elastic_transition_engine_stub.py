@@ -181,7 +181,9 @@ def _hotpath_native_full_to_base_inplace_gpu_test(transition_mod) -> None:
         print("elastic_transition_gpu_tests_skipped")
         return
 
-    engine = transition_mod.ElasticTransitionEngine(device="cuda")
+    engine = transition_mod.ElasticTransitionEngine(
+        device=torch.device("cuda", torch.cuda.current_device())
+    )
     try:
         block_tensor = _make_full_tensor(4 * 256, torch.float16, "cuda").reshape(4, 256)
         original = block_tensor.clone()
@@ -232,8 +234,7 @@ def _hotpath_layout_analysis_tests(transition_mod) -> None:
         assert isinstance(failure, transition_mod.ElasticHotpathDemotionMetrics)
         assert failure.success is False
         assert failure.demoted_pairs == 0
-        assert failure.kernel1_time_ms == 0.0
-        assert failure.kernel2_time_ms == 0.0
+        assert failure.hotpath_demotion_kernel_launch_and_sync_time_ms == 0.0
     finally:
         engine.shutdown()
 
@@ -352,7 +353,6 @@ def main() -> None:
         pair_id=pair.pair_id,
         task_type=transition_mod.ElasticTransitionTaskType.GPU_NATIVE_TO_ELASTIC,
         success=True,
-        elapsed_ms=1.0,
     )
     assert table.apply_transition_completion(gpu_prepare_success) == "applied"
     assert pair.representation == block_mod.ElasticBlockRepresentation.ELASTIC_FULL
@@ -391,7 +391,6 @@ def main() -> None:
         pair_id=pair.pair_id,
         task_type=transition_mod.ElasticTransitionTaskType.CPU_NATIVE_TO_ELASTIC,
         success=True,
-        elapsed_ms=1.0,
     )
     assert table.apply_transition_completion(cpu_completion) == "applied"
     assert pair.cpu_representation == block_mod.ElasticBlockRepresentation.NATIVE_FULL

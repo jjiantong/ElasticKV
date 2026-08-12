@@ -68,7 +68,9 @@ from vllm.v1.worker.gpu.states import RequestState
 from vllm.v1.worker.gpu.structured_outputs import StructuredOutputsWorker
 from vllm.v1.worker.elastic_transition_engine import (
     ElasticTransitionEngine,
+    ElasticTransitionRegistry,
     ElasticTransitionTaskType,
+    build_elastic_transition_registry,
 )
 from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
 
@@ -189,6 +191,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.kv_connector: KVConnector = NO_OP_KV_CONNECTOR
         self.elastic_transition_engine = ElasticTransitionEngine(device=self.device)
         self.elastic_kv_caches_dict: dict[str, torch.Tensor] = {}
+        self.elastic_transition_registry: ElasticTransitionRegistry | None = None
 
     def _attach_transition_feedback(
         self, kv_connector_output: KVConnectorOutput | None
@@ -203,16 +206,41 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         return kv_connector_output
 
-    def _iter_unique_elastic_kv_cache_tensors(self) -> list[torch.Tensor]:
-        unique_tensors: list[torch.Tensor] = []
-        seen_ptrs: set[int] = set()
-        for tensor in self.elastic_kv_caches_dict.values():
-            ptr = tensor.untyped_storage().data_ptr()
-            if ptr in seen_ptrs:
+    def _initialize_elastic_transition_registry(
+        self, kv_cache_config: KVCacheConfig
+    ) -> None:
+        elastic_layer_names = {
+            layer_name
+            for layer_name, backend in self.attn_backends.items()
+            if backend.get_name() == "ELASTIC_TRITON_ATTN"
+        }
+        configured_names: set[str] = set()
+        alias_groups: list[tuple[torch.Tensor, ...]] = []
+        for cache_tensor in kv_cache_config.kv_cache_tensors:
+            names = tuple(cache_tensor.shared_by)
+            if not elastic_layer_names.intersection(names):
                 continue
-            seen_ptrs.add(ptr)
-            unique_tensors.append(tensor)
-        return unique_tensors
+            configured_names.update(names)
+            alias_groups.append(
+                tuple(self.elastic_kv_caches_dict[name] for name in names)
+            )
+        for name in elastic_layer_names - configured_names:
+            alias_groups.append((self.elastic_kv_caches_dict[name],))
+        self.elastic_transition_registry = build_elastic_transition_registry(
+            alias_groups
+        )
+
+    def _get_elastic_transition_registry(self) -> ElasticTransitionRegistry:
+        registry = getattr(self, "elastic_transition_registry", None)
+        if registry is None:
+            registry = build_elastic_transition_registry(
+                (tensor,) for tensor in self.elastic_kv_caches_dict.values()
+            )
+            self.elastic_transition_registry = registry
+        return registry
+
+    def _elastic_transition_physical_owners(self) -> tuple[torch.Tensor, ...]:
+        return self._get_elastic_transition_registry().physical_owners
 
     def _build_elastic_transition_tensor_groups(
         self,
@@ -224,29 +252,33 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         tensor_groups: list[
             tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
         ] = []
-        for tensor in self._iter_unique_elastic_kv_cache_tensors():
-            full_a = tensor[pair_gpu_block_id1]
-            full_b = tensor[pair_gpu_block_id2]
-            if task_type == ElasticTransitionTaskType.GPU_NATIVE_TO_ELASTIC:
-                tensor_groups.append(
-                    (
-                        full_a,
-                        full_b,
-                        full_a.view(torch.uint8).reshape(-1),
-                        full_b.view(torch.uint8).reshape(-1),
+        for tensor in self._elastic_transition_physical_owners():
+            for component in tensor.unbind(1):
+                full_a = component[pair_gpu_block_id1]
+                full_b = component[pair_gpu_block_id2]
+                if task_type == ElasticTransitionTaskType.GPU_NATIVE_TO_ELASTIC:
+                    tensor_groups.append(
+                        (
+                            full_a,
+                            full_b,
+                            full_a.view(torch.uint8).reshape(-1),
+                            full_b.view(torch.uint8).reshape(-1),
+                        )
                     )
-                )
-            elif task_type == ElasticTransitionTaskType.GPU_ELASTIC_TO_NATIVE:
-                tensor_groups.append(
-                    (
-                        full_a.view(torch.uint8).reshape(-1),
-                        full_b.view(torch.uint8).reshape(-1),
-                        full_a,
-                        full_b,
+                elif task_type == ElasticTransitionTaskType.GPU_ELASTIC_TO_NATIVE:
+                    tensor_groups.append(
+                        (
+                            full_a.view(torch.uint8).reshape(-1),
+                            full_b.view(torch.uint8).reshape(-1),
+                            full_a,
+                            full_b,
+                        )
                     )
-                )
-            else:
-                raise ValueError(f"Unsupported ElasticTransition task type: {task_type}")
+                else:
+                    raise ValueError(
+                        "Unsupported ElasticTransition task type: "
+                        f"{task_type}"
+                    )
         return tensor_groups
 
     def _submit_elastic_transition_tasks(
@@ -280,7 +312,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         pair_gpu_block_id2: list[int] | tuple[int, ...],
     ):
         return self.elastic_transition_engine.demote_native_full_pairs_to_base_inplace_sync(
-            block_tensors=tuple(self._iter_unique_elastic_kv_cache_tensors()),
+            transition_groups=(
+                self._get_elastic_transition_registry().hotpath_groups
+            ),
             pair_gpu_block_id1=pair_gpu_block_id1,
             pair_gpu_block_id2=pair_gpu_block_id2,
         )
@@ -370,6 +404,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         self.kv_connector = get_kv_connector(self.vllm_config, kv_caches_dict)
         self.elastic_kv_caches_dict = kv_caches_dict
+        self._initialize_elastic_transition_registry(kv_cache_config)
 
         # Attention groups are not supported.
         self.attn_groups = []  # type: ignore

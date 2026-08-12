@@ -11,6 +11,7 @@ bugs are fixed.
 from __future__ import annotations
 
 import contextlib
+import os
 import types
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -34,7 +35,10 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroupSpec,
     KVCacheTensor,
 )
-from vllm.v1.worker.elastic_transition_engine import ElasticTransitionEngine
+from vllm.v1.worker.elastic_transition_engine import (
+    ElasticTransitionEngine,
+    ElasticTransitionTaskType,
+)
 from vllm.v1.worker.gpu_model_runner import GPUModelRunner
 from vllm.v1.worker.kv_connector_model_runner_mixin import (
     KVConnectorModelRunnerMixin,
@@ -67,6 +71,7 @@ def _production_cache(
     *,
     num_physical_layers: int,
     exact_alias_for_layer0: bool = False,
+    num_blocks: int = BLOCKS,
 ) -> Iterator[_ProductionCacheHarness]:
     spec = AttentionSpec(
         block_size=BLOCK_SIZE,
@@ -83,14 +88,14 @@ def _production_cache(
             shared_by.append(f"{owner_name}_alias")
         cache_tensors.append(
             KVCacheTensor(
-                size=BLOCKS * spec.page_size_bytes,
+                size=num_blocks * spec.page_size_bytes,
                 shared_by=shared_by,
             )
         )
         semantic_names.extend(shared_by)
 
     kv_cache_config = KVCacheConfig(
-        num_blocks=BLOCKS,
+        num_blocks=num_blocks,
         kv_cache_tensors=cache_tensors,
         kv_cache_groups=[
             KVCacheGroupSpec(
@@ -118,7 +123,7 @@ def _production_cache(
     # Lock the test fixture to the production blocks-first allocation rather
     # than a convenient layer-major test-only tensor.
     assert backing.shape == (
-        BLOCKS,
+        num_blocks,
         num_physical_layers,
         2,
         BLOCK_SIZE,
@@ -135,7 +140,7 @@ def _production_cache(
     for owner_name in physical_owner_names:
         owner = kv_caches[owner_name]
         assert owner.shape == (
-            BLOCKS,
+            num_blocks,
             2,
             BLOCK_SIZE,
             NUM_KV_HEADS,
@@ -146,6 +151,8 @@ def _production_cache(
     runner = object.__new__(GPUModelRunner)
     runner.elastic_kv_caches_dict = kv_caches
     runner.elastic_transition_engine = ElasticTransitionEngine(device=DEVICE)
+    runner.attn_groups = [[attention_group]]
+    runner._initialize_elastic_transition_registry(kv_cache_config)
     runner._last_kv_use_event = None
     runner._last_kv_use_event_recorded = False
     try:
@@ -190,9 +197,14 @@ def _expected_base_container(
     original: torch.Tensor,
     *,
     kv_idx: int,
+    block_a: int = 0,
+    block_b: int = 1,
 ) -> torch.Tensor:
     return torch.cat(
-        (_high_bytes(original[0, kv_idx]), _high_bytes(original[1, kv_idx]))
+        (
+            _high_bytes(original[block_a, kv_idx]),
+            _high_bytes(original[block_b, kv_idx]),
+        )
     )
 
 
@@ -201,11 +213,23 @@ def _assert_owner_contract(
     original: torch.Tensor,
     *,
     context: str,
+    block_a: int = 0,
+    block_b: int = 1,
 ) -> None:
-    actual_k = owner[0, 0].view(torch.uint8).reshape(-1)
-    actual_v = owner[0, 1].view(torch.uint8).reshape(-1)
-    expected_k = _expected_base_container(original, kv_idx=0)
-    expected_v = _expected_base_container(original, kv_idx=1)
+    actual_k = owner[block_a, 0].view(torch.uint8).reshape(-1)
+    actual_v = owner[block_a, 1].view(torch.uint8).reshape(-1)
+    expected_k = _expected_base_container(
+        original,
+        kv_idx=0,
+        block_a=block_a,
+        block_b=block_b,
+    )
+    expected_v = _expected_base_container(
+        original,
+        kv_idx=1,
+        block_a=block_a,
+        block_b=block_b,
+    )
     assert torch.equal(actual_k, expected_k), (
         f"{context}: K container violates K_A_hi || K_B_hi"
     )
@@ -271,6 +295,12 @@ def test_exact_shared_by_alias_is_transitioned_exactly_once() -> None:
         assert alias.shape == owner.shape
         assert alias.stride() == owner.stride()
 
+        registry = harness.runner._get_elastic_transition_registry()
+        assert len(registry.physical_owners) == 1
+        assert registry.physical_owners[0] is owner
+        assert len(registry.hotpath_groups) == 1
+        assert registry.hotpath_groups[0].num_layers == 1
+
         originals = _fill_sentinels(harness)
         metrics = harness.runner.hotpath_demote_native_full_pairs_to_base_sync(
             [0], [1]
@@ -281,6 +311,237 @@ def test_exact_shared_by_alias_is_transitioned_exactly_once() -> None:
             originals["layer0"],
             context="exact shared_by owner",
         )
+
+
+def test_fused_hotpath_keeps_simultaneous_pairs_isolated() -> None:
+    """The fused pair axis must not cross-wire independent A/B pairs."""
+
+    with _production_cache(num_physical_layers=2) as harness:
+        originals: dict[str, torch.Tensor] = {}
+        for layer_idx, owner_name in enumerate(harness.physical_owner_names):
+            owner = harness.kv_caches[owner_name]
+            for block_idx in range(BLOCKS):
+                for kv_idx in range(2):
+                    sentinel_idx = layer_idx * BLOCKS * 2 + block_idx * 2 + kv_idx
+                    owner[block_idx, kv_idx].view(torch.int16).fill_(
+                        _signed_int16_bits(
+                            high_byte=sentinel_idx + 1,
+                            low_byte=0x80 + sentinel_idx,
+                        )
+                    )
+            originals[owner_name] = owner.clone()
+
+        metrics = harness.runner.hotpath_demote_native_full_pairs_to_base_sync(
+            [0, 2], [1, 3]
+        )
+        assert metrics.success is True
+        assert metrics.demoted_pairs == 2
+
+        for owner_name in harness.physical_owner_names:
+            owner = harness.kv_caches[owner_name]
+            original = originals[owner_name]
+            for pair_idx, (block_a, block_b) in enumerate(((0, 1), (2, 3))):
+                _assert_owner_contract(
+                    owner,
+                    original,
+                    context=f"{owner_name} pair{pair_idx}",
+                    block_a=block_a,
+                    block_b=block_b,
+                )
+
+
+def test_hotpath_waits_for_work_queued_after_cached_kv_event() -> None:
+    """The transition must follow the complete model-stream queue."""
+
+    with _production_cache(num_physical_layers=2) as harness:
+        # Warm the persistent ID buffers and both Triton modules so compilation
+        # cannot hide the ordering race exercised below.
+        warmup_metrics = (
+            harness.runner.hotpath_demote_native_full_pairs_to_base_sync(
+                [2], [3]
+            )
+        )
+        assert warmup_metrics.success is True
+        torch.cuda.synchronize(DEVICE)
+
+        for owner_name in harness.physical_owner_names:
+            harness.kv_caches[owner_name][:2].zero_()
+        torch.cuda.synchronize(DEVICE)
+
+        # This models production: the cached event was recorded after forward,
+        # then more asynchronous work was queued on the same CUDA stream before
+        # the synchronous demotion RPC arrived.
+        cached_kv_event = torch.cuda.Event()
+        cached_kv_event.record(torch.cuda.current_stream(DEVICE))
+        cached_kv_event.synchronize()
+        torch.cuda._sleep(200_000_000)
+
+        expected_high_bytes: dict[str, list[tuple[int, int]]] = {}
+        for layer_idx, owner_name in enumerate(harness.physical_owner_names):
+            owner = harness.kv_caches[owner_name]
+            layer_expected: list[tuple[int, int]] = []
+            for kv_idx in range(2):
+                high_a = 0x20 + layer_idx * 4 + kv_idx
+                high_b = 0x60 + layer_idx * 4 + kv_idx
+                owner[0, kv_idx].view(torch.int16).fill_(
+                    _signed_int16_bits(high_a, 0xA0 + kv_idx)
+                )
+                owner[1, kv_idx].view(torch.int16).fill_(
+                    _signed_int16_bits(high_b, 0xB0 + kv_idx)
+                )
+                layer_expected.append((high_a, high_b))
+            expected_high_bytes[owner_name] = layer_expected
+
+        registry = harness.runner._get_elastic_transition_registry()
+        engine = harness.runner.elastic_transition_engine
+        metrics = engine.demote_native_full_pairs_to_base_inplace_sync(
+            transition_groups=registry.hotpath_groups,
+            pair_gpu_block_id1=[0],
+            pair_gpu_block_id2=[1],
+            last_kv_use_event=cached_kv_event,
+        )
+        assert metrics.success is True
+        torch.cuda.synchronize(DEVICE)
+
+        for owner_name in harness.physical_owner_names:
+            owner = harness.kv_caches[owner_name]
+            component_elements = owner[0, 0].numel()
+            for kv_idx, (high_a, high_b) in enumerate(
+                expected_high_bytes[owner_name]
+            ):
+                expected = torch.cat(
+                    (
+                        torch.full(
+                            (component_elements,),
+                            high_a,
+                            dtype=torch.uint8,
+                            device=DEVICE,
+                        ),
+                        torch.full(
+                            (component_elements,),
+                            high_b,
+                            dtype=torch.uint8,
+                            device=DEVICE,
+                        ),
+                    )
+                )
+                actual = owner[0, kv_idx].view(torch.uint8).reshape(-1)
+                assert torch.equal(actual, expected), (
+                    f"{owner_name} K/V component {kv_idx} transitioned before "
+                    "work queued after the cached KV event"
+                )
+
+
+@pytest.mark.skipif(
+    os.environ.get("ELASTICKV_RUN_LARGE_GPU_REGRESSION") != "1",
+    reason="requires a 2.25 GiB production-stride allocation",
+)
+def test_production_hotpath_large_physical_block_ids_are_byte_exact() -> None:
+    """Cover the maximum batch immediately beyond signed 32-bit offsets."""
+
+    # A 32-layer Llama cache has a 2 MiB cross-layer physical-block stride.
+    # Block 1024 therefore starts at byte offset 2**31, where multiplying an
+    # int32 block ID by the stride wraps and produces an invalid GPU address.
+    block_ids_a = list(range(1024, 1088))
+    block_ids_b = list(range(1088, 1152))
+    block_a = block_ids_a[-1]
+    block_b = block_ids_b[-1]
+    with _production_cache(
+        num_physical_layers=32,
+        num_blocks=block_b + 1,
+    ) as harness:
+        group = harness.runner._get_elastic_transition_registry().hotpath_groups[0]
+        assert group.block_stride_bytes == 2 * 1024 * 1024
+        assert block_ids_a[0] * group.block_stride_bytes == 2**31
+        originals: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+        for layer_idx, owner_name in enumerate(harness.physical_owner_names):
+            owner = harness.kv_caches[owner_name]
+            for kv_idx in range(2):
+                owner[block_a, kv_idx].view(torch.int16).fill_(
+                    _signed_int16_bits(
+                        high_byte=0x20 + layer_idx * 2 + kv_idx,
+                        low_byte=0x60 + kv_idx,
+                    )
+                )
+                owner[block_b, kv_idx].view(torch.int16).fill_(
+                    _signed_int16_bits(
+                        high_byte=0x80 + layer_idx * 2 + kv_idx,
+                        low_byte=0xA0 + kv_idx,
+                    )
+                )
+            originals[owner_name] = (
+                owner[block_a].clone(),
+                owner[block_b].clone(),
+            )
+
+        metrics = harness.runner.hotpath_demote_native_full_pairs_to_base_sync(
+            block_ids_a, block_ids_b
+        )
+        assert metrics.success is True
+        assert metrics.demoted_pairs == len(block_ids_a)
+
+        for owner_name in harness.physical_owner_names:
+            owner = harness.kv_caches[owner_name]
+            original_a, original_b = originals[owner_name]
+            original = torch.stack((original_a, original_b))
+            actual_k = owner[block_a, 0].view(torch.uint8).reshape(-1)
+            actual_v = owner[block_a, 1].view(torch.uint8).reshape(-1)
+            assert torch.equal(
+                actual_k,
+                _expected_base_container(original, kv_idx=0),
+            ), f"{owner_name}: large-ID K packing mismatch"
+            assert torch.equal(
+                actual_v,
+                _expected_base_container(original, kv_idx=1),
+            ), f"{owner_name}: large-ID V packing mismatch"
+
+
+def test_non_hotpath_tensor_groups_round_trip_layers_and_kv_components() -> None:
+    """Production K/V groups must materialize each component without cross-wire."""
+
+    with _production_cache(num_physical_layers=2) as harness:
+        originals = _fill_sentinels(harness)
+        prepare_groups = harness.runner._build_elastic_transition_tensor_groups(
+            task_type=ElasticTransitionTaskType.GPU_NATIVE_TO_ELASTIC,
+            pair_gpu_block_id1=0,
+            pair_gpu_block_id2=1,
+        )
+        assert len(prepare_groups) == 2 * len(harness.physical_owner_names)
+
+        for layer_idx, owner_name in enumerate(harness.physical_owner_names):
+            owner = harness.kv_caches[owner_name]
+            for kv_idx in range(2):
+                group = prepare_groups[layer_idx * 2 + kv_idx]
+                assert group[0].data_ptr() == owner[0, kv_idx].data_ptr()
+                assert group[1].data_ptr() == owner[1, kv_idx].data_ptr()
+
+        harness.runner.elastic_transition_engine._run_gpu_prepare(
+            tuple(prepare_groups)
+        )
+        for owner_name in harness.physical_owner_names:
+            _assert_owner_contract(
+                harness.kv_caches[owner_name],
+                originals[owner_name],
+                context=f"{owner_name} non-hotpath prepare",
+            )
+
+        restore_groups = harness.runner._build_elastic_transition_tensor_groups(
+            task_type=ElasticTransitionTaskType.GPU_ELASTIC_TO_NATIVE,
+            pair_gpu_block_id1=0,
+            pair_gpu_block_id2=1,
+        )
+        assert len(restore_groups) == len(prepare_groups)
+        harness.runner.elastic_transition_engine._run_gpu_restore(
+            tuple(restore_groups)
+        )
+
+        for owner_name in harness.physical_owner_names:
+            actual = harness.kv_caches[owner_name]
+            original = originals[owner_name]
+            assert torch.equal(
+                actual[:2].view(torch.uint8),
+                original[:2].view(torch.uint8),
+            ), f"{owner_name}: prepare/materialize round-trip changed FULL bytes"
 
 
 def _truncate_low8(tensor: torch.Tensor) -> torch.Tensor:

@@ -6,6 +6,7 @@ from __future__ import annotations
 import logging
 import os
 import time
+from collections.abc import Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from enum import Enum
@@ -121,54 +122,269 @@ class _HotpathBlockTensorLayout:
     block_bytes: int
 
 
+@dataclass(frozen=True)
+class ElasticHotpathTransitionGroup:
+    """One fused FULL -> BASE physical allocation group.
+
+    ``byte_blocks`` points at layer zero of a blocks-first allocation. Layers
+    and K/V components are regular, non-overlapping regions within each
+    physical block, so one Triton grid can cover the whole group.
+    """
+
+    byte_blocks: torch.Tensor
+    num_blocks: int
+    num_layers: int
+    num_components: int
+    block_stride_bytes: int
+    layer_stride_bytes: int
+    component_stride_bytes: int
+    component_elements: int
+
+
+@dataclass(frozen=True)
+class ElasticTransitionRegistry:
+    physical_owners: tuple[torch.Tensor, ...]
+    hotpath_groups: tuple[ElasticHotpathTransitionGroup, ...]
+
+
+def _tensor_view_identity(tensor: torch.Tensor) -> tuple[object, ...]:
+    return (
+        tensor.device,
+        tensor.untyped_storage().data_ptr(),
+        tensor.data_ptr(),
+        tensor.storage_offset(),
+        tuple(tensor.shape),
+        tuple(tensor.stride()),
+        tensor.dtype,
+    )
+
+
+def _validate_hotpath_physical_owner(tensor: torch.Tensor) -> tuple[int, int]:
+    if tensor.layout != torch.strided:
+        raise ValueError("Elastic transition owners must use strided layout")
+    if tensor.dtype not in SUPPORTED_16BIT_DTYPES:
+        raise TypeError(
+            "Elastic transition owners must use a raw 16-bit dtype, got "
+            f"{tensor.dtype!s}"
+        )
+    if tensor.ndim < 3 or tensor.shape[1] != 2:
+        raise ValueError(
+            "Elastic transition owners must have [blocks, 2(K/V), ...] "
+            f"shape, got {tuple(tensor.shape)}"
+        )
+    if tensor.shape[0] <= 0:
+        raise ValueError("Elastic transition owners must contain physical blocks")
+
+    block = tensor[0]
+    component = tensor[0, 0]
+    if not block.is_contiguous() or not component.is_contiguous():
+        raise ValueError(
+            "Elastic transition requires block-inner-contiguous K/V owners; "
+            f"shape={tuple(tensor.shape)} stride={tuple(tensor.stride())}"
+        )
+    component_elements = int(component.numel())
+    block_elements = int(block.numel())
+    if block_elements != 2 * component_elements:
+        raise ValueError("Elastic transition owner has an invalid K/V block size")
+    if int(tensor.stride(1)) != component_elements:
+        raise ValueError(
+            "Elastic transition requires adjacent homogeneous K/V components"
+        )
+    if int(tensor.stride(0)) < block_elements:
+        raise ValueError("Elastic transition owner has overlapping physical blocks")
+    try:
+        tensor.view(torch.uint8)
+    except RuntimeError as exc:
+        raise ValueError(
+            "Elastic transition owner cannot be reinterpreted as bytes"
+        ) from exc
+    return block_elements, component_elements
+
+
+def build_elastic_transition_registry(
+    tensor_alias_groups: Iterable[Iterable[torch.Tensor]],
+) -> ElasticTransitionRegistry:
+    """Build immutable physical-owner metadata outside the demotion hotpath.
+
+    Each input group describes semantic names that allocation/config says are
+    exact aliases. Distinct views are retained even when they share backing
+    storage. Exact aliases are registered once. Any other same-storage layout
+    must form the regular blocks-first layer sequence or initialization fails.
+    """
+
+    physical_owners: list[torch.Tensor] = []
+    seen_identities: set[tuple[object, ...]] = set()
+    for alias_group_idx, aliases_iter in enumerate(tensor_alias_groups):
+        aliases = tuple(aliases_iter)
+        if not aliases:
+            raise ValueError(
+                f"Elastic transition alias group {alias_group_idx} is empty"
+            )
+        identity = _tensor_view_identity(aliases[0])
+        for alias in aliases[1:]:
+            if _tensor_view_identity(alias) != identity:
+                raise ValueError(
+                    "Elastic transition shared_by group contains non-exact "
+                    f"tensor views at group {alias_group_idx}"
+                )
+        if identity in seen_identities:
+            continue
+        seen_identities.add(identity)
+        _validate_hotpath_physical_owner(aliases[0])
+        physical_owners.append(aliases[0])
+
+    if not physical_owners:
+        return ElasticTransitionRegistry(physical_owners=(), hotpath_groups=())
+
+    storage_buckets: dict[tuple[torch.device, int], list[torch.Tensor]] = {}
+    for owner in physical_owners:
+        storage_key = (owner.device, owner.untyped_storage().data_ptr())
+        storage_buckets.setdefault(storage_key, []).append(owner)
+
+    hotpath_groups: list[ElasticHotpathTransitionGroup] = []
+    for owners in storage_buckets.values():
+        owners.sort(key=lambda tensor: tensor.storage_offset())
+        first = owners[0]
+        first_shape = tuple(first.shape)
+        first_stride = tuple(first.stride())
+        block_elements, component_elements = _validate_hotpath_physical_owner(
+            first
+        )
+        for owner in owners[1:]:
+            if (
+                owner.dtype != first.dtype
+                or tuple(owner.shape) != first_shape
+                or tuple(owner.stride()) != first_stride
+            ):
+                raise ValueError(
+                    "Elastic transition found incompatible views on one backing "
+                    "storage; refusing ambiguous/partial overlap"
+                )
+            _validate_hotpath_physical_owner(owner)
+
+        first_offset = int(first.storage_offset())
+        expected_offsets = [
+            first_offset + layer_idx * block_elements
+            for layer_idx in range(len(owners))
+        ]
+        actual_offsets = [int(owner.storage_offset()) for owner in owners]
+        if actual_offsets != expected_offsets:
+            raise ValueError(
+                "Elastic transition found irregular same-storage layer views; "
+                "refusing ambiguous/partial overlap"
+            )
+        block_stride_elements = int(first.stride(0))
+        if len(owners) * block_elements != block_stride_elements:
+            raise ValueError(
+                "Elastic transition physical owners do not exactly cover the "
+                "blocks-first layer region"
+            )
+
+        element_size = first.element_size()
+        required_storage_elements = (
+            first_offset
+            + (int(first.shape[0]) - 1) * block_stride_elements
+            + len(owners) * block_elements
+        )
+        required_storage_bytes = required_storage_elements * element_size
+        if required_storage_bytes > first.untyped_storage().nbytes():
+            raise ValueError(
+                "Elastic transition physical group exceeds its backing storage"
+            )
+        hotpath_groups.append(
+            ElasticHotpathTransitionGroup(
+                byte_blocks=first.view(torch.uint8),
+                num_blocks=int(first.shape[0]),
+                num_layers=len(owners),
+                num_components=2,
+                block_stride_bytes=block_stride_elements * element_size,
+                layer_stride_bytes=block_elements * element_size,
+                component_stride_bytes=component_elements * element_size,
+                component_elements=component_elements,
+            )
+        )
+
+    return ElasticTransitionRegistry(
+        physical_owners=tuple(physical_owners),
+        hotpath_groups=tuple(hotpath_groups),
+    )
+
+
 if HAS_TRITON:
 
+    # Keep the historical profiler-visible kernel names so pre/post-fix
+    # anchors remain directly comparable. The first kernel now stages A.high
+    # into disposable B.low; it never writes overlapping bytes in A.
     @triton.jit
     def _hotpath_pack_a_inplace_kernel(
         blocks_ptr,
         block_stride,
-        block_ids_ptr,
+        layer_stride,
+        component_stride,
+        block_ids_a_ptr,
+        block_ids_b_ptr,
         num_pairs,
-        half_bytes,
-        chunk_bytes: tl.constexpr,
+        component_elements,
+        num_components: tl.constexpr,
+        tile_elements: tl.constexpr,
     ):
         pair_idx = tl.program_id(0)
+        unit_idx = tl.program_id(1)
+        tile_idx = tl.program_id(2)
         if pair_idx >= num_pairs:
             return
-        block_id = tl.load(block_ids_ptr + pair_idx)
-        block_base = blocks_ptr + block_id * block_stride
-        chunk_start = 0
-        while chunk_start < half_bytes:
-            offs = chunk_start + tl.arange(0, chunk_bytes)
-            mask = offs < half_bytes
-            src = tl.load(block_base + offs * 2 + 1, mask=mask, other=0)
-            tl.store(block_base + offs, src, mask=mask)
-            chunk_start += chunk_bytes
+        block_id_a = tl.load(block_ids_a_ptr + pair_idx).to(tl.int64)
+        block_id_b = tl.load(block_ids_b_ptr + pair_idx).to(tl.int64)
+        layer_idx = (unit_idx // num_components).to(tl.int64)
+        component_idx = (unit_idx % num_components).to(tl.int64)
+        unit_offset = layer_idx * layer_stride + component_idx * component_stride
+        block_a_base = blocks_ptr + block_id_a * block_stride + unit_offset
+        block_b_base = blocks_ptr + block_id_b * block_stride + unit_offset
+        offs = tile_idx * tile_elements + tl.arange(0, tile_elements)
+        mask = offs < component_elements
+        saved_a_high = tl.load(
+            block_a_base + offs * 2 + 1, mask=mask, other=0
+        )
+        tl.store(block_b_base + offs * 2, saved_a_high, mask=mask)
 
 
     @triton.jit
     def _hotpath_pack_b_to_a_kernel(
         blocks_ptr,
         block_stride,
+        layer_stride,
+        component_stride,
         block_ids_a_ptr,
         block_ids_b_ptr,
         num_pairs,
-        half_bytes,
-        chunk_bytes: tl.constexpr,
+        component_elements,
+        num_components: tl.constexpr,
+        tile_elements: tl.constexpr,
     ):
         pair_idx = tl.program_id(0)
-        chunk_idx = tl.program_id(1)
+        unit_idx = tl.program_id(1)
+        tile_idx = tl.program_id(2)
         if pair_idx >= num_pairs:
             return
-        block_id_a = tl.load(block_ids_a_ptr + pair_idx)
-        block_id_b = tl.load(block_ids_b_ptr + pair_idx)
-        block_a_base = blocks_ptr + block_id_a * block_stride
-        block_b_base = blocks_ptr + block_id_b * block_stride
-        chunk_start = chunk_idx * chunk_bytes
-        offs = chunk_start + tl.arange(0, chunk_bytes)
-        mask = offs < half_bytes
-        src = tl.load(block_b_base + offs * 2 + 1, mask=mask, other=0)
-        tl.store(block_a_base + half_bytes + offs, src, mask=mask)
+        block_id_a = tl.load(block_ids_a_ptr + pair_idx).to(tl.int64)
+        block_id_b = tl.load(block_ids_b_ptr + pair_idx).to(tl.int64)
+        layer_idx = (unit_idx // num_components).to(tl.int64)
+        component_idx = (unit_idx % num_components).to(tl.int64)
+        unit_offset = layer_idx * layer_stride + component_idx * component_stride
+        block_a_base = blocks_ptr + block_id_a * block_stride + unit_offset
+        block_b_base = blocks_ptr + block_id_b * block_stride + unit_offset
+        offs = tile_idx * tile_elements + tl.arange(0, tile_elements)
+        mask = offs < component_elements
+        saved_a_high = tl.load(block_b_base + offs * 2, mask=mask, other=0)
+        original_b_high = tl.load(
+            block_b_base + offs * 2 + 1, mask=mask, other=0
+        )
+        tl.store(block_a_base + offs, saved_a_high, mask=mask)
+        tl.store(
+            block_a_base + component_elements + offs,
+            original_b_high,
+            mask=mask,
+        )
 
 
 def _require_supported_full_tensor(tensor: torch.Tensor, name: str) -> None:
@@ -431,6 +647,7 @@ class ElasticTransitionEngine:
         self._hotpath_block_ids_b: torch.Tensor | None = None
         self._hotpath_block_ids_a_cpu: torch.Tensor | None = None
         self._hotpath_block_ids_b_cpu: torch.Tensor | None = None
+        self._hotpath_seen_block_ids: set[int] = set()
         self._hotpath_cpu_ids_pin_memory = is_pin_memory_available()
         self._hotpath_layout_warning_emitted = False
 
@@ -624,7 +841,10 @@ class ElasticTransitionEngine:
     def demote_native_full_pairs_to_base_inplace_sync(
         self,
         *,
-        block_tensors: list[torch.Tensor] | tuple[torch.Tensor, ...],
+        transition_groups: (
+            tuple[ElasticHotpathTransitionGroup, ...] | None
+        ) = None,
+        block_tensors: list[torch.Tensor] | tuple[torch.Tensor, ...] | None = None,
         pair_gpu_block_id1: list[int] | tuple[int, ...],
         pair_gpu_block_id2: list[int] | tuple[int, ...],
         last_kv_use_event: torch.cuda.Event | None = None,
@@ -644,7 +864,13 @@ class ElasticTransitionEngine:
             return ElasticHotpathDemotionMetrics(
                 demoted_pairs=0,
             )
-        if not block_tensors:
+        if transition_groups is not None and block_tensors is not None:
+            raise ValueError(
+                "Pass either transition_groups or legacy block_tensors, not both"
+            )
+        if (transition_groups is not None and not transition_groups) or (
+            transition_groups is None and not block_tensors
+        ):
             return self._make_hotpath_failure_metrics(
                 failure_reason="no_eligible_tensors"
             )
@@ -660,14 +886,45 @@ class ElasticTransitionEngine:
         if self._hotpath_timing_debug:
             ids_prepare_t0 = time.perf_counter()
             layout_analyze_t0 = time.perf_counter()
-        analyzed_layouts: list[_HotpathBlockTensorLayout] = []
-        for tensor in block_tensors:
-            layout_or_failure = self._analyze_hotpath_block_tensor_layout(tensor)
-            if isinstance(layout_or_failure, ElasticHotpathDemotionMetrics):
-                return layout_or_failure
-            analyzed_layouts.append(layout_or_failure)
+        if transition_groups is None:
+            legacy_groups: list[ElasticHotpathTransitionGroup] = []
+            assert block_tensors is not None
+            for tensor in block_tensors:
+                layout_or_failure = self._analyze_hotpath_block_tensor_layout(
+                    tensor
+                )
+                if isinstance(
+                    layout_or_failure, ElasticHotpathDemotionMetrics
+                ):
+                    return layout_or_failure
+                legacy_groups.append(
+                    ElasticHotpathTransitionGroup(
+                        byte_blocks=layout_or_failure.byte_blocks,
+                        num_blocks=int(tensor.shape[0]),
+                        num_layers=1,
+                        num_components=1,
+                        block_stride_bytes=(
+                            layout_or_failure.byte_block_stride
+                        ),
+                        layer_stride_bytes=layout_or_failure.block_bytes,
+                        component_stride_bytes=layout_or_failure.block_bytes,
+                        component_elements=layout_or_failure.block_numel,
+                    )
+                )
+            transition_groups = tuple(legacy_groups)
         if self._hotpath_timing_debug:
-            layout_analyze_time_ms = (time.perf_counter() - layout_analyze_t0) * 1000.0
+            layout_analyze_time_ms = (
+                time.perf_counter() - layout_analyze_t0
+            ) * 1000.0
+
+        assert transition_groups is not None
+        max_block_id = transition_groups[0].num_blocks - 1
+        for group in transition_groups:
+            if group.byte_blocks.device != self.device:
+                raise ValueError(
+                    "Hot-path transition registry device does not match engine"
+                )
+            max_block_id = min(max_block_id, group.num_blocks - 1)
 
         if self._hotpath_timing_debug:
             ids_gpu_alloc_t0 = time.perf_counter()
@@ -680,28 +937,43 @@ class ElasticTransitionEngine:
         ids_a_cpu_buf, ids_b_cpu_buf = self._get_hotpath_block_id_cpu_buffers(num_pairs)
         ids_a_cpu_view = ids_a_cpu_buf[:num_pairs]
         ids_b_cpu_view = ids_b_cpu_buf[:num_pairs]
-        for idx, block_id in enumerate(pair_gpu_block_id1):
-            ids_a_cpu_view[idx] = int(block_id)
-        for idx, block_id in enumerate(pair_gpu_block_id2):
-            ids_b_cpu_view[idx] = int(block_id)
+        seen_block_ids = self._hotpath_seen_block_ids
+        seen_block_ids.clear()
+        for idx, raw_block_id in enumerate(pair_gpu_block_id1):
+            block_id = int(raw_block_id)
+            if block_id < 0 or block_id > max_block_id:
+                raise ValueError("Hot-path demotion block ID is out of range")
+            if block_id in seen_block_ids:
+                raise ValueError(
+                    "Hot-path demotion requires all A/B block IDs in a batch "
+                    "to be distinct"
+                )
+            seen_block_ids.add(block_id)
+            ids_a_cpu_view[idx] = block_id
+        for idx, raw_block_id in enumerate(pair_gpu_block_id2):
+            block_id = int(raw_block_id)
+            if block_id < 0 or block_id > max_block_id:
+                raise ValueError("Hot-path demotion block ID is out of range")
+            if block_id in seen_block_ids:
+                raise ValueError(
+                    "Hot-path demotion requires all A/B block IDs in a batch "
+                    "to be distinct"
+                )
+            seen_block_ids.add(block_id)
+            ids_b_cpu_view[idx] = block_id
         if self._hotpath_timing_debug:
             ids_cpu_build_time_ms = (time.perf_counter() - ids_cpu_build_t0) * 1000.0
 
         ids_a_view = ids_a_buf[:num_pairs]
         ids_b_view = ids_b_buf[:num_pairs]
 
-        stream = self._prepare_stream
-        assert stream is not None
-        if last_kv_use_event is not None:
-            stream.wait_event(last_kv_use_event)
-        else:
-            if self._hotpath_timing_debug:
-                wait_current_stream_t0 = time.perf_counter()
-            stream.wait_stream(torch.cuda.current_stream(self.device))
-            if self._hotpath_timing_debug:
-                wait_current_stream_time_ms = (
-                    time.perf_counter() - wait_current_stream_t0
-                ) * 1000.0
+        # The cached event is recorded immediately after model.forward(), but
+        # production async scheduling can enqueue more work on the model stream
+        # before this synchronous RPC runs. Launch on that same stream so the
+        # transition is ordered after the complete queue, rather than only the
+        # prefix covered by ``last_kv_use_event``. The existing completion wait
+        # below still gates metadata commit and B release.
+        stream = torch.cuda.current_stream(self.device)
         completion_event = torch.cuda.Event(enable_timing=False)
 
         if self._hotpath_timing_debug:
@@ -714,31 +986,39 @@ class ElasticTransitionEngine:
             if self._hotpath_timing_debug:
                 ids_h2d_copy_time_ms = (time.perf_counter() - ids_h2d_copy_t0) * 1000.0
                 ids_prepare_time_ms = (time.perf_counter() - ids_prepare_t0) * 1000.0
-            for layout in analyzed_layouts:
-                half_bytes = layout.block_bytes // 2
-                grid = (num_pairs,)
+            for group in transition_groups:
+                num_units = group.num_layers * group.num_components
+                num_tiles = triton.cdiv(group.component_elements, 1024)
+                grid = (num_pairs, num_units, num_tiles)
                 _hotpath_pack_a_inplace_kernel[grid](
-                    layout.byte_blocks,
-                    layout.byte_block_stride,
-                    ids_a_view,
-                    num_pairs,
-                    half_bytes,
-                    chunk_bytes=128,
-                    num_warps=4,
-                )
-            for layout in analyzed_layouts:
-                half_bytes = layout.block_bytes // 2
-                num_chunks = triton.cdiv(half_bytes, 128)
-                grid = (num_pairs, num_chunks)
-                _hotpath_pack_b_to_a_kernel[grid](
-                    layout.byte_blocks,
-                    layout.byte_block_stride,
+                    group.byte_blocks,
+                    group.block_stride_bytes,
+                    group.layer_stride_bytes,
+                    group.component_stride_bytes,
                     ids_a_view,
                     ids_b_view,
                     num_pairs,
-                    half_bytes,
-                    chunk_bytes=128,
-                    num_warps=4,
+                    group.component_elements,
+                    num_components=group.num_components,
+                    tile_elements=1024,
+                    num_warps=8,
+                )
+            for group in transition_groups:
+                num_units = group.num_layers * group.num_components
+                num_tiles = triton.cdiv(group.component_elements, 1024)
+                grid = (num_pairs, num_units, num_tiles)
+                _hotpath_pack_b_to_a_kernel[grid](
+                    group.byte_blocks,
+                    group.block_stride_bytes,
+                    group.layer_stride_bytes,
+                    group.component_stride_bytes,
+                    ids_a_view,
+                    ids_b_view,
+                    num_pairs,
+                    group.component_elements,
+                    num_components=group.num_components,
+                    tile_elements=1024,
+                    num_warps=8,
                 )
             completion_event.record(stream)
 
@@ -754,11 +1034,6 @@ class ElasticTransitionEngine:
                 time.perf_counter() - kernel_launch_t0
             ) * 1000.0
 
-        if self._hotpath_timing_debug:
-            post_wait_t0 = time.perf_counter()
-        torch.cuda.current_stream(self.device).wait_stream(stream)
-        if self._hotpath_timing_debug:
-            post_wait_time_ms = (time.perf_counter() - post_wait_t0) * 1000.0
         return ElasticHotpathDemotionMetrics(
             demoted_pairs=num_pairs,
             success=True,
