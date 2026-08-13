@@ -73,11 +73,12 @@ def _start_manifest(
     run_id: str,
     endpoint: str,
     request_concurrency: int | None = None,
+    server_provenance: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     client = collect_client_environment(
         Path(__file__).resolve().parents[3], [sys.executable, *sys.argv]
     )
-    return {
+    manifest = {
         "schema_version": 1,
         "experiment_id": config["experiment"]["id"],
         "suite_id": config["suite"]["id"],
@@ -98,6 +99,8 @@ def _start_manifest(
         "external_server_url": endpoint,
         "server_git_branch": None,
         "server_git_commit": None,
+        "server_git_dirty": None,
+        "server_worktree": None,
         "server_model_revision": None,
         "server_attention_backend": None,
         "server_provenance_verified": False,
@@ -107,6 +110,9 @@ def _start_manifest(
         "status": "running",
         "exception": None,
     }
+    if server_provenance:
+        manifest.update(server_provenance)
+    return manifest
 
 
 def _write_resolved(path: Path, config: Mapping[str, Any]) -> None:
@@ -122,13 +128,20 @@ def _run_stage(
     prepared: Mapping[str, tuple[list[dict[str, Any]], dict[str, Any]]],
     endpoint: str,
     request_concurrency: int | None = None,
+    server_provenance: Mapping[str, Any] | None = None,
 ) -> tuple[Path, dict[str, Any]]:
     run_id = _run_id()
     run_dir = _new_run_dir(config, run_id)
     run_dir.mkdir(parents=True)
     _write_resolved(run_dir / "resolved_config.yaml", config)
     manifest = _start_manifest(
-        config, tasks, prepared, run_id, endpoint, request_concurrency
+        config,
+        tasks,
+        prepared,
+        run_id,
+        endpoint,
+        request_concurrency,
+        server_provenance,
     )
     write_json(run_dir / "run_manifest.json", manifest)
     try:
@@ -163,6 +176,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--external-server")
     parser.add_argument("--request-concurrency", type=int)
+    parser.add_argument("--results-root")
+    parser.add_argument("--server-git-branch")
+    parser.add_argument("--server-git-commit")
+    parser.add_argument("--server-git-dirty", choices=("true", "false"))
+    parser.add_argument("--server-worktree")
+    parser.add_argument("--server-model-revision")
+    parser.add_argument("--server-attention-backend")
+    parser.add_argument("--server-provenance-verified", action="store_true")
     parser.add_argument("--run-dir")
     return parser
 
@@ -172,6 +193,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.request_concurrency is not None and args.request_concurrency <= 0:
         raise SystemExit("--request-concurrency must be a positive integer")
     config = resolve_config(args.config, args.model, args.mode)
+    if args.results_root:
+        config["output"]["results_root"] = str(Path(args.results_root).resolve())
     names = args.tasks.split(",") if args.tasks else None
     tasks = selected_tasks(config, names)
     if args.stage == "prepare":
@@ -206,8 +229,37 @@ def main(argv: list[str] | None = None) -> int:
         print(f"summary: {len(rows)} rows")
         return 0
     endpoint = args.external_server or config["client"]["external_server"]
+    server_provenance = {
+        key: value
+        for key, value in {
+            "server_git_branch": args.server_git_branch,
+            "server_git_commit": args.server_git_commit,
+            "server_git_dirty": (
+                args.server_git_dirty == "true"
+                if args.server_git_dirty is not None
+                else None
+            ),
+            "server_worktree": args.server_worktree,
+            "server_model_revision": args.server_model_revision,
+            "server_attention_backend": args.server_attention_backend,
+            "server_provenance_verified": args.server_provenance_verified,
+        }.items()
+        if value is not None
+    }
+    if args.server_provenance_verified and not all(
+        (args.server_git_commit, args.server_worktree, args.server_model_revision)
+    ):
+        raise SystemExit(
+            "--server-provenance-verified requires server commit, worktree, "
+            "and model revision"
+        )
     run_dir, manifest = _run_stage(
-        config, tasks, prepared, endpoint, args.request_concurrency
+        config,
+        tasks,
+        prepared,
+        endpoint,
+        args.request_concurrency,
+        server_provenance,
     )
     try:
         manifest["status"] = "success"
