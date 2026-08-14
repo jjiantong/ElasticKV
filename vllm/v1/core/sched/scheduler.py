@@ -3199,8 +3199,27 @@ class Scheduler(SchedulerInterface):
             restore_pairs_dropped_invalid_before = (
                 self.kv_cache_manager.restore_events_dropped_invalid
             )
+            # OffloadingConnector can delay the scheduler-side KV free while an
+            # async store finishes. The worker has already consumed
+            # finished_req_ids and removed its request state by then, so a late
+            # successful restore must not commit a new canonical mapping or
+            # publish a remap for that request. Treat it as a cancelled restore:
+            # apply_elastic_restore_events releases the unpublished targets and
+            # leaves the old BASE mapping owned by the normal delayed-free path.
+            restore_completed_events = [
+                replace(
+                    event,
+                    success=False,
+                    error_message="request_finished_before_restore_completion",
+                )
+                if event.success
+                and (request := self.requests.get(event.request_id)) is not None
+                and request.is_finished()
+                else event
+                for event in kv_connector_output.elastic_restore_completed_events
+            ]
             block_table_remaps = self.kv_cache_manager.apply_elastic_restore_events(
-                kv_connector_output.elastic_restore_completed_events
+                restore_completed_events
             )
             if block_table_remaps:
                 if not hasattr(self, "_pending_elastic_block_table_remaps"):
