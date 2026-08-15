@@ -622,6 +622,9 @@ class Worker(WorkerBase):
                     num_scheduled_tokens_np=num_scheduled_tokens_np,
                     max_num_scheduled_tokens=num_scheduled_tokens_np.max(),
                     use_cascade_attn=False,  # TODO(lucas): Handle cascade attention
+                    batch_has_base=bool(
+                        scheduler_output.elastic_attention_request_metadata
+                    ),
                 )
             )
             all_gather_tensors = {

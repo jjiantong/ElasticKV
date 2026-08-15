@@ -14,11 +14,14 @@ import contextlib
 import os
 import types
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
+import numpy as np
 import pytest
 import torch
 
+from vllm.config import CUDAGraphMode
+from vllm.forward_context import BatchDescriptor
 from vllm.v1.attention.backends.elastic_triton_attn import (
     ElasticTritonAttentionBackend,
     ElasticTritonAttentionImpl,
@@ -642,6 +645,225 @@ def _make_attention_metadata(
         prefix_scheduler_metadata=None,
         mm_prefix_range=None,
     )
+
+
+def _make_full_attention_metadata() -> ElasticTritonAttentionMetadata:
+    return replace(
+        _make_attention_metadata(query_len=1, seq_threshold_3d=0),
+        block_table=torch.tensor(
+            [[0, 1, 2]], device=DEVICE, dtype=torch.int32
+        ),
+        pair_mode_table=None,
+        has_base_seq=None,
+        elastic_layout_kind=None,
+        elastic_base_prefix_pair_count=None,
+        prefix_tail_seq=None,
+        batch_has_base=False,
+    )
+
+
+class _FidelityGateDispatcher:
+    def __init__(self) -> None:
+        self.disable_full_calls: list[bool] = []
+
+    def dispatch(
+        self,
+        *,
+        num_tokens: int,
+        uniform_decode: bool,
+        has_lora: bool,
+        disable_full: bool,
+    ) -> tuple[CUDAGraphMode, BatchDescriptor]:
+        self.disable_full_calls.append(disable_full)
+        if disable_full:
+            return CUDAGraphMode.PIECEWISE, BatchDescriptor(num_tokens)
+        return CUDAGraphMode.FULL, BatchDescriptor(
+            num_tokens=num_tokens,
+            num_reqs=num_tokens,
+            uniform=uniform_decode,
+            has_lora=has_lora,
+        )
+
+
+def _configure_fidelity_gate_probe(
+    runner: GPUModelRunner,
+) -> _FidelityGateDispatcher:
+    dispatcher = _FidelityGateDispatcher()
+    parallel_config = types.SimpleNamespace(
+        tensor_parallel_size=1,
+        data_parallel_size=1,
+    )
+    runner.uniform_decode_query_len = 1
+    runner.model_config = types.SimpleNamespace(is_encoder_decoder=False)
+    runner.input_batch = types.SimpleNamespace(lora_id_to_lora_request={})
+    runner.cudagraph_dispatcher = dispatcher
+    runner.parallel_config = parallel_config
+    runner.compilation_config = types.SimpleNamespace(
+        pass_config=types.SimpleNamespace(enable_sp=False),
+    )
+    runner.vllm_config = types.SimpleNamespace(
+        observability_config=types.SimpleNamespace(cudagraph_metrics=False),
+        parallel_config=parallel_config,
+    )
+    runner._pad_for_sequence_parallelism = lambda num_tokens: num_tokens
+    return dispatcher
+
+
+def _determine_test_execution_mode(
+    runner: GPUModelRunner, *, batch_has_base: bool
+) -> CUDAGraphMode:
+    mode, _, _, _, _ = runner._determine_batch_execution_and_padding(
+        num_tokens=1,
+        num_reqs=1,
+        num_scheduled_tokens_np=np.array([1], dtype=np.int32),
+        max_num_scheduled_tokens=1,
+        use_cascade_attn=False,
+        batch_has_base=batch_has_base,
+    )
+    return mode
+
+
+def test_same_shape_full_cudagraph_is_gated_after_pair_demotion() -> None:
+    """A mixed batch must not replay a previously captured FULL graph."""
+
+    with _production_cache(num_physical_layers=1) as harness:
+        cache = harness.kv_caches["layer0"]
+        torch.manual_seed(20260814)
+        cache[0, 0].normal_(mean=0.0, std=0.15)
+        cache[0, 1].normal_(mean=1.0, std=0.05)
+        cache[1, 0].normal_(mean=-1.0, std=0.05)
+        cache[1, 1].normal_(mean=2.0, std=0.05)
+        cache[2, 0].normal_(mean=0.25, std=0.15)
+        cache[2, 1].normal_(mean=-0.5, std=0.05)
+        original = cache.clone()
+
+        query = (
+            torch.randn((1, 32, HEAD_DIM), device=DEVICE, dtype=DTYPE) * 0.2
+        )
+        full_metadata = _make_full_attention_metadata()
+        mixed_metadata = _make_attention_metadata(
+            query_len=1,
+            seq_threshold_3d=0,
+        )
+        implementation = ElasticTritonAttentionImpl(
+            num_heads=32,
+            head_size=HEAD_DIM,
+            scale=HEAD_DIM**-0.5,
+            num_kv_heads=NUM_KV_HEADS,
+            alibi_slopes=None,
+            sliding_window=None,
+            kv_cache_dtype="auto",
+            kv_sharing_target_layer_name=0,
+        )
+        layer = types.SimpleNamespace(
+            _k_scale=torch.ones((1,), device=DEVICE, dtype=torch.float32),
+            _v_scale=torch.ones((1,), device=DEVICE, dtype=torch.float32),
+            _q_scale_float=1.0,
+        )
+
+        def run_attention(
+            metadata: ElasticTritonAttentionMetadata,
+            output: torch.Tensor,
+        ) -> None:
+            implementation.forward(
+                layer,
+                query,
+                None,
+                None,
+                cache,
+                metadata,
+                output=output,
+            )
+
+        # Warm the native kernel before capture, then capture the exact
+        # all-FULL attention path at the shape used after demotion.
+        full_reference = torch.empty_like(query)
+        capture_output = torch.empty_like(query)
+        capture_stream = torch.cuda.Stream(device=DEVICE)
+        capture_stream.wait_stream(torch.cuda.current_stream(DEVICE))
+        with torch.cuda.stream(capture_stream):
+            run_attention(full_metadata, full_reference)
+        torch.cuda.current_stream(DEVICE).wait_stream(capture_stream)
+        torch.cuda.synchronize(DEVICE)
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=capture_stream):
+            run_attention(full_metadata, capture_output)
+        torch.cuda.current_stream(DEVICE).wait_stream(capture_stream)
+        graph.replay()
+        torch.cuda.synchronize(DEVICE)
+        torch.testing.assert_close(
+            capture_output,
+            full_reference,
+            atol=3e-2,
+            rtol=3e-2,
+        )
+
+        metrics = harness.runner.hotpath_demote_native_full_pairs_to_base_sync(
+            [0], [1]
+        )
+        assert metrics.success is True
+
+        # The transition is complete and mixed metadata no longer owns B. A
+        # poison write therefore models legal allocator reuse without a UAF.
+        cache[1].fill_(float("nan"))
+        torch.cuda.synchronize(DEVICE)
+
+        mixed_reference = torch.empty_like(query)
+        run_attention(mixed_metadata, mixed_reference)
+        expected = _dense_gqa_reference(query, original)
+        torch.cuda.synchronize(DEVICE)
+        torch.testing.assert_close(
+            mixed_reference,
+            expected,
+            atol=3e-2,
+            rtol=3e-2,
+        )
+
+        # This is the pre-fix replay: the captured native table still reads B,
+        # so poisoning makes the representation mismatch deterministic.
+        graph.replay()
+        torch.cuda.synchronize(DEVICE)
+        assert not torch.allclose(
+            capture_output,
+            mixed_reference,
+            atol=3e-2,
+            rtol=3e-2,
+            equal_nan=True,
+        )
+
+        dispatcher = _configure_fidelity_gate_probe(harness.runner)
+        assert (
+            _determine_test_execution_mode(
+                harness.runner,
+                batch_has_base=False,
+            )
+            == CUDAGraphMode.FULL
+        )
+        assert dispatcher.disable_full_calls[-1] is False
+
+        mixed_mode = _determine_test_execution_mode(
+            harness.runner,
+            batch_has_base=True,
+        )
+        assert mixed_mode != CUDAGraphMode.FULL
+        assert dispatcher.disable_full_calls[-1] is True
+
+        graph_mode_output = torch.empty_like(query)
+        if mixed_mode == CUDAGraphMode.FULL:
+            graph.replay()
+            graph_mode_output.copy_(capture_output)
+        else:
+            # Attention is a splitting op in PIECEWISE mode, so it executes
+            # here and reevaluates the Elastic fidelity branch.
+            run_attention(mixed_metadata, graph_mode_output)
+        torch.cuda.synchronize(DEVICE)
+        torch.testing.assert_close(
+            graph_mode_output,
+            mixed_reference,
+            atol=3e-2,
+            rtol=3e-2,
+        )
 
 
 @pytest.mark.parametrize(

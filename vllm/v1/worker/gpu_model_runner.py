@@ -3671,6 +3671,7 @@ class GPUModelRunner(
         num_scheduled_tokens_np: np.ndarray,
         max_num_scheduled_tokens: int,
         use_cascade_attn: bool,
+        batch_has_base: bool,
         allow_microbatching: bool = True,
         force_eager: bool = False,
         # For cudagraph capture TODO(lucas): Refactor how we capture cudagraphs (will
@@ -3710,7 +3711,8 @@ class GPUModelRunner(
                 num_tokens=num_tokens,
                 has_lora=has_lora,
                 uniform_decode=uniform_decode,
-                disable_full=disable_full,
+                # FULL capture freezes the native attention/layout branch.
+                disable_full=disable_full or batch_has_base,
             )
             if not force_eager
             else (CUDAGraphMode.NONE, BatchDescriptor(num_tokens_padded))
@@ -4013,6 +4015,11 @@ class GPUModelRunner(
                 max_num_scheduled_tokens=max_num_scheduled_tokens,
                 use_cascade_attn=cascade_attn_prefix_lens is not None,
                 num_encoder_reqs=len(scheduler_output.scheduled_encoder_inputs),
+                # This dict contains only scheduled requests with visible BASE
+                # pairs, so the fidelity gate is O(1) and requires no new scan.
+                batch_has_base=bool(
+                    scheduler_output.elastic_attention_request_metadata
+                ),
             )
 
             logger.debug(
@@ -5201,6 +5208,8 @@ class GPUModelRunner(
                 num_scheduled_tokens_np=num_scheduled_tokens,
                 max_num_scheduled_tokens=max_query_len,
                 use_cascade_attn=False,
+                # CUDA graph capture always uses the native FULL contract.
+                batch_has_base=False,
                 allow_microbatching=allow_microbatching,
                 force_eager=is_profile
                 or (cudagraph_runtime_mode == CUDAGraphMode.NONE),
