@@ -61,7 +61,7 @@ from vllm.v1.core.sched.output import (
 from vllm.v1.core.sched.request_queue import SchedulingPolicy, create_request_queue
 from vllm.v1.core.sched.utils import check_stop, remove_all
 from vllm.v1.engine import EngineCoreEventType, EngineCoreOutput, EngineCoreOutputs
-from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
+from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, MambaSpec
 from vllm.v1.kv_offload.elastic_restore import ElasticKVBlockTableRemap
 from vllm.v1.metrics.perf import ModelMetrics, PerfStats
 from vllm.v1.metrics.stats import PrefixCacheStats, SchedulerStats
@@ -447,11 +447,33 @@ class Scheduler(SchedulerInterface):
     ) -> None:
         self._hotpath_native_full_demoter = callback
 
-    def _get_shortage_estimator_safe_upper_bound(self) -> int:
-        tokens_upper_bound = (
-            (self.max_num_scheduled_tokens + self.block_size - 1) // self.block_size
+    def _get_shortage_estimator_safe_upper_bound(self) -> int | None:
+        kv_cache_config = getattr(self, "kv_cache_config", None)
+        kv_cache_groups = getattr(kv_cache_config, "kv_cache_groups", ())
+        if len(kv_cache_groups) != 1:
+            return None
+
+        kv_cache_spec = kv_cache_groups[0].kv_cache_spec
+        if not isinstance(kv_cache_spec, FullAttentionSpec):
+            return None
+
+        # At most K requests can receive positive token counts, where each n_i
+        # is at least 1 and sum(n_i) <= T. Existing FullAttention blocks cover
+        # the computed prefix, so request i needs at most ceil((n_i + L) / B)
+        # new blocks. Since ceil(x / B) = 1 + floor((x - 1) / B), summing and
+        # using sum(floor(x_i)) <= floor(sum(x_i)) gives the bound below. The
+        # result is nondecreasing in K for L >= 0, so using the maximum possible
+        # K is safe even when some running requests receive no tokens.
+        token_budget = self.max_num_scheduled_tokens
+        num_requests = min(len(self.running), token_budget)
+        if num_requests == 0:
+            return 0
+        effective_block_size = (
+            kv_cache_spec.block_size * self.dcp_world_size * self.pcp_world_size
         )
-        return max(self.max_num_running_reqs, tokens_upper_bound)
+        return num_requests + (
+            token_budget + num_requests * (self.num_lookahead_tokens - 1)
+        ) // effective_block_size
 
     def _estimate_running_request_num_new_tokens(
         self,
@@ -500,7 +522,10 @@ class Scheduler(SchedulerInterface):
         safe_upper_bound = self._get_shortage_estimator_safe_upper_bound()
         required_new_blocks = 0
         shortage_blocks = 0
-        guard_skipped = free_blocks_before_schedule >= safe_upper_bound
+        guard_skipped = (
+            safe_upper_bound is not None
+            and free_blocks_before_schedule >= safe_upper_bound
+        )
 
         if not guard_skipped:
             token_budget = self.max_num_scheduled_tokens
@@ -522,6 +547,16 @@ class Scheduler(SchedulerInterface):
                     )
                 )
             shortage_blocks = max(0, required_new_blocks - free_blocks_before_schedule)
+
+        if getattr(self, "_hotpath_timing_debug", False):
+            stats = self._hotpath_timing_stats
+            assert stats is not None
+            key = (
+                "shortage_estimator_fast_guard_hits"
+                if guard_skipped
+                else "shortage_estimator_full_scans"
+            )
+            stats[key] = stats.get(key, 0) + 1
 
         if self._closed_loop_debug_enabled:
             self._ensure_run_summary_fields_initialized()
@@ -982,6 +1017,8 @@ class Scheduler(SchedulerInterface):
             "waiting_schedule_calls",
             "shortage_estimator_total_time_ms",
             "shortage_estimator_calls",
+            "shortage_estimator_fast_guard_hits",
+            "shortage_estimator_full_scans",
             "hotpath_demotion_total_time_ms",
             "hotpath_demotion_calls",
             "hotpath_demotion_collect_filter_total_time_ms",

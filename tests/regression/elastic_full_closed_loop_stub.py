@@ -156,7 +156,12 @@ def _install_kv_cache_manager_stubs():
     class CrossAttentionSpec:
         pass
 
+    class FullAttentionSpec:
+        def __init__(self, *, block_size: int):
+            self.block_size = block_size
+
     kv_interface_mod.CrossAttentionSpec = CrossAttentionSpec
+    kv_interface_mod.FullAttentionSpec = FullAttentionSpec
     kv_interface_mod.KVCacheConfig = object
     sys.modules["vllm.v1.kv_cache_interface"] = kv_interface_mod
 
@@ -1445,58 +1450,268 @@ def test_gpu_prepare_main_path_is_disabled():
     assert elastic_transition_tasks == []
 
 
-def test_running_shortage_estimator_fast_guard_is_side_effect_free():
-    scheduler_mod = _load_scheduler_module()
-
-    request = SimpleNamespace(
-        request_id="req-fast-guard",
+def _make_shortage_request(request_id: str, computed: int, new_tokens: int):
+    return SimpleNamespace(
+        request_id=request_id,
         num_output_placeholders=0,
-        num_computed_tokens=8,
-        num_prompt_tokens=8,
-        max_tokens=32,
-        num_tokens_with_spec=16,
+        num_computed_tokens=computed,
+        num_prompt_tokens=computed,
+        max_tokens=4096,
+        num_tokens_with_spec=computed + new_tokens,
         has_encoder_inputs=False,
     )
 
+
+def _make_shortage_scheduler(
+    scheduler_mod,
+    requests,
+    *,
+    free_blocks: int,
+    block_demands: dict[str, int],
+    token_budget: int,
+    block_size: int,
+    lookahead: int = 0,
+    num_kv_groups: int = 1,
+):
     class FakeManager:
         def __init__(self):
-            self.calls: list[tuple[str, int]] = []
+            self.free_blocks = free_blocks
+            self.calls: list[tuple[str, int, int]] = []
 
         def get_num_free_blocks(self):
-            return 32
+            return self.free_blocks
 
         def estimate_num_blocks_to_allocate_for_running_request(
             self, request, *, num_new_tokens: int, num_lookahead_tokens: int
         ) -> int:
-            self.calls.append((request.request_id, num_new_tokens))
-            return 99
+            self.calls.append(
+                (request.request_id, num_new_tokens, num_lookahead_tokens)
+            )
+            return block_demands[request.request_id]
 
     scheduler = object.__new__(scheduler_mod.Scheduler)
     scheduler._closed_loop_debug_enabled = False
-    scheduler.max_num_scheduled_tokens = 32
-    scheduler.max_num_running_reqs = 4
-    scheduler.block_size = 16
-    scheduler.running = [request]
+    scheduler._hotpath_timing_debug = False
+    scheduler.max_num_scheduled_tokens = token_budget
+    scheduler.max_num_running_reqs = max(len(requests), 1)
+    scheduler.block_size = block_size
+    scheduler.running = list(requests)
     scheduler.use_pp = False
-    scheduler.max_model_len = 512
+    scheduler.max_model_len = 8192
     scheduler.scheduler_config = SimpleNamespace(long_prefill_token_threshold=0)
     scheduler.need_mamba_block_aligned_split = False
-    scheduler.num_lookahead_tokens = 0
+    scheduler.num_lookahead_tokens = lookahead
+    scheduler.dcp_world_size = 1
+    scheduler.pcp_world_size = 1
+    scheduler.kv_cache_config = SimpleNamespace(
+        kv_cache_groups=[
+            SimpleNamespace(
+                kv_cache_spec=scheduler_mod.FullAttentionSpec(block_size=block_size)
+            )
+            for _ in range(num_kv_groups)
+        ]
+    )
     scheduler.kv_cache_manager = FakeManager()
     scheduler._shortage_estimator_steps = 0
     scheduler._shortage_estimator_predicted_pressure_steps = 0
     scheduler._shortage_estimator_positive_shortage_blocks_sum = 0
     scheduler._shortage_estimator_total_time_ms = 0.0
+    return scheduler
 
-    shortage = scheduler._run_running_block_shortage_estimator()
 
-    assert shortage == 0
-    assert scheduler.kv_cache_manager.calls == []
-    assert request.num_computed_tokens == 8
-    assert scheduler.running == [request]
-    assert scheduler._shortage_estimator_steps == 0
-    assert scheduler._shortage_estimator_total_time_ms == 0.0
-    assert scheduler._shortage_estimator_positive_shortage_blocks_sum == 0
+@pytest.mark.parametrize(
+    ("free_blocks", "expected_shortage", "expected_calls"),
+    ((2, 1, 2), (3, 0, 0), (4, 0, 0)),
+)
+def test_running_shortage_estimator_safe_guard_rounding_boundaries(
+    free_blocks: int, expected_shortage: int, expected_calls: int
+):
+    scheduler_mod = _load_scheduler_module()
+    requests = [
+        _make_shortage_request("req-a", computed=16, new_tokens=17),
+        _make_shortage_request("req-b", computed=16, new_tokens=15),
+    ]
+    scheduler = _make_shortage_scheduler(
+        scheduler_mod,
+        requests,
+        free_blocks=free_blocks,
+        block_demands={"req-a": 2, "req-b": 1},
+        token_budget=32,
+        block_size=16,
+    )
+
+    # The old bound was max(2, ceil(32 / 16)) == 2 and incorrectly skipped
+    # the scan at free_blocks=2. Independent request rounding makes 3 the
+    # smallest safe aggregate upper bound for this state.
+    assert scheduler._get_shortage_estimator_safe_upper_bound() == 3
+    assert scheduler._run_running_block_shortage_estimator() == expected_shortage
+    assert len(scheduler.kv_cache_manager.calls) == expected_calls
+
+
+@pytest.mark.parametrize(
+    ("free_blocks", "expected_shortage", "expected_calls"),
+    ((3, 1, 2), (4, 0, 0), (5, 0, 0)),
+)
+def test_running_shortage_estimator_safe_guard_lookahead_boundaries(
+    free_blocks: int, expected_shortage: int, expected_calls: int
+):
+    scheduler_mod = _load_scheduler_module()
+    requests = [
+        _make_shortage_request("req-a", computed=16, new_tokens=1),
+        _make_shortage_request("req-b", computed=16, new_tokens=1),
+    ]
+    scheduler = _make_shortage_scheduler(
+        scheduler_mod,
+        requests,
+        free_blocks=free_blocks,
+        block_demands={"req-a": 2, "req-b": 2},
+        token_budget=2,
+        block_size=16,
+        lookahead=16,
+    )
+
+    assert scheduler._get_shortage_estimator_safe_upper_bound() == 4
+    assert scheduler._run_running_block_shortage_estimator() == expected_shortage
+    assert len(scheduler.kv_cache_manager.calls) == expected_calls
+
+
+def test_running_shortage_estimator_safe_guard_falls_back_for_multiple_groups():
+    scheduler_mod = _load_scheduler_module()
+    request = _make_shortage_request("req-a", computed=16, new_tokens=1)
+    scheduler = _make_shortage_scheduler(
+        scheduler_mod,
+        [request],
+        free_blocks=100,
+        block_demands={"req-a": 1},
+        token_budget=1,
+        block_size=16,
+        num_kv_groups=2,
+    )
+
+    assert scheduler._get_shortage_estimator_safe_upper_bound() is None
+    assert scheduler._run_running_block_shortage_estimator() == 0
+    assert scheduler.kv_cache_manager.calls == [("req-a", 1, 0)]
+
+
+def test_running_shortage_estimator_safe_guard_falls_back_for_non_full_group():
+    scheduler_mod = _load_scheduler_module()
+    request = _make_shortage_request("req-a", computed=16, new_tokens=1)
+    scheduler = _make_shortage_scheduler(
+        scheduler_mod,
+        [request],
+        free_blocks=100,
+        block_demands={"req-a": 1},
+        token_budget=1,
+        block_size=16,
+    )
+    scheduler.kv_cache_config.kv_cache_groups[0].kv_cache_spec = SimpleNamespace(
+        block_size=16
+    )
+
+    assert scheduler._get_shortage_estimator_safe_upper_bound() is None
+    assert scheduler._run_running_block_shortage_estimator() == 0
+    assert scheduler.kv_cache_manager.calls == [("req-a", 1, 0)]
+
+
+def test_running_shortage_estimator_safe_guard_debug_counts_hits_and_scans():
+    scheduler_mod = _load_scheduler_module()
+    request = _make_shortage_request("req-a", computed=16, new_tokens=1)
+    scheduler = _make_shortage_scheduler(
+        scheduler_mod,
+        [request],
+        free_blocks=1,
+        block_demands={"req-a": 1},
+        token_budget=1,
+        block_size=16,
+    )
+    scheduler._hotpath_timing_debug = True
+    scheduler._hotpath_timing_stats = {}
+
+    assert scheduler._run_running_block_shortage_estimator() == 0
+    scheduler.kv_cache_manager.free_blocks = 0
+    assert scheduler._run_running_block_shortage_estimator() == 1
+    assert scheduler._hotpath_timing_stats == {
+        "shortage_estimator_fast_guard_hits": 1,
+        "shortage_estimator_full_scans": 1,
+    }
+
+
+def test_running_shortage_estimator_safe_guard_common_anchor_bound():
+    scheduler_mod = _load_scheduler_module()
+    requests = [
+        _make_shortage_request(f"req-{i}", computed=16, new_tokens=1)
+        for i in range(40)
+    ]
+    scheduler = _make_shortage_scheduler(
+        scheduler_mod,
+        requests,
+        free_blocks=0,
+        block_demands={request.request_id: 1 for request in requests},
+        token_budget=2048,
+        block_size=16,
+    )
+
+    assert scheduler._get_shortage_estimator_safe_upper_bound() == 165
+
+
+def test_running_shortage_estimator_safe_guard_exhaustive_small_states():
+    from itertools import product
+
+    scheduler_mod = _load_scheduler_module()
+    for block_size in (2, 3, 4):
+        for num_requests in (1, 2, 3):
+            for token_budget in range(num_requests, 7):
+                for lookahead in range(4):
+                    for new_tokens in product(
+                        range(1, token_budget + 1), repeat=num_requests
+                    ):
+                        if sum(new_tokens) > token_budget:
+                            continue
+                        for offsets in product(range(block_size), repeat=num_requests):
+                            requests = []
+                            block_demands = {}
+                            for i, (offset, num_new_tokens) in enumerate(
+                                zip(offsets, new_tokens)
+                            ):
+                                computed = block_size + offset
+                                request = _make_shortage_request(
+                                    f"req-{i}", computed, num_new_tokens
+                                )
+                                requests.append(request)
+                                allocated = (computed + block_size - 1) // block_size
+                                required = (
+                                    computed
+                                    + num_new_tokens
+                                    + lookahead
+                                    + block_size
+                                    - 1
+                                ) // block_size
+                                block_demands[request.request_id] = max(
+                                    required - allocated, 0
+                                )
+
+                            scheduler = _make_shortage_scheduler(
+                                scheduler_mod,
+                                requests,
+                                free_blocks=0,
+                                block_demands=block_demands,
+                                token_budget=token_budget,
+                                block_size=block_size,
+                                lookahead=lookahead,
+                            )
+                            bound = (
+                                scheduler._get_shortage_estimator_safe_upper_bound()
+                            )
+                            assert bound is not None
+                            required_blocks = (
+                                scheduler._run_running_block_shortage_estimator()
+                            )
+                            assert required_blocks <= bound
+
+                            scheduler.kv_cache_manager.free_blocks = bound
+                            scheduler.kv_cache_manager.calls.clear()
+                            assert scheduler._run_running_block_shortage_estimator() == 0
+                            assert scheduler.kv_cache_manager.calls == []
 
 
 def test_running_shortage_estimator_tracks_run_summary_counters_without_side_effects():
