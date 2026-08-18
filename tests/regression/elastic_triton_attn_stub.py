@@ -1508,6 +1508,7 @@ def test_elastic_triton_kernel_non_decode_base_matches_reference():
 
     device = "cuda"
     dtype = torch.float16
+    batch = 2
     block_size = 16
     num_heads = 2
     head_size = 32
