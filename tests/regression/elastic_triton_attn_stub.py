@@ -1400,7 +1400,7 @@ def test_elastic_triton_kernel_mixed_native_base_matches_reference_3d():
 
     device = "cuda"
     dtype = torch.float16
-    batch = 2
+    batch = 19
     block_size = 16
     num_heads = 2
     head_size = 32
@@ -1413,16 +1413,24 @@ def test_elastic_triton_kernel_mixed_native_base_matches_reference_3d():
     original_v = torch.randn_like(original_k)
 
     native_block_table = torch.tensor(
-        [[0, 1, 2, -1], [3, 4, -1, -1]], device=device, dtype=torch.int32
+        [[0, 1, 2, -1]] + [[3, 4, -1, -1]] * (batch - 1),
+        device=device,
+        dtype=torch.int32,
     )
     block_table = torch.tensor(
-        [[6, 6, 2, -1], [3, 4, -1, -1]], device=device, dtype=torch.int32
+        [[6, 6, 2, -1]] + [[3, 4, -1, -1]] * (batch - 1),
+        device=device,
+        dtype=torch.int32,
     )
     pair_mode_table = torch.tensor(
-        [[1, 0], [0, 0]], device=device, dtype=torch.int32
+        [[1, 0]] + [[0, 0]] * (batch - 1), device=device, dtype=torch.int32
     )
-    has_base_seq = torch.tensor([True, False], device=device, dtype=torch.bool)
-    seq_lens = torch.tensor([48, 32], device=device, dtype=torch.int32)
+    has_base_seq = torch.tensor(
+        [True] + [False] * (batch - 1), device=device, dtype=torch.bool
+    )
+    seq_lens = torch.tensor(
+        [48] + [32] * (batch - 1), device=device, dtype=torch.int32
+    )
     packed_k = original_k.clone()
     packed_v = original_v.clone()
 
@@ -1440,6 +1448,12 @@ def test_elastic_triton_kernel_mixed_native_base_matches_reference_3d():
 
     cu_seqlens_q = torch.arange(0, batch + 1, device=device, dtype=torch.int32)
     out = torch.empty_like(q)
+
+    class _Reject2DKernel:
+        def __getitem__(self, _grid):
+            pytest.fail("19-sequence decode unexpectedly dispatched to 2D")
+
+    module.kernel_unified_attention_2d = _Reject2DKernel()
     module.elastic_unified_attention(
         q=q,
         k=packed_k,
@@ -1466,16 +1480,16 @@ def test_elastic_triton_kernel_mixed_native_base_matches_reference_3d():
         q_descale=None,
         k_descale=torch.ones((batch, num_heads), device=device, dtype=torch.float32),
         v_descale=torch.ones((batch, num_heads), device=device, dtype=torch.float32),
-        seq_threshold_3D=8,
-        num_par_softmax_segments=2,
+        seq_threshold_3D=24,
+        num_par_softmax_segments=16,
         softmax_segm_output=torch.empty(
-            (batch, num_heads, 2, 32), device=device, dtype=torch.float32
+            (batch, num_heads, 16, 32), device=device, dtype=torch.float32
         ),
         softmax_segm_max=torch.empty(
-            (batch, num_heads, 2), device=device, dtype=torch.float32
+            (batch, num_heads, 16), device=device, dtype=torch.float32
         ),
         softmax_segm_expsum=torch.empty(
-            (batch, num_heads, 2), device=device, dtype=torch.float32
+            (batch, num_heads, 16), device=device, dtype=torch.float32
         ),
         alibi_slopes=None,
         output_scale=None,

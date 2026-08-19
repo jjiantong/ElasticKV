@@ -101,7 +101,7 @@ def _classify_query_lens(
 
 
 # constants
-MIN_LAUNCH_GRID_SIZE_2D = 128  # Minimum launch grid size of 2D kernel
+MIN_LAUNCH_GRID_SIZE_2D = 192  # Minimum launch grid size of 2D kernel
 NUM_PAR_SOFTMAX_SEGMENTS = 16  # Number of parallel tiled softmax segments
 
 
