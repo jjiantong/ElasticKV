@@ -713,133 +713,232 @@ def kernel_unified_attention_2d(
             for j in range(tile_start, tile_end):
                 seq_offset = j * TILE_SIZE + offs_t
                 tile_mask = seq_offset < max_seq_prefix_len
-                token_in_block = seq_offset % BLOCK_SIZE
-                if TILE_SIZE == BLOCK_SIZE:
-                    logical_block_idx_scalar = j
-                    physical_block_idx_scalar = tl.load(
-                        block_tables_ptr
-                        + block_table_offset
-                        + logical_block_idx_scalar
-                    ).to(tl.int64)
-                    pair_idx_scalar = logical_block_idx_scalar >> 1
+                if TILE_SIZE == 2 * BLOCK_SIZE:
+                    # This tile is exactly one pair, so its mode is scalar.
+                    token_in_block = offs_t % BLOCK_SIZE
+                    logical_block_idx_a = j * 2
                     if seq_layout_kind == LAYOUT_PREFIX_BASE_TAIL_FULL_MODE:
                         pair_mode_scalar = tl.where(
-                            pair_idx_scalar < seq_base_prefix_pair_count,
+                            j < seq_base_prefix_pair_count,
                             BASE_MODE,
                             LAYOUT_NATIVE_ONLY_MODE,
                         )
                     else:
                         pair_mode_scalar = tl.load(
-                            pair_mode_table_ptr
-                            + pair_mode_offset
-                            + pair_idx_scalar
+                            pair_mode_table_ptr + pair_mode_offset + j
                         ).to(tl.int32)
-                    physical_block_idx = tl.full(
-                        [TILE_SIZE], physical_block_idx_scalar, tl.int64
-                    )
-                    pair_mode = tl.full([TILE_SIZE], pair_mode_scalar, tl.int32)
-                    base_slot = tl.full(
-                        [TILE_SIZE], logical_block_idx_scalar & 1, tl.int64
-                    )
-                else:
-                    logical_block_idx = seq_offset // BLOCK_SIZE
-                    physical_block_idx = tl.load(
-                        block_tables_ptr + block_table_offset + logical_block_idx
+                    physical_block_idx_a = tl.load(
+                        block_tables_ptr + block_table_offset + logical_block_idx_a
                     ).to(tl.int64)
-                    pair_idx = logical_block_idx >> 1
-                    if seq_layout_kind == LAYOUT_PREFIX_BASE_TAIL_FULL_MODE:
-                        pair_mode = tl.where(
-                            pair_idx < seq_base_prefix_pair_count,
-                            BASE_MODE,
-                            LAYOUT_NATIVE_ONLY_MODE,
-                        ).to(tl.int32)
-                    else:
-                        pair_mode = tl.load(
-                            pair_mode_table_ptr
-                            + pair_mode_offset
-                            + pair_idx,
-                            mask=tile_mask,
+                    if pair_mode_scalar == BASE_MODE:
+                        base_slot = (offs_t // BLOCK_SIZE).to(tl.int64)
+                        base_linear_idx = (
+                            token_in_block.to(tl.int64) * token_head_span
+                            + base_head_linear_offset
+                        )
+                        k_byte_offset = (
+                            physical_block_idx_a * stride_k_cache_byte_0
+                            + base_slot[None, :] * base_block_bytes
+                            + base_linear_idx[None, :]
+                            + offs_d[:, None]
+                        )
+                        K_high = tl.load(
+                            key_cache_byte_ptr + k_byte_offset,
+                            mask=dim_mask[:, None] & tile_mask[None, :],
                             other=0,
-                        ).to(tl.int32)
-                    base_slot = (logical_block_idx & 1).to(tl.int64)
+                        ).to(tl.uint16)
+                        K = (K_high << 8).to(Q.dtype, bitcast=True)
+                        v_byte_offset = (
+                            physical_block_idx_a * stride_v_cache_byte_0
+                            + base_slot[:, None] * base_block_bytes
+                            + base_linear_idx[:, None]
+                            + offs_d[None, :]
+                        )
+                        V_high = tl.load(
+                            value_cache_byte_ptr + v_byte_offset,
+                            mask=dim_mask[None, :] & tile_mask[:, None],
+                            other=0,
+                        ).to(tl.uint16)
+                        V = (V_high << 8).to(Q.dtype, bitcast=True)
+                    else:
+                        logical_block_idx_b = logical_block_idx_a + 1
+                        physical_block_idx_b = tl.load(
+                            block_tables_ptr + block_table_offset + logical_block_idx_b,
+                            mask=logical_block_idx_b < num_logical_blocks,
+                            other=0,
+                        ).to(tl.int64)
+                        physical_block_idx = tl.where(
+                            offs_t < BLOCK_SIZE, physical_block_idx_a, physical_block_idx_b
+                        )
+                        v_offset = (
+                            physical_block_idx[:, None] * stride_v_cache_0
+                            + kv_head_v_offset
+                            + offs_d[None, :] * stride_v_cache_3
+                            + token_in_block[:, None] * stride_v_cache_1
+                        )
+                        k_offset = (
+                            physical_block_idx[None, :] * stride_k_cache_0
+                            + kv_head_k_offset
+                            + offs_d[:, None] * stride_k_cache_3
+                            + token_in_block[None, :] * stride_k_cache_1
+                        )
+                        K_load = tl.load(
+                            key_cache_ptr + k_offset,
+                            mask=dim_mask[:, None] & tile_mask[None, :],
+                            other=0.0,
+                        )
+                        if K_load.dtype.is_fp8():
+                            if Q.dtype.is_fp8():
+                                K = K_load
+                            else:
+                                K = (K_load.to(tl.float32) * tl.load(k_scale)).to(
+                                    Q.dtype
+                                )
+                        else:
+                            K = K_load
 
-                v_offset = (
-                    physical_block_idx[:, None] * stride_v_cache_0
-                    + kv_head_v_offset
-                    + offs_d[None, :] * stride_v_cache_3
-                    + token_in_block[:, None] * stride_v_cache_1
-                )
+                        V_load = tl.load(
+                            value_cache_ptr + v_offset,
+                            mask=dim_mask[None, :] & tile_mask[:, None],
+                            other=0.0,
+                        )
+                        if V_load.dtype.is_fp8():
+                            if Q.dtype.is_fp8():
+                                V = V_load
+                            else:
+                                V = (V_load.to(tl.float32) * tl.load(v_scale)).to(
+                                    Q.dtype
+                                )
+                        else:
+                            V = V_load
+                else:
+                    token_in_block = seq_offset % BLOCK_SIZE
+                    if TILE_SIZE == BLOCK_SIZE:
+                        logical_block_idx_scalar = j
+                        physical_block_idx_scalar = tl.load(
+                            block_tables_ptr
+                            + block_table_offset
+                            + logical_block_idx_scalar
+                        ).to(tl.int64)
+                        pair_idx_scalar = logical_block_idx_scalar >> 1
+                        if seq_layout_kind == LAYOUT_PREFIX_BASE_TAIL_FULL_MODE:
+                            pair_mode_scalar = tl.where(
+                                pair_idx_scalar < seq_base_prefix_pair_count,
+                                BASE_MODE,
+                                LAYOUT_NATIVE_ONLY_MODE,
+                            )
+                        else:
+                            pair_mode_scalar = tl.load(
+                                pair_mode_table_ptr
+                                + pair_mode_offset
+                                + pair_idx_scalar
+                            ).to(tl.int32)
+                        physical_block_idx = tl.full(
+                            [TILE_SIZE], physical_block_idx_scalar, tl.int64
+                        )
+                        pair_mode = tl.full([TILE_SIZE], pair_mode_scalar, tl.int32)
+                        base_slot = tl.full(
+                            [TILE_SIZE], logical_block_idx_scalar & 1, tl.int64
+                        )
+                    else:
+                        logical_block_idx = seq_offset // BLOCK_SIZE
+                        physical_block_idx = tl.load(
+                            block_tables_ptr + block_table_offset + logical_block_idx
+                        ).to(tl.int64)
+                        pair_idx = logical_block_idx >> 1
+                        if seq_layout_kind == LAYOUT_PREFIX_BASE_TAIL_FULL_MODE:
+                            pair_mode = tl.where(
+                                pair_idx < seq_base_prefix_pair_count,
+                                BASE_MODE,
+                                LAYOUT_NATIVE_ONLY_MODE,
+                            ).to(tl.int32)
+                        else:
+                            pair_mode = tl.load(
+                                pair_mode_table_ptr
+                                + pair_mode_offset
+                                + pair_idx,
+                                mask=tile_mask,
+                                other=0,
+                            ).to(tl.int32)
+                        base_slot = (logical_block_idx & 1).to(tl.int64)
 
-                k_offset = (
-                    physical_block_idx[None, :] * stride_k_cache_0
-                    + kv_head_k_offset
-                    + offs_d[:, None] * stride_k_cache_3
-                    + token_in_block[None, :] * stride_k_cache_1
-                )
+                    v_offset = (
+                        physical_block_idx[:, None] * stride_v_cache_0
+                        + kv_head_v_offset
+                        + offs_d[None, :] * stride_v_cache_3
+                        + token_in_block[:, None] * stride_v_cache_1
+                    )
 
-                K_load = tl.load(
-                    key_cache_ptr + k_offset,
-                    mask=dim_mask[:, None] & tile_mask[None, :],
-                    other=0.0,
-                )
+                    k_offset = (
+                        physical_block_idx[None, :] * stride_k_cache_0
+                        + kv_head_k_offset
+                        + offs_d[:, None] * stride_k_cache_3
+                        + token_in_block[None, :] * stride_k_cache_1
+                    )
 
-                if K_load.dtype.is_fp8():
-                    if Q.dtype.is_fp8():
+                    K_load = tl.load(
+                        key_cache_ptr + k_offset,
+                        mask=dim_mask[:, None] & tile_mask[None, :],
+                        other=0.0,
+                    )
+
+                    if K_load.dtype.is_fp8():
+                        if Q.dtype.is_fp8():
+                            K = K_load
+                        else:
+                            K = (K_load.to(tl.float32) * tl.load(k_scale)).to(Q.dtype)
+                    else:
                         K = K_load
+
+                    base_linear_idx = (
+                        token_in_block.to(tl.int64) * token_head_span
+                        + base_head_linear_offset
+                    )
+                    k_byte_offset = (
+                        physical_block_idx[None, :] * stride_k_cache_byte_0
+                        + base_slot[None, :] * base_block_bytes
+                        + base_linear_idx[None, :]
+                        + offs_d[:, None]
+                    )
+                    K_high = tl.load(
+                        key_cache_byte_ptr + k_byte_offset,
+                        mask=dim_mask[:, None]
+                        & tile_mask[None, :]
+                        & (pair_mode[None, :] == BASE_MODE),
+                        other=0,
+                    ).to(tl.uint16)
+                    K_base = (K_high << 8).to(Q.dtype, bitcast=True)
+                    K = tl.where(pair_mode[None, :] == BASE_MODE, K_base, K)
+
+                    V_load = tl.load(
+                        value_cache_ptr + v_offset,
+                        mask=dim_mask[None, :] & tile_mask[:, None],
+                        other=0.0,
+                    )
+
+                    if V_load.dtype.is_fp8():
+                        if Q.dtype.is_fp8():
+                            V = V_load
+                        else:
+                            V = (V_load.to(tl.float32) * tl.load(v_scale)).to(Q.dtype)
                     else:
-                        K = (K_load.to(tl.float32) * tl.load(k_scale)).to(Q.dtype)
-                else:
-                    K = K_load
-
-                base_linear_idx = (
-                    token_in_block.to(tl.int64) * token_head_span
-                    + base_head_linear_offset
-                )
-                k_byte_offset = (
-                    physical_block_idx[None, :] * stride_k_cache_byte_0
-                    + base_slot[None, :] * base_block_bytes
-                    + base_linear_idx[None, :]
-                    + offs_d[:, None]
-                )
-                K_high = tl.load(
-                    key_cache_byte_ptr + k_byte_offset,
-                    mask=dim_mask[:, None]
-                    & tile_mask[None, :]
-                    & (pair_mode[None, :] == BASE_MODE),
-                    other=0,
-                ).to(tl.uint16)
-                K_base = (K_high << 8).to(Q.dtype, bitcast=True)
-                K = tl.where(pair_mode[None, :] == BASE_MODE, K_base, K)
-
-                V_load = tl.load(
-                    value_cache_ptr + v_offset,
-                    mask=dim_mask[None, :] & tile_mask[:, None],
-                    other=0.0,
-                )
-
-                if V_load.dtype.is_fp8():
-                    if Q.dtype.is_fp8():
                         V = V_load
-                    else:
-                        V = (V_load.to(tl.float32) * tl.load(v_scale)).to(Q.dtype)
-                else:
-                    V = V_load
 
-                v_byte_offset = (
-                    physical_block_idx[:, None] * stride_v_cache_byte_0
-                    + base_slot[:, None] * base_block_bytes
-                    + base_linear_idx[:, None]
-                    + offs_d[None, :]
-                )
-                V_high = tl.load(
-                    value_cache_byte_ptr + v_byte_offset,
-                    mask=dim_mask[None, :]
-                    & tile_mask[:, None]
-                    & (pair_mode[:, None] == BASE_MODE),
-                    other=0,
-                ).to(tl.uint16)
-                V_base = (V_high << 8).to(Q.dtype, bitcast=True)
-                V = tl.where(pair_mode[:, None] == BASE_MODE, V_base, V)
+                    v_byte_offset = (
+                        physical_block_idx[:, None] * stride_v_cache_byte_0
+                        + base_slot[:, None] * base_block_bytes
+                        + base_linear_idx[:, None]
+                        + offs_d[None, :]
+                    )
+                    V_high = tl.load(
+                        value_cache_byte_ptr + v_byte_offset,
+                        mask=dim_mask[None, :]
+                        & tile_mask[:, None]
+                        & (pair_mode[:, None] == BASE_MODE),
+                        other=0,
+                    ).to(tl.uint16)
+                    V_base = (V_high << 8).to(Q.dtype, bitcast=True)
+                    V = tl.where(pair_mode[:, None] == BASE_MODE, V_base, V)
 
                 query_abs_pos = context_len + query_pos[:, None]
                 seq_mask = seq_offset[None, :] <= query_abs_pos

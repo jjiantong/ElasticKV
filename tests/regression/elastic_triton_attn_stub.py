@@ -1181,16 +1181,16 @@ def test_elastic_triton_kernel_mixed_native_base_matches_reference():
     original_v = torch.randn_like(original_k)
 
     native_block_table = torch.tensor(
-        [[0, 1, 2, -1], [3, 4, -1, -1]], device=device, dtype=torch.int32
+        [[0, 1, 2, 3], [3, 4, -1, -1]], device=device, dtype=torch.int32
     )
     block_table = torch.tensor(
-        [[6, 6, 2, -1], [3, 4, -1, -1]], device=device, dtype=torch.int32
+        [[6, 6, 2, 3], [3, 4, -1, -1]], device=device, dtype=torch.int32
     )
     pair_mode_table = torch.tensor(
         [[1, 0], [0, 0]], device=device, dtype=torch.int32
     )
     has_base_seq = torch.tensor([True, False], device=device, dtype=torch.bool)
-    seq_lens = torch.tensor([48, 32], device=device, dtype=torch.int32)
+    seq_lens = torch.tensor([64, 32], device=device, dtype=torch.int32)
     packed_k = original_k.clone()
     packed_v = original_v.clone()
 
