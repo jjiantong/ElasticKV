@@ -34,6 +34,38 @@ from vllm.v1.request import Request
 logger = init_logger(__name__)
 
 
+DEFAULT_SINK_PROTECT_PAIRS = 1
+DEFAULT_RECENT_PROTECT_PAIRS = 4
+
+
+def _elastic_non_negative_int_from_env(name: str, default: int) -> int:
+    raw_value = os.environ.get(name, str(default))
+    try:
+        value = int(raw_value)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a non-negative integer") from exc
+    if value < 0:
+        raise ValueError(f"{name} must be a non-negative integer")
+    return value
+
+
+def _is_pair_fidelity_protected(
+    *,
+    pair_id_in_req: int,
+    historical_computed_frontier: int,
+    block_size: int,
+    sink_protect_pairs: int,
+    recent_protect_pairs: int,
+) -> bool:
+    historical_complete_pairs = max(0, historical_computed_frontier) // (
+        2 * block_size
+    )
+    return (
+        pair_id_in_req < sink_protect_pairs
+        or pair_id_in_req >= historical_complete_pairs - recent_protect_pairs
+    )
+
+
 def _elastic_backup_debug_enabled_from_env() -> bool:
     return os.environ.get("BACKUP_STORE_DEBUG", "") in {
         "1",
@@ -214,6 +246,12 @@ class KVCacheManager:
         )
         self._hotpath_timing_debug = (
             os.environ.get("ELASTICKV_HOTPATH_TIMING_DEBUG", "") == "1"
+        )
+        self.sink_protect_pairs = _elastic_non_negative_int_from_env(
+            "ELASTICKV_SINK_PROTECT_PAIRS", DEFAULT_SINK_PROTECT_PAIRS
+        )
+        self.recent_protect_pairs = _elastic_non_negative_int_from_env(
+            "ELASTICKV_RECENT_PROTECT_PAIRS", DEFAULT_RECENT_PROTECT_PAIRS
         )
         self._hotpath_timing_stats = {} if self._hotpath_timing_debug else None
         self._last_backup_debug_log_at: float | None = None
@@ -1063,6 +1101,12 @@ class KVCacheManager:
             historical_computed_frontier=historical_computed_frontier,
         ):
             return False
+        if self._is_pair_fidelity_protected(
+            pair_id_in_req=pair.pair_id_in_req,
+            historical_computed_frontier=historical_computed_frontier,
+            block_size=block_size,
+        ):
+            return False
         request_blocks = self._get_request_block_list(pair.request_id)
         slot_idx_a = pair.pair_id_in_req * 2
         slot_idx_b = slot_idx_a + 1
@@ -1080,6 +1124,25 @@ class KVCacheManager:
         if block_a.ref_cnt != 1 or block_b.ref_cnt != 1:
             return False
         return True
+
+    def _is_pair_fidelity_protected(
+        self,
+        *,
+        pair_id_in_req: int,
+        historical_computed_frontier: int,
+        block_size: int,
+    ) -> bool:
+        return _is_pair_fidelity_protected(
+            pair_id_in_req=pair_id_in_req,
+            historical_computed_frontier=historical_computed_frontier,
+            block_size=block_size,
+            sink_protect_pairs=getattr(
+                self, "sink_protect_pairs", DEFAULT_SINK_PROTECT_PAIRS
+            ),
+            recent_protect_pairs=getattr(
+                self, "recent_protect_pairs", DEFAULT_RECENT_PROTECT_PAIRS
+            ),
+        )
 
     def collect_hotpath_demotion_candidate_pairs(
         self,
@@ -1173,6 +1236,12 @@ class KVCacheManager:
             historical_computed_frontier=historical_computed_frontier,
         ):
             return "not_historical_prefix"
+        if self._is_pair_fidelity_protected(
+            pair_id_in_req=pair.pair_id_in_req,
+            historical_computed_frontier=historical_computed_frontier,
+            block_size=block_size,
+        ):
+            return "fidelity_protected"
 
         request_blocks = self._get_request_block_list(candidate.request_id)
         slot_idx_a = pair.pair_id_in_req * 2

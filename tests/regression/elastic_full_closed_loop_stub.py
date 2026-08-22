@@ -82,9 +82,14 @@ def _install_core_packages() -> None:
         "vllm.multimodal",
         "vllm.v1.metrics",
         "vllm.v1.spec_decode",
+        "vllm.utils",
     ):
         _ensure_package(name)
     _install_logger_stub()
+
+    platform_utils_mod = types.ModuleType("vllm.utils.platform_utils")
+    platform_utils_mod.is_pin_memory_available = lambda: False
+    sys.modules["vllm.utils.platform_utils"] = platform_utils_mod
 
 
 def _load_state_modules():
@@ -388,6 +393,91 @@ def _make_table_with_three_blocks(state_mod):
             native_block_id=gpu_block_id,
         )
     return table
+
+
+def _make_demotion_protection_harness(
+    *,
+    num_complete_pairs: int,
+    sink_protect_pairs: int = 1,
+    recent_protect_pairs: int = 4,
+    include_incomplete_tail: bool = False,
+):
+    kv_manager_mod, KVCacheBlock = _load_kv_cache_manager_module()
+    table = kv_manager_mod.LogicalBlockStateTable()
+    request_id = "req-protection"
+    num_logical_blocks = num_complete_pairs * 2 + int(include_incomplete_tail)
+    request_blocks = [
+        KVCacheBlock(10_000 + block_id_in_req, ref_cnt=1)
+        for block_id_in_req in range(num_logical_blocks)
+    ]
+    for block_id_in_req, block in enumerate(request_blocks):
+        table.register_native_block(
+            request_id=request_id,
+            block_id_in_req=block_id_in_req,
+            native_block_id=block.block_id,
+        )
+    for block_id_in_req, block in enumerate(
+        request_blocks[: num_complete_pairs * 2]
+    ):
+        assert (
+            table.mark_cpu_full_backup_completed(
+                request_id=request_id,
+                block_id_in_req=block_id_in_req,
+                native_block_id=block.block_id,
+                cpu_block_id=20_000 + block_id_in_req,
+                cpu_block_sub_index=block_id_in_req % 2,
+            )
+            == "applied"
+        )
+
+    class FakeBlockPool:
+        def __init__(self):
+            self.null_block = KVCacheBlock(-1, is_null=True)
+            self.evicted_block_ids: set[int] = set()
+            self.freed_block_ids: list[int] = []
+
+        def evict_blocks(self, block_ids):
+            self.evicted_block_ids.update(block_ids)
+
+        def free_blocks(self, blocks):
+            self.freed_block_ids.extend(block.block_id for block in blocks)
+
+    class FakeCoordinator:
+        def get_blocks(self, actual_request_id: str):
+            assert actual_request_id == request_id
+            return (request_blocks,)
+
+    manager = object.__new__(kv_manager_mod.KVCacheManager)
+    manager.logical_block_state_table = table
+    manager.block_pool = FakeBlockPool()
+    manager.coordinator = FakeCoordinator()
+    manager._canonical_block_size = 16
+    manager._logical_block_canonical_group_index = 0
+    manager.sink_protect_pairs = sink_protect_pairs
+    manager.recent_protect_pairs = recent_protect_pairs
+    return SimpleNamespace(
+        kv_manager_mod=kv_manager_mod,
+        manager=manager,
+        request_id=request_id,
+        request_blocks=request_blocks,
+        table=table,
+    )
+
+
+def _candidate_for_pair(harness, pair_id_in_req: int):
+    pair = harness.table.get_pair_by_request_pair_id_in_req(
+        harness.request_id, pair_id_in_req
+    )
+    assert pair is not None
+    assert pair.pair_gpu_block_id1 is not None
+    assert pair.pair_gpu_block_id2 is not None
+    return harness.kv_manager_mod.HotpathNativeFullDemotionCandidate(
+        request_id=harness.request_id,
+        pair_id=pair.pair_id,
+        pair_id_in_req=pair.pair_id_in_req,
+        pair_gpu_block_id1=pair.pair_gpu_block_id1,
+        pair_gpu_block_id2=pair.pair_gpu_block_id2,
+    )
 
 
 def _init_hotpath_demotion_debug_fields(scheduler) -> None:
@@ -1276,6 +1366,8 @@ def test_hotpath_demotion_and_base_metadata_require_historical_prefix():
     manager._closed_loop_debug_enabled = True
     manager.base_metadata_unsafe_base_pairs_detected = 0
     manager._logical_block_canonical_group_index = 0
+    manager.sink_protect_pairs = 0
+    manager.recent_protect_pairs = 0
 
     pair0 = table.get_pair_by_request_pair_id_in_req("req-chunked", 0)
     pair1 = table.get_pair_by_request_pair_id_in_req("req-chunked", 1)
@@ -2901,3 +2993,185 @@ def test_manager_transition_events_track_prepare_success_failure_and_stale():
     assert table.get_request_readiness("req-transition") == (
         state_mod.ElasticRequestReadiness.UNAVAILABLE
     )
+
+
+def test_demotion_protection_config_defaults_baseline_and_validation(monkeypatch):
+    kv_manager_mod, _ = _load_kv_cache_manager_module()
+
+    monkeypatch.delenv("ELASTICKV_SINK_PROTECT_PAIRS", raising=False)
+    monkeypatch.delenv("ELASTICKV_RECENT_PROTECT_PAIRS", raising=False)
+    assert kv_manager_mod._elastic_non_negative_int_from_env(
+        "ELASTICKV_SINK_PROTECT_PAIRS",
+        kv_manager_mod.DEFAULT_SINK_PROTECT_PAIRS,
+    ) == 1
+    assert kv_manager_mod._elastic_non_negative_int_from_env(
+        "ELASTICKV_RECENT_PROTECT_PAIRS",
+        kv_manager_mod.DEFAULT_RECENT_PROTECT_PAIRS,
+    ) == 4
+
+    monkeypatch.setenv("ELASTICKV_SINK_PROTECT_PAIRS", "0")
+    monkeypatch.setenv("ELASTICKV_RECENT_PROTECT_PAIRS", "0")
+    assert kv_manager_mod._elastic_non_negative_int_from_env(
+        "ELASTICKV_SINK_PROTECT_PAIRS",
+        kv_manager_mod.DEFAULT_SINK_PROTECT_PAIRS,
+    ) == 0
+    assert kv_manager_mod._elastic_non_negative_int_from_env(
+        "ELASTICKV_RECENT_PROTECT_PAIRS",
+        kv_manager_mod.DEFAULT_RECENT_PROTECT_PAIRS,
+    ) == 0
+
+    monkeypatch.setenv("ELASTICKV_RECENT_PROTECT_PAIRS", "-1")
+    with pytest.raises(ValueError, match="non-negative integer"):
+        kv_manager_mod._elastic_non_negative_int_from_env(
+            "ELASTICKV_RECENT_PROTECT_PAIRS",
+            kv_manager_mod.DEFAULT_RECENT_PROTECT_PAIRS,
+        )
+
+
+def test_demotion_protection_normal_boundary_order_and_zero_baseline():
+    harness = _make_demotion_protection_harness(num_complete_pairs=20)
+    frontier = 20 * 2 * 16
+
+    candidates = harness.manager.collect_hotpath_demotion_candidate_pairs(
+        [harness.request_id],
+        target_pairs=100,
+        request_historical_frontiers={harness.request_id: frontier},
+    )
+    assert [candidate.pair_id_in_req for candidate in candidates] == list(
+        range(1, 16)
+    )
+
+    baseline = _make_demotion_protection_harness(
+        num_complete_pairs=20,
+        sink_protect_pairs=0,
+        recent_protect_pairs=0,
+    )
+    baseline_candidates = (
+        baseline.manager.collect_hotpath_demotion_candidate_pairs(
+            [baseline.request_id],
+            target_pairs=100,
+            request_historical_frontiers={baseline.request_id: frontier},
+        )
+    )
+    assert [candidate.pair_id_in_req for candidate in baseline_candidates] == list(
+        range(20)
+    )
+
+
+@pytest.mark.parametrize("num_complete_pairs", [1, 3, 5])
+def test_demotion_protection_short_request_and_overlap(num_complete_pairs: int):
+    harness = _make_demotion_protection_harness(
+        num_complete_pairs=num_complete_pairs
+    )
+    frontier = num_complete_pairs * 2 * 16
+
+    candidates = harness.manager.collect_hotpath_demotion_candidate_pairs(
+        [harness.request_id],
+        target_pairs=100,
+        request_historical_frontiers={harness.request_id: frontier},
+    )
+    assert candidates == ()
+
+
+def test_demotion_recent_protection_ages_out_with_frozen_frontier():
+    harness = _make_demotion_protection_harness(num_complete_pairs=10)
+    pair4 = harness.table.get_pair_by_request_pair_id_in_req(harness.request_id, 4)
+    assert pair4 is not None
+
+    assert not harness.manager.is_native_full_pair_demotable(
+        pair4.pair_id,
+        historical_computed_frontier=9 * 2 * 16 - 1,
+    )
+    assert harness.manager.is_native_full_pair_demotable(
+        pair4.pair_id,
+        historical_computed_frontier=9 * 2 * 16,
+    )
+    assert pair4.keep_full is False
+
+
+def test_demotion_protection_preserves_existing_eligibility_and_continue():
+    harness = _make_demotion_protection_harness(num_complete_pairs=12)
+    shared_pair = harness.table.get_pair_by_request_pair_id_in_req(
+        harness.request_id, 2
+    )
+    no_backing_pair = harness.table.get_pair_by_request_pair_id_in_req(
+        harness.request_id, 3
+    )
+    keep_full_pair = harness.table.get_pair_by_request_pair_id_in_req(
+        harness.request_id, 4
+    )
+    assert shared_pair is not None
+    assert no_backing_pair is not None
+    assert keep_full_pair is not None
+    harness.request_blocks[shared_pair.pair_id_in_req * 2].ref_cnt = 2
+    harness.table._clear_pair_cpu_backing(no_backing_pair)
+    keep_full_pair.keep_full = True
+
+    candidates = harness.manager.collect_hotpath_demotion_candidate_pairs(
+        [harness.request_id],
+        target_pairs=100,
+        request_historical_frontiers={harness.request_id: 12 * 2 * 16},
+    )
+    assert [candidate.pair_id_in_req for candidate in candidates] == [1, 5, 6, 7]
+
+
+def test_demotion_protection_revalidation_rejects_protected_candidates():
+    harness = _make_demotion_protection_harness(num_complete_pairs=20)
+    frontier = 20 * 2 * 16
+    sink_candidate = _candidate_for_pair(harness, 0)
+    middle_candidate = _candidate_for_pair(harness, 1)
+    recent_candidate = _candidate_for_pair(harness, 16)
+    frontiers = {harness.request_id: frontier}
+
+    assert (
+        harness.manager.classify_hotpath_demotion_candidate_staleness(
+            sink_candidate,
+            historical_computed_frontier=frontier,
+        )
+        == "fidelity_protected"
+    )
+    assert (
+        harness.manager.classify_hotpath_demotion_candidate_staleness(
+            recent_candidate,
+            historical_computed_frontier=frontier,
+        )
+        == "fidelity_protected"
+    )
+    assert harness.manager.filter_hotpath_demotion_candidates(
+        (sink_candidate, middle_candidate, recent_candidate),
+        request_historical_frontiers=frontiers,
+    ) == (middle_candidate,)
+
+    with pytest.raises(RuntimeError, match="reason=fidelity_protected"):
+        harness.manager.commit_hotpath_native_full_pairs_to_base(
+            (sink_candidate,),
+            request_historical_frontiers=frontiers,
+        )
+    sink_pair = harness.table.get_pair_by_id(sink_candidate.pair_id)
+    assert sink_pair is not None
+    assert (
+        sink_pair.representation
+        == harness.kv_manager_mod.ElasticBlockRepresentation.NATIVE_FULL
+    )
+    assert sink_pair.pair_gpu_block_id2 == sink_candidate.pair_gpu_block_id2
+    assert harness.manager.block_pool.freed_block_ids == []
+
+
+def test_demotion_protection_keeps_existing_incomplete_tail_behavior():
+    harness = _make_demotion_protection_harness(
+        num_complete_pairs=6,
+        sink_protect_pairs=0,
+        recent_protect_pairs=0,
+        include_incomplete_tail=True,
+    )
+    candidates = harness.manager.collect_hotpath_demotion_candidate_pairs(
+        [harness.request_id],
+        target_pairs=100,
+        request_historical_frontiers={harness.request_id: 7 * 2 * 16},
+    )
+    assert [candidate.pair_id_in_req for candidate in candidates] == list(range(6))
+    incomplete_tail = harness.table.get_pair_by_request_pair_id_in_req(
+        harness.request_id, 6
+    )
+    assert incomplete_tail is not None
+    assert not harness.table._pair_is_complete(incomplete_tail.pair_id)
