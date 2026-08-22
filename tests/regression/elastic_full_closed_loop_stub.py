@@ -497,6 +497,11 @@ def _init_run_summary_fields(scheduler) -> None:
     scheduler._run_summary_shortage_estimator_positive_shortage_blocks_sum = 0
     scheduler._run_summary_shortage_estimator_total_time_ms = 0.0
     scheduler._run_summary_hotpath_demotion_freed_blocks_sum = 0
+    scheduler._run_summary_hotpath_demotion_demoted_pairs_min = 0
+    scheduler._run_summary_hotpath_demotion_demoted_pairs_max = 0
+    scheduler._run_summary_restore_pairs_submitted_sum = 0
+    scheduler._run_summary_restore_pairs_completed_sum = 0
+    scheduler._run_summary_restore_pairs_failed_sum = 0
     scheduler._run_summary_hotpath_demotion_kernel1_time_ms = 0.0
     scheduler._run_summary_hotpath_demotion_kernel2_time_ms = 0.0
     scheduler._run_summary_exact_ready_steps = 0
@@ -2533,8 +2538,8 @@ def test_run_summary_logs_once_on_busy_to_idle_and_resets(monkeypatch):
         scheduler_mod.logger = scheduler_logger
 
 
-def test_run_summary_logs_base_exec_summary_when_enabled(monkeypatch):
-    monkeypatch.setenv("ELASTICKV_CLOSED_LOOP_DEBUG", "1")
+def test_base_exec_summaries_drain_when_enabled(monkeypatch):
+    monkeypatch.delenv("ELASTICKV_CLOSED_LOOP_DEBUG", raising=False)
     monkeypatch.setenv("BASE_EXEC_DEBUG", "1")
     scheduler_mod = _load_scheduler_module()
     elastic_metadata_mod = _load_module(
@@ -2542,6 +2547,7 @@ def test_run_summary_logs_base_exec_summary_when_enabled(monkeypatch):
         ROOT / "vllm/v1/attention/elastic_metadata.py",
     )
     elastic_metadata_mod.reset_base_exec_debug_state_for_test()
+    elastic_metadata_mod.reset_base_interval_coverage_state_for_test()
     elastic_metadata_mod.reset_prefix_tail_exec_state_for_test()
     elastic_metadata_mod.record_base_exec_debug_step(
         active_rows=10,
@@ -2567,6 +2573,14 @@ def test_run_summary_logs_base_exec_summary_when_enabled(monkeypatch):
             )
         ],
     )
+    interval_row = elastic_metadata_mod.compute_base_interval_coverage_row_stats(
+        visible_base_pair_ids=(1, 2),
+        num_visible_pairs=4,
+        query_tokens=1,
+        sequence_length=128,
+    )
+    assert interval_row is not None
+    elastic_metadata_mod.record_base_interval_coverage_batch([interval_row])
 
     logged: list[str] = []
 
@@ -2578,7 +2592,7 @@ def test_run_summary_logs_base_exec_summary_when_enabled(monkeypatch):
     scheduler_mod.logger = FakeLogger()
     try:
         scheduler = object.__new__(scheduler_mod.Scheduler)
-        scheduler._closed_loop_debug_enabled = True
+        scheduler._closed_loop_debug_enabled = False
         scheduler.running = []
         scheduler.waiting = []
         _init_run_summary_fields(scheduler)
@@ -2589,8 +2603,10 @@ def test_run_summary_logs_base_exec_summary_when_enabled(monkeypatch):
         scheduler._observe_run_summary_queue_state()
 
         assert len(logged) == 3
-        assert logged[0].startswith("[ElasticKV][RunSummary] ")
-        assert logged[1].startswith("[ElasticKV][BaseExecSummary] ")
+        assert logged[0].startswith("[ElasticKV][BaseExecSummary] ")
+        assert logged[1].startswith(
+            "[ElasticKV][BaseIntervalCoverageSummary] "
+        )
         assert logged[2].startswith("[ElasticKV][PrefixTailExecSummary] ")
     finally:
         scheduler_mod.logger = scheduler_logger

@@ -33,6 +33,8 @@ from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 from vllm.v1.attention.elastic_metadata import (
+    base_exec_debug_enabled,
+    drain_base_interval_coverage_summary,
     drain_base_exec_summary,
     drain_prefix_tail_exec_summary,
     drain_quality_exposure_summary,
@@ -752,6 +754,7 @@ class Scheduler(SchedulerInterface):
         if not (
             self._closed_loop_debug_enabled
             or getattr(self, "_hotpath_timing_debug", False)
+            or base_exec_debug_enabled()
             or quality_exposure_stats_enabled()
         ):
             return
@@ -849,8 +852,14 @@ class Scheduler(SchedulerInterface):
 
     def _observe_run_summary_queue_state(self) -> None:
         hotpath_debug = getattr(self, "_hotpath_timing_debug", False)
+        base_exec_debug = base_exec_debug_enabled()
         quality_exposure_debug = quality_exposure_stats_enabled()
-        if not (self._closed_loop_debug_enabled or hotpath_debug or quality_exposure_debug):
+        if not (
+            self._closed_loop_debug_enabled
+            or hotpath_debug
+            or base_exec_debug
+            or quality_exposure_debug
+        ):
             return
         self._ensure_run_summary_fields_initialized()
         busy = len(self.running) > 0 or len(self.waiting) > 0
@@ -860,9 +869,15 @@ class Scheduler(SchedulerInterface):
         if self._run_summary_prev_busy and self._run_summary_seen_activity:
             if self._closed_loop_debug_enabled:
                 logger.info("%s", self._format_run_summary())
+            if base_exec_debug:
                 base_exec_summary = drain_base_exec_summary()
                 if base_exec_summary is not None:
                     logger.info("%s", base_exec_summary)
+                base_interval_coverage_summary = (
+                    drain_base_interval_coverage_summary()
+                )
+                if base_interval_coverage_summary is not None:
+                    logger.info("%s", base_interval_coverage_summary)
                 prefix_tail_exec_summary = drain_prefix_tail_exec_summary()
                 if prefix_tail_exec_summary is not None:
                     logger.info("%s", prefix_tail_exec_summary)

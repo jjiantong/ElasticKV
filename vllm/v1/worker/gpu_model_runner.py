@@ -107,10 +107,12 @@ from vllm.v1.attention.elastic_metadata import (
     base_exec_debug_enabled,
     build_dense_block_table_for_prefix_base_request,
     build_pair_mode_table_for_request_with_visible_base_pair_ids,
+    compute_base_interval_coverage_row_stats,
     compute_base_exec_debug_row_pattern_stats,
     compute_prefix_tail_exec_candidate_stats,
     compute_base_exec_debug_row_stats,
     quality_exposure_stats_enabled,
+    record_base_interval_coverage_batch,
     record_base_exec_debug_step,
     record_prefix_tail_exec_step,
     record_quality_exposure_step,
@@ -2029,6 +2031,9 @@ class GPUModelRunner(
             )
             active_rows_this_step = 0
             base_row_stats = []
+            base_interval_row_stats = (
+                [] if should_record_base_exec_debug else None
+            )
             prefix_tail_candidate_rows_this_step = 0
             prefix_tail_path_rows_this_step = 0
             prefix_tail_fallback_rows_this_step = 0
@@ -2061,8 +2066,9 @@ class GPUModelRunner(
                         ) // 2
 
             for req_idx, req_id, elastic_metadata in base_req_rows:
+                sequence_length = int(self.seq_lens.cpu[req_idx].item())
                 num_logical_blocks = cdiv(
-                    int(self.seq_lens.cpu[req_idx].item()), kernel_block_size
+                    sequence_length, kernel_block_size
                 )
                 num_pairs = (num_logical_blocks + 1) // 2
                 elastic_layout_kind_cpu[req_idx] = elastic_metadata.layout_kind
@@ -2136,6 +2142,30 @@ class GPUModelRunner(
                 prefix_tail_row_stats = None
                 split_is_tile_aligned = False
                 if should_record_base_exec_debug:
+                    assert base_interval_row_stats is not None
+                    query_tokens = (
+                        int(num_scheduled_tokens[req_id])
+                        if (
+                            num_scheduled_tokens is not None
+                            and req_id in num_scheduled_tokens
+                        )
+                        else int(
+                            self.query_start_loc.cpu[req_idx + 1].item()
+                            - self.query_start_loc.cpu[req_idx].item()
+                        )
+                    )
+                    interval_stats = compute_base_interval_coverage_row_stats(
+                        visible_base_pair_ids=visible_base_pair_ids,
+                        # The incomplete tail keeps its existing FULL behavior,
+                        # but is not a complete pair in the topology.
+                        num_visible_pairs=(
+                            sequence_length // (2 * kernel_block_size)
+                        ),
+                        query_tokens=query_tokens,
+                        sequence_length=sequence_length,
+                    )
+                    if interval_stats is not None:
+                        base_interval_row_stats.append(interval_stats)
                     row_stats = compute_base_exec_debug_row_stats(
                         num_logical_blocks=num_logical_blocks,
                         base_pair_ids_in_req=visible_base_pair_ids,
@@ -2279,6 +2309,7 @@ class GPUModelRunner(
                 )
 
         if should_record_base_exec_debug and base_reqs:
+            assert base_interval_row_stats is not None
             pair_mode_table_built_batches = (
                 1 if batch_has_base and pair_mode_table_cpu is not None else 0
             )
@@ -2289,6 +2320,7 @@ class GPUModelRunner(
                 active_rows=active_rows_this_step,
                 base_row_stats=base_row_stats,
             )
+            record_base_interval_coverage_batch(base_interval_row_stats)
             record_prefix_tail_exec_step(
                 single_tail_candidate_rows=prefix_tail_candidate_rows_this_step,
                 single_tail_path_rows=prefix_tail_path_rows_this_step,

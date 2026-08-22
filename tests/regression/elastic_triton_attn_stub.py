@@ -737,6 +737,7 @@ def test_gpu_model_runner_keeps_pair_mode_metadata_without_base_dense_fields():
 
 def test_base_exec_debug_disabled_by_default(monkeypatch):
     monkeypatch.delenv("BASE_EXEC_DEBUG", raising=False)
+    _install_registry_stubs()
     mod = _load_module(
         "elastic_metadata_test_base_exec_disabled",
         ROOT / "vllm/v1/attention/elastic_metadata.py",
@@ -744,6 +745,187 @@ def test_base_exec_debug_disabled_by_default(monkeypatch):
     assert mod.base_exec_debug_enabled() is False
     assert mod.format_base_exec_summary() is None
     assert mod.drain_base_exec_summary() is None
+    assert mod.format_base_interval_coverage_summary() is None
+    assert mod.drain_base_interval_coverage_summary() is None
+
+
+@pytest.mark.parametrize(
+    ("visible_base_pair_ids", "num_visible_pairs", "topology", "num_runs"),
+    [
+        ((0, 1, 2, 3), 4, "ALL_BASE", 1),
+        ((0, 1, 2, 3), 8, "B_STAR_F_STAR", 1),
+        ((4, 5, 6, 7), 8, "F_STAR_B_STAR", 1),
+        ((5, 2, 4, 3), 8, "F_STAR_B_STAR_F_STAR", 1),
+        ((0, 1, 4, 5), 8, "MULTI_BASE_RUN", 2),
+        ((1,), 3, "F_STAR_B_STAR_F_STAR", 1),
+    ],
+)
+def test_base_interval_topology_classification_examples(
+    visible_base_pair_ids,
+    num_visible_pairs,
+    topology,
+    num_runs,
+):
+    _install_registry_stubs()
+    mod = _load_module(
+        f"elastic_metadata_test_base_interval_{topology}_{num_visible_pairs}",
+        ROOT / "vllm/v1/attention/elastic_metadata.py",
+    )
+    row = mod.compute_base_interval_coverage_row_stats(
+        visible_base_pair_ids=visible_base_pair_ids,
+        num_visible_pairs=num_visible_pairs,
+        query_tokens=1,
+        sequence_length=num_visible_pairs * 32,
+    )
+    assert row is not None
+    assert row.topology == topology
+    assert row.num_base_runs == num_runs
+    assert row.num_base_pairs == len(visible_base_pair_ids)
+
+
+def test_base_interval_zero_base_and_attention_work_proxy():
+    _install_registry_stubs()
+    mod = _load_module(
+        "elastic_metadata_test_base_interval_work",
+        ROOT / "vllm/v1/attention/elastic_metadata.py",
+    )
+    assert (
+        mod.compute_base_interval_coverage_row_stats(
+            visible_base_pair_ids=(),
+            num_visible_pairs=4,
+            query_tokens=1,
+            sequence_length=128,
+        )
+        is None
+    )
+    assert (
+        mod.compute_causal_suffix_attention_work_proxy(
+            query_tokens=1,
+            sequence_length=100,
+        )
+        == 100
+    )
+    assert (
+        mod.compute_causal_suffix_attention_work_proxy(
+            query_tokens=4,
+            sequence_length=20,
+        )
+        == 74
+    )
+
+
+def test_base_interval_batch_coverage_and_run_distribution(monkeypatch):
+    monkeypatch.setenv("BASE_EXEC_DEBUG", "1")
+    _install_registry_stubs()
+    mod = _load_module(
+        "elastic_metadata_test_base_interval_batch",
+        ROOT / "vllm/v1/attention/elastic_metadata.py",
+    )
+    mod.reset_base_interval_coverage_state_for_test()
+
+    full_row = mod.compute_base_interval_coverage_row_stats(
+        visible_base_pair_ids=(),
+        num_visible_pairs=3,
+        query_tokens=1,
+        sequence_length=64,
+    )
+    fbf_row = mod.compute_base_interval_coverage_row_stats(
+        visible_base_pair_ids=(1,),
+        num_visible_pairs=3,
+        query_tokens=1,
+        sequence_length=64,
+    )
+    multi_island_row = mod.compute_base_interval_coverage_row_stats(
+        visible_base_pair_ids=(0, 2),
+        num_visible_pairs=4,
+        query_tokens=2,
+        sequence_length=96,
+    )
+    assert full_row is None
+    assert fbf_row is not None
+    assert multi_island_row is not None
+
+    # A pure-FULL row is absent from the BASE-row list and does not disqualify
+    # an otherwise all-single-interval mixed batch.
+    mod.record_base_interval_coverage_batch([fbf_row])
+    mod.record_base_interval_coverage_batch([fbf_row, multi_island_row])
+    mod.record_base_interval_coverage_batch([])
+
+    summary = mod.format_base_interval_coverage_summary()
+    assert summary is not None
+    assert summary.startswith("[ElasticKV][BaseIntervalCoverageSummary] ")
+    fields = _parse_summary_fields(summary)
+    assert fields["base_rows"] == "3"
+    assert fields["single_interval_rows"] == "2"
+    assert fields["fbf_rows"] == "2"
+    assert fields["multi_island_rows"] == "1"
+    assert fields["single_interval_row_ratio"] == "0.666667"
+    assert fields["fbf_row_ratio"] == "0.666667"
+    assert fields["base_attention_work_proxy"] == "319"
+    assert fields["single_interval_attention_work_proxy"] == "128"
+    assert fields["fbf_attention_work_proxy"] == "128"
+    assert fields["multi_island_attention_work_proxy"] == "191"
+    assert fields["single_interval_work_ratio"] == "0.401254"
+    assert fields["fbf_work_ratio"] == "0.401254"
+    assert fields["mixed_batches"] == "2"
+    assert fields["all_single_interval_mixed_batches"] == "1"
+    assert fields["mixed_batches_with_multi_island"] == "1"
+    assert fields["all_single_interval_batch_ratio"] == "0.500000"
+    assert fields["base_runs_1"] == "2"
+    assert fields["base_runs_2"] == "1"
+    assert fields["base_runs_3"] == "0"
+    assert fields["base_runs_ge4"] == "0"
+    assert fields["base_run_count_sum"] == "4"
+    assert fields["max_base_runs"] == "2"
+    assert fields["fbf_query_token_sum"] == "2"
+    assert fields["fbf_visible_pair_sum"] == "6"
+    assert fields["fbf_base_pair_sum"] == "2"
+    assert fields["multi_island_query_token_sum"] == "2"
+
+    drained = mod.drain_base_interval_coverage_summary()
+    assert drained == summary
+    reset_fields = _parse_summary_fields(
+        mod.format_base_interval_coverage_summary()
+    )
+    assert reset_fields["base_rows"] == "0"
+    assert reset_fields["mixed_batches"] == "0"
+
+
+def test_base_interval_three_and_four_plus_run_buckets(monkeypatch):
+    monkeypatch.setenv("BASE_EXEC_DEBUG", "1")
+    _install_registry_stubs()
+    mod = _load_module(
+        "elastic_metadata_test_base_interval_run_buckets",
+        ROOT / "vllm/v1/attention/elastic_metadata.py",
+    )
+    mod.reset_base_interval_coverage_state_for_test()
+
+    three_runs = mod.compute_base_interval_coverage_row_stats(
+        visible_base_pair_ids=(0, 2, 4),
+        num_visible_pairs=6,
+        query_tokens=1,
+        sequence_length=192,
+    )
+    four_runs = mod.compute_base_interval_coverage_row_stats(
+        visible_base_pair_ids=(0, 2, 4, 6),
+        num_visible_pairs=8,
+        query_tokens=1,
+        sequence_length=256,
+    )
+    assert three_runs is not None
+    assert four_runs is not None
+    mod.record_base_interval_coverage_batch([three_runs, four_runs])
+
+    summary = mod.format_base_interval_coverage_summary()
+    assert summary is not None
+    fields = _parse_summary_fields(summary)
+    assert fields["base_runs_1"] == "0"
+    assert fields["base_runs_2"] == "0"
+    assert fields["base_runs_3"] == "1"
+    assert fields["base_runs_ge4"] == "1"
+    assert fields["base_run_count_sum"] == "7"
+    assert fields["max_base_runs"] == "4"
+    assert fields["multi_island_rows"] == "2"
 
 
 def test_base_exec_debug_cumulative_summary(monkeypatch):

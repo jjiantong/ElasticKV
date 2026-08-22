@@ -1,5 +1,5 @@
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Sequence
 
 from vllm.logger import init_logger
@@ -13,6 +13,20 @@ BASE = 1
 LAYOUT_NATIVE_ONLY = 0
 LAYOUT_PREFIX_BASE_TAIL_FULL = 1
 LAYOUT_GENERAL_MIXED = 2
+
+BASE_INTERVAL_ALL_BASE = "ALL_BASE"
+BASE_INTERVAL_B_STAR_F_STAR = "B_STAR_F_STAR"
+BASE_INTERVAL_F_STAR_B_STAR = "F_STAR_B_STAR"
+BASE_INTERVAL_F_STAR_B_STAR_F_STAR = "F_STAR_B_STAR_F_STAR"
+BASE_INTERVAL_MULTI_BASE_RUN = "MULTI_BASE_RUN"
+
+_BASE_INTERVAL_TOPOLOGIES = (
+    BASE_INTERVAL_ALL_BASE,
+    BASE_INTERVAL_B_STAR_F_STAR,
+    BASE_INTERVAL_F_STAR_B_STAR,
+    BASE_INTERVAL_F_STAR_B_STAR_F_STAR,
+    BASE_INTERVAL_MULTI_BASE_RUN,
+)
 
 
 def _env_flag(name: str, default: bool = False) -> bool:
@@ -77,6 +91,55 @@ _base_exec_debug_cumulative_stats = BaseExecDebugCumulativeStats()
 
 
 @dataclass
+class BaseIntervalTopologyTotals:
+    row_occurrences: int = 0
+    query_token_sum: int = 0
+    visible_pair_sum: int = 0
+    base_pair_sum: int = 0
+    attention_work_proxy: int = 0
+
+
+def _new_base_interval_topology_totals() -> dict[str, BaseIntervalTopologyTotals]:
+    return {
+        topology: BaseIntervalTopologyTotals()
+        for topology in _BASE_INTERVAL_TOPOLOGIES
+    }
+
+
+@dataclass
+class BaseIntervalCoverageCumulativeStats:
+    base_rows: int = 0
+    single_interval_rows: int = 0
+    fbf_rows: int = 0
+    multi_island_rows: int = 0
+    base_query_tokens: int = 0
+    base_visible_pairs: int = 0
+    base_pairs: int = 0
+    base_attention_work_proxy: int = 0
+    single_interval_attention_work_proxy: int = 0
+    fbf_attention_work_proxy: int = 0
+    multi_island_attention_work_proxy: int = 0
+    mixed_batches: int = 0
+    all_single_interval_mixed_batches: int = 0
+    mixed_batches_with_multi_island: int = 0
+    all_single_interval_mixed_batch_base_attention_work_proxy: int = 0
+    base_runs_1: int = 0
+    base_runs_2: int = 0
+    base_runs_3: int = 0
+    base_runs_ge4: int = 0
+    base_run_count_sum: int = 0
+    base_run_count_max: int = 0
+    topology_totals: dict[str, BaseIntervalTopologyTotals] = field(
+        default_factory=_new_base_interval_topology_totals
+    )
+
+
+_base_interval_coverage_cumulative_stats = (
+    BaseIntervalCoverageCumulativeStats()
+)
+
+
+@dataclass
 class PrefixTailExecCumulativeStats:
     single_tail_candidate_rows: int = 0
     single_tail_path_rows: int = 0
@@ -117,6 +180,17 @@ class BaseExecDebugRowPatternStats:
     single_full_pair_non_tail: bool
     full_pairs_all_tail: bool
     tail_full_run_len: int
+
+
+@dataclass(frozen=True)
+class BaseIntervalCoverageRowStats:
+    topology: str
+    num_visible_pairs: int
+    num_base_pairs: int
+    num_base_runs: int
+    query_tokens: int
+    sequence_length: int
+    attention_work_proxy: int
 
 
 @dataclass(frozen=True)
@@ -202,6 +276,75 @@ def compute_base_exec_debug_row_pattern_stats(
         single_full_pair_non_tail=single_full_pair_non_tail,
         full_pairs_all_tail=full_pairs_all_tail,
         tail_full_run_len=tail_full_run_len,
+    )
+
+
+def compute_causal_suffix_attention_work_proxy(
+    *, query_tokens: int, sequence_length: int
+) -> int:
+    """Exact for full causal suffix attention; a proxy for windowed masks."""
+    if query_tokens < 0 or sequence_length < query_tokens:
+        raise ValueError(
+            "query_tokens must be non-negative and no greater than sequence_length"
+        )
+    return (
+        query_tokens * (sequence_length - query_tokens)
+        + query_tokens * (query_tokens + 1) // 2
+    )
+
+
+def compute_base_interval_coverage_row_stats(
+    *,
+    visible_base_pair_ids: Sequence[int],
+    num_visible_pairs: int,
+    query_tokens: int,
+    sequence_length: int,
+) -> BaseIntervalCoverageRowStats | None:
+    if num_visible_pairs <= 0 or query_tokens <= 0:
+        return None
+    if sequence_length < query_tokens:
+        return None
+
+    sorted_visible_base_pair_ids = sorted(
+        pair_id
+        for pair_id in visible_base_pair_ids
+        if 0 <= pair_id < num_visible_pairs
+    )
+    if not sorted_visible_base_pair_ids:
+        return None
+
+    num_base_runs = 1 + sum(
+        pair_id != previous_pair_id + 1
+        for previous_pair_id, pair_id in zip(
+            sorted_visible_base_pair_ids,
+            sorted_visible_base_pair_ids[1:],
+        )
+    )
+    num_base_pairs = len(sorted_visible_base_pair_ids)
+    first_base_pair = sorted_visible_base_pair_ids[0]
+    last_base_pair = sorted_visible_base_pair_ids[-1]
+    if num_base_runs > 1:
+        topology = BASE_INTERVAL_MULTI_BASE_RUN
+    elif num_base_pairs == num_visible_pairs:
+        topology = BASE_INTERVAL_ALL_BASE
+    elif first_base_pair == 0:
+        topology = BASE_INTERVAL_B_STAR_F_STAR
+    elif last_base_pair == num_visible_pairs - 1:
+        topology = BASE_INTERVAL_F_STAR_B_STAR
+    else:
+        topology = BASE_INTERVAL_F_STAR_B_STAR_F_STAR
+
+    return BaseIntervalCoverageRowStats(
+        topology=topology,
+        num_visible_pairs=num_visible_pairs,
+        num_base_pairs=num_base_pairs,
+        num_base_runs=num_base_runs,
+        query_tokens=query_tokens,
+        sequence_length=sequence_length,
+        attention_work_proxy=compute_causal_suffix_attention_work_proxy(
+            query_tokens=query_tokens,
+            sequence_length=sequence_length,
+        ),
     )
 
 
@@ -562,6 +705,169 @@ def drain_base_exec_summary() -> str | None:
 def reset_base_exec_debug_state_for_test() -> None:
     global _base_exec_debug_cumulative_stats
     _base_exec_debug_cumulative_stats = BaseExecDebugCumulativeStats()
+
+
+def record_base_interval_coverage_batch(
+    row_stats: Sequence[BaseIntervalCoverageRowStats],
+) -> None:
+    if not _BASE_EXEC_DEBUG_ENABLED or not row_stats:
+        return
+
+    global _base_interval_coverage_cumulative_stats
+    stats = _base_interval_coverage_cumulative_stats
+    all_single_interval = True
+    batch_base_attention_work_proxy = 0
+    for row in row_stats:
+        stats.base_rows += 1
+        stats.base_query_tokens += row.query_tokens
+        stats.base_visible_pairs += row.num_visible_pairs
+        stats.base_pairs += row.num_base_pairs
+        stats.base_attention_work_proxy += row.attention_work_proxy
+        stats.base_run_count_sum += row.num_base_runs
+        stats.base_run_count_max = max(
+            stats.base_run_count_max, row.num_base_runs
+        )
+        batch_base_attention_work_proxy += row.attention_work_proxy
+
+        topology_totals = stats.topology_totals[row.topology]
+        topology_totals.row_occurrences += 1
+        topology_totals.query_token_sum += row.query_tokens
+        topology_totals.visible_pair_sum += row.num_visible_pairs
+        topology_totals.base_pair_sum += row.num_base_pairs
+        topology_totals.attention_work_proxy += row.attention_work_proxy
+
+        if row.num_base_runs == 1:
+            stats.single_interval_rows += 1
+            stats.single_interval_attention_work_proxy += row.attention_work_proxy
+            stats.base_runs_1 += 1
+        elif row.num_base_runs == 2:
+            stats.base_runs_2 += 1
+            all_single_interval = False
+        elif row.num_base_runs == 3:
+            stats.base_runs_3 += 1
+            all_single_interval = False
+        else:
+            stats.base_runs_ge4 += 1
+            all_single_interval = False
+
+        if row.topology == BASE_INTERVAL_F_STAR_B_STAR_F_STAR:
+            stats.fbf_rows += 1
+            stats.fbf_attention_work_proxy += row.attention_work_proxy
+        elif row.topology == BASE_INTERVAL_MULTI_BASE_RUN:
+            stats.multi_island_rows += 1
+            stats.multi_island_attention_work_proxy += row.attention_work_proxy
+
+    stats.mixed_batches += 1
+    if all_single_interval:
+        stats.all_single_interval_mixed_batches += 1
+        stats.all_single_interval_mixed_batch_base_attention_work_proxy += (
+            batch_base_attention_work_proxy
+        )
+    else:
+        stats.mixed_batches_with_multi_island += 1
+
+
+def format_base_interval_coverage_summary() -> str | None:
+    if not _BASE_EXEC_DEBUG_ENABLED:
+        return None
+
+    stats = _base_interval_coverage_cumulative_stats
+    single_interval_row_ratio = (
+        stats.single_interval_rows / stats.base_rows
+        if stats.base_rows > 0
+        else 0.0
+    )
+    fbf_row_ratio = (
+        stats.fbf_rows / stats.base_rows if stats.base_rows > 0 else 0.0
+    )
+    single_interval_work_ratio = (
+        stats.single_interval_attention_work_proxy
+        / stats.base_attention_work_proxy
+        if stats.base_attention_work_proxy > 0
+        else 0.0
+    )
+    fbf_work_ratio = (
+        stats.fbf_attention_work_proxy / stats.base_attention_work_proxy
+        if stats.base_attention_work_proxy > 0
+        else 0.0
+    )
+    all_single_interval_batch_ratio = (
+        stats.all_single_interval_mixed_batches / stats.mixed_batches
+        if stats.mixed_batches > 0
+        else 0.0
+    )
+
+    fields = [
+        "[ElasticKV][BaseIntervalCoverageSummary]",
+        f"base_rows={stats.base_rows}",
+        f"single_interval_rows={stats.single_interval_rows}",
+        f"fbf_rows={stats.fbf_rows}",
+        f"multi_island_rows={stats.multi_island_rows}",
+        f"single_interval_row_ratio={single_interval_row_ratio:.6f}",
+        f"fbf_row_ratio={fbf_row_ratio:.6f}",
+        f"base_query_tokens={stats.base_query_tokens}",
+        f"base_visible_pairs={stats.base_visible_pairs}",
+        f"base_pairs={stats.base_pairs}",
+        f"base_attention_work_proxy={stats.base_attention_work_proxy}",
+        "single_interval_attention_work_proxy="
+        f"{stats.single_interval_attention_work_proxy}",
+        f"fbf_attention_work_proxy={stats.fbf_attention_work_proxy}",
+        "multi_island_attention_work_proxy="
+        f"{stats.multi_island_attention_work_proxy}",
+        f"single_interval_work_ratio={single_interval_work_ratio:.6f}",
+        f"fbf_work_ratio={fbf_work_ratio:.6f}",
+        f"mixed_batches={stats.mixed_batches}",
+        "all_single_interval_mixed_batches="
+        f"{stats.all_single_interval_mixed_batches}",
+        "mixed_batches_with_multi_island="
+        f"{stats.mixed_batches_with_multi_island}",
+        "all_single_interval_batch_ratio="
+        f"{all_single_interval_batch_ratio:.6f}",
+        "all_single_interval_mixed_batch_base_attention_work_proxy="
+        f"{stats.all_single_interval_mixed_batch_base_attention_work_proxy}",
+        f"base_runs_1={stats.base_runs_1}",
+        f"base_runs_2={stats.base_runs_2}",
+        f"base_runs_3={stats.base_runs_3}",
+        f"base_runs_ge4={stats.base_runs_ge4}",
+        f"base_run_count_sum={stats.base_run_count_sum}",
+        f"max_base_runs={stats.base_run_count_max}",
+        "attention_work_metric=causal_suffix_attention_work_proxy",
+    ]
+    topology_field_prefixes = {
+        BASE_INTERVAL_ALL_BASE: "all_base",
+        BASE_INTERVAL_B_STAR_F_STAR: "b_star_f_star",
+        BASE_INTERVAL_F_STAR_B_STAR: "f_star_b_star",
+        BASE_INTERVAL_F_STAR_B_STAR_F_STAR: "fbf",
+        BASE_INTERVAL_MULTI_BASE_RUN: "multi_island",
+    }
+    for topology in _BASE_INTERVAL_TOPOLOGIES:
+        prefix = topology_field_prefixes[topology]
+        totals = stats.topology_totals[topology]
+        fields.extend(
+            (
+                f"{prefix}_row_occurrences={totals.row_occurrences}",
+                f"{prefix}_query_token_sum={totals.query_token_sum}",
+                f"{prefix}_visible_pair_sum={totals.visible_pair_sum}",
+                f"{prefix}_base_pair_sum={totals.base_pair_sum}",
+                f"{prefix}_attention_work_proxy={totals.attention_work_proxy}",
+            )
+        )
+    return " ".join(fields)
+
+
+def drain_base_interval_coverage_summary() -> str | None:
+    if not _BASE_EXEC_DEBUG_ENABLED:
+        return None
+    summary = format_base_interval_coverage_summary()
+    reset_base_interval_coverage_state_for_test()
+    return summary
+
+
+def reset_base_interval_coverage_state_for_test() -> None:
+    global _base_interval_coverage_cumulative_stats
+    _base_interval_coverage_cumulative_stats = (
+        BaseIntervalCoverageCumulativeStats()
+    )
 
 
 def record_prefix_tail_exec_step(
