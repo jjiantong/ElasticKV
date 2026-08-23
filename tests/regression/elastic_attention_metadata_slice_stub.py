@@ -72,7 +72,7 @@ def _make_common_metadata(backend_mod):
         prefix_tail_seq=torch.tensor([True, False], dtype=torch.bool),
         elastic_base_interval_begin=torch.tensor([1, 0], dtype=torch.int32),
         elastic_base_interval_end=torch.tensor([3, 0], dtype=torch.int32),
-        elastic_single_interval_structured_2d=True,
+        elastic_single_interval_structured=True,
         batch_has_base=True,
     )
 
@@ -103,7 +103,7 @@ def test_common_attention_metadata_unpadded_slices_without_base_slot_table():
         unpadded.elastic_base_interval_end,
         torch.tensor([3], dtype=torch.int32),
     )
-    assert unpadded.elastic_single_interval_structured_2d is True
+    assert unpadded.elastic_single_interval_structured is True
 
 
 def test_ubatch_slice_metadata_without_base_slot_table():
@@ -134,7 +134,7 @@ def test_ubatch_slice_metadata_without_base_slot_table():
         sliced.elastic_base_interval_end,
         torch.tensor([3], dtype=torch.int32),
     )
-    assert sliced.elastic_single_interval_structured_2d is True
+    assert sliced.elastic_single_interval_structured is True
 
 
 def test_ubatch_attention_shape_matches_split_query_visibility():

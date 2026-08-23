@@ -38,8 +38,11 @@ def _env_flag(name: str, default: bool = False) -> bool:
 
 _BASE_EXEC_DEBUG_ENABLED = _env_flag("BASE_EXEC_DEBUG")
 _QUALITY_EXPOSURE_STATS_ENABLED = _env_flag("ELASTICKV_BASE_EXPOSURE_STATS")
-_SINGLE_INTERVAL_FASTPATH_ENABLED = _env_flag(
-    "ELASTICKV_SINGLE_INTERVAL_FASTPATH", default=True
+_SINGLE_INTERVAL_FASTPATH_2D_ENABLED = _env_flag(
+    "ELASTICKV_SINGLE_INTERVAL_FASTPATH_2D", default=True
+)
+_SINGLE_INTERVAL_FASTPATH_3D_ENABLED = _env_flag(
+    "ELASTICKV_SINGLE_INTERVAL_FASTPATH_3D", default=True
 )
 
 
@@ -51,10 +54,16 @@ def quality_exposure_stats_enabled() -> bool:
     return _QUALITY_EXPOSURE_STATS_ENABLED
 
 
-def single_interval_fastpath_enabled() -> bool:
-    """Return the server-lifetime gate for structured single-interval attention."""
+def single_interval_fastpath_2d_enabled() -> bool:
+    """Return the server-lifetime gate for structured 2D attention."""
 
-    return _SINGLE_INTERVAL_FASTPATH_ENABLED
+    return _SINGLE_INTERVAL_FASTPATH_2D_ENABLED
+
+
+def single_interval_fastpath_3d_enabled() -> bool:
+    """Return the server-lifetime gate for structured 3D attention."""
+
+    return _SINGLE_INTERVAL_FASTPATH_3D_ENABLED
 
 
 def get_single_base_interval(

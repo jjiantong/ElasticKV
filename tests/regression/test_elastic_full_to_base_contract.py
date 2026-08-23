@@ -598,6 +598,7 @@ def _make_attention_metadata(
     *,
     query_len: int,
     seq_threshold_3d: int,
+    structured: bool = False,
 ) -> ElasticTritonAttentionMetadata:
     return ElasticTritonAttentionMetadata(
         num_actual_tokens=query_len,
@@ -613,31 +614,57 @@ def _make_attention_metadata(
         slot_mapping=torch.full(
             (query_len,), -1, device=DEVICE, dtype=torch.int64
         ),
-        pair_mode_table=torch.tensor(
-            [[BASE, NATIVE_FULL]], device=DEVICE, dtype=torch.int32
+        pair_mode_table=(
+            None
+            if structured
+            else torch.tensor(
+                [[BASE, NATIVE_FULL]], device=DEVICE, dtype=torch.int32
+            )
         ),
-        has_base_seq=torch.tensor([True], device=DEVICE, dtype=torch.bool),
-        elastic_layout_kind=torch.tensor(
-            [LAYOUT_PREFIX_BASE_TAIL_FULL], device=DEVICE, dtype=torch.int32
+        has_base_seq=(
+            None
+            if structured
+            else torch.tensor([True], device=DEVICE, dtype=torch.bool)
         ),
-        elastic_base_prefix_pair_count=torch.tensor(
-            [1], device=DEVICE, dtype=torch.int32
+        elastic_layout_kind=(
+            None
+            if structured
+            else torch.tensor(
+                [LAYOUT_PREFIX_BASE_TAIL_FULL], device=DEVICE, dtype=torch.int32
+            )
         ),
-        prefix_tail_seq=torch.tensor([True], device=DEVICE, dtype=torch.bool),
-        elastic_base_interval_begin=None,
-        elastic_base_interval_end=None,
-        elastic_single_interval_structured_2d=False,
+        elastic_base_prefix_pair_count=(
+            None
+            if structured
+            else torch.tensor([1], device=DEVICE, dtype=torch.int32)
+        ),
+        prefix_tail_seq=(
+            None
+            if structured
+            else torch.tensor([True], device=DEVICE, dtype=torch.bool)
+        ),
+        elastic_base_interval_begin=(
+            torch.tensor([0], device=DEVICE, dtype=torch.int32)
+            if structured
+            else None
+        ),
+        elastic_base_interval_end=(
+            torch.tensor([1], device=DEVICE, dtype=torch.int32)
+            if structured
+            else None
+        ),
+        elastic_single_interval_structured=structured,
         batch_has_base=True,
         seq_threshold_3D=seq_threshold_3d,
-        num_par_softmax_segments=2,
+        num_par_softmax_segments=16,
         softmax_segm_output=torch.empty(
-            (1, 32, 2, HEAD_DIM), device=DEVICE, dtype=torch.float32
+            (query_len, 32, 16, HEAD_DIM), device=DEVICE, dtype=torch.float32
         ),
         softmax_segm_max=torch.empty(
-            (1, 32, 2), device=DEVICE, dtype=torch.float32
+            (query_len, 32, 16), device=DEVICE, dtype=torch.float32
         ),
         softmax_segm_expsum=torch.empty(
-            (1, 32, 2), device=DEVICE, dtype=torch.float32
+            (query_len, 32, 16), device=DEVICE, dtype=torch.float32
         ),
         use_cascade=False,
         common_prefix_len=0,
@@ -870,17 +897,20 @@ def test_same_shape_full_cudagraph_is_gated_after_pair_demotion() -> None:
 
 
 @pytest.mark.parametrize(
-    ("path", "query_len", "seq_threshold_3d"),
+    ("path", "query_len", "seq_threshold_3d", "structured"),
     (
-        ("2d_decode", 1, 0),
-        ("3d_decode", 1, 1),
-        ("chunked_prefill", 2, 1),
+        ("structured_2d_decode", 1, 0, True),
+        ("structured_3d_decode", 1, 1, True),
+        ("general_2d_decode", 1, 0, False),
+        ("general_3d_decode", 1, 1, False),
+        ("chunked_prefill", 2, 1, False),
     ),
 )
 def test_production_transition_then_elastic_attention_matches_reference(
     path: str,
     query_len: int,
     seq_threshold_3d: int,
+    structured: bool,
 ) -> None:
     """Cross-boundary anchor: production transition feeds attention.forward."""
 
@@ -912,6 +942,7 @@ def test_production_transition_then_elastic_attention_matches_reference(
         metadata = _make_attention_metadata(
             query_len=query_len,
             seq_threshold_3d=seq_threshold_3d,
+            structured=structured,
         )
         implementation = ElasticTritonAttentionImpl(
             num_heads=32,

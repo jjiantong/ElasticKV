@@ -236,6 +236,7 @@ def _make_metadata(
     max_query_len: int,
     query_start_loc: torch.Tensor | None = None,
     structured: bool = False,
+    general_fallback_available: bool = False,
 ):
     block_table = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
     pair_mode_table = (
@@ -255,6 +256,7 @@ def _make_metadata(
     )
     if query_start_loc is None:
         query_start_loc = torch.tensor([0, 1, 2], dtype=torch.int32)
+    general_metadata = not structured or general_fallback_available
     return module.ElasticTritonAttentionMetadata(
         num_actual_tokens=int(query_start_loc[-1].item()),
         max_query_len=max_query_len,
@@ -263,20 +265,20 @@ def _make_metadata(
         seq_lens=torch.tensor([4, 4], dtype=torch.int32),
         block_table=block_table,
         slot_mapping=torch.tensor([0, 4], dtype=torch.int64),
-        pair_mode_table=None if structured else pair_mode_table,
-        has_base_seq=None if structured else has_base_seq,
-        elastic_layout_kind=None if structured else elastic_layout_kind,
+        pair_mode_table=pair_mode_table if general_metadata else None,
+        has_base_seq=has_base_seq if general_metadata else None,
+        elastic_layout_kind=elastic_layout_kind if general_metadata else None,
         elastic_base_prefix_pair_count=(
-            None if structured else elastic_base_prefix_pair_count
+            elastic_base_prefix_pair_count if general_metadata else None
         ),
-        prefix_tail_seq=None if structured else prefix_tail_seq,
+        prefix_tail_seq=prefix_tail_seq if general_metadata else None,
         elastic_base_interval_begin=(
             torch.tensor([0, 0], dtype=torch.int32) if structured else None
         ),
         elastic_base_interval_end=(
             torch.tensor([1, 0], dtype=torch.int32) if structured else None
         ),
-        elastic_single_interval_structured_2d=structured,
+        elastic_single_interval_structured=structured,
         batch_has_base=batch_has_base,
         seq_threshold_3D=8,
         num_par_softmax_segments=2,
@@ -488,25 +490,36 @@ def test_get_single_base_interval(base_pair_ids, expected):
     assert mod.get_single_base_interval(base_pair_ids) == expected
 
 
-def test_single_interval_fastpath_gate_defaults_on_and_accepts_zero(monkeypatch):
+@pytest.mark.parametrize(
+    ("gate_2d", "gate_3d"),
+    [(None, None), ("0", "1"), ("1", "0"), ("0", "0")],
+)
+def test_single_interval_fastpath_gates_are_independent(
+    monkeypatch, gate_2d, gate_3d
+):
     _ensure_package("vllm")
     _install_logger_stub()
-    monkeypatch.delenv("ELASTICKV_SINGLE_INTERVAL_FASTPATH", raising=False)
-    enabled = _load_module(
-        "elastic_metadata_single_interval_gate_enabled",
+    for name, value in (
+        ("ELASTICKV_SINGLE_INTERVAL_FASTPATH_2D", gate_2d),
+        ("ELASTICKV_SINGLE_INTERVAL_FASTPATH_3D", gate_3d),
+    ):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    mod = _load_module(
+        f"elastic_metadata_single_interval_gates_{gate_2d}_{gate_3d}",
         ROOT / "vllm/v1/attention/elastic_metadata.py",
     )
-    assert enabled.single_interval_fastpath_enabled() is True
+    assert mod.single_interval_fastpath_2d_enabled() is (gate_2d != "0")
+    assert mod.single_interval_fastpath_3d_enabled() is (gate_3d != "0")
 
-    monkeypatch.setenv("ELASTICKV_SINGLE_INTERVAL_FASTPATH", "0")
-    disabled = _load_module(
-        "elastic_metadata_single_interval_gate_disabled",
-        ROOT / "vllm/v1/attention/elastic_metadata.py",
-    )
-    assert disabled.single_interval_fastpath_enabled() is False
+    source = (ROOT / "vllm/v1/attention/elastic_metadata.py").read_text()
+    legacy_gate = "ELASTICKV_SINGLE_INTERVAL_" + "FASTPATH"
+    assert f'"{legacy_gate}"' not in source
 
 
-def test_structured_2d_builder_alignment_and_dispatch_contract():
+def test_structured_builder_alignment_and_dispatch_contract():
     _install_backend_stubs()
     module = _load_module(
         "vllm.v1.attention.backends.elastic_triton_attn_structured_builder",
@@ -514,28 +527,33 @@ def test_structured_2d_builder_alignment_and_dispatch_contract():
     )
     builder = object.__new__(module.ElasticTritonAttentionMetadataBuilder)
     builder.seq_threshold_3D = 8
+    builder.kv_cache_spec = types.SimpleNamespace(sliding_window=None)
+    builder.headdim = 128
 
     builder.block_size = 16
     assert builder.uses_2d_attention(num_seqs=9, max_query_len=1)
     assert builder.uses_2d_attention(num_seqs=1, max_query_len=2)
     assert not builder.uses_2d_attention(num_seqs=8, max_query_len=1)
-    assert builder.supports_single_interval_structured_2d(
+    assert builder.supports_single_interval_structured(
         num_seqs=9, max_query_len=1
     )
-    assert builder.supports_single_interval_structured_2d(
+    assert builder.supports_single_interval_structured(
         num_seqs=1, max_query_len=2
     )
-    assert not builder.supports_single_interval_structured_2d(
+    assert builder.supports_single_interval_structured(
         num_seqs=8, max_query_len=1
     )
 
     builder.block_size = 32
-    assert builder.supports_single_interval_structured_2d(
+    assert builder.supports_single_interval_structured(
         num_seqs=9, max_query_len=1
+    )
+    assert not builder.supports_single_interval_structured(
+        num_seqs=8, max_query_len=1
     )
     builder.block_size = 64
     assert builder.uses_2d_attention(num_seqs=9, max_query_len=1)
-    assert not builder.supports_single_interval_structured_2d(
+    assert not builder.supports_single_interval_structured(
         num_seqs=9, max_query_len=1
     )
 
@@ -821,9 +839,11 @@ def test_gpu_model_runner_keeps_pair_mode_metadata_without_base_dense_fields():
 def test_gpu_model_runner_structured_staging_skips_general_pair_modes():
     source = (ROOT / "vllm/v1/worker/gpu_model_runner.py").read_text()
     structured_branch = source.index(
-        "if elastic_single_interval_structured_2d:"
+        "if elastic_single_interval_structured:"
     )
-    general_branch = source.index("else:", structured_branch)
+    general_branch = source.index(
+        "not elastic_single_interval_structured", structured_branch
+    )
     next_section = source.index(
         "if should_record_base_exec_debug and base_reqs:", general_branch
     )
@@ -1260,7 +1280,9 @@ def test_base_reconstruct_bit_pattern_fp16_bf16():
         assert torch.equal(reconstructed.view(torch.uint8), expected.view(torch.uint8))
 
 
-def test_elastic_triton_fast_path_dispatch():
+def test_elastic_triton_fast_path_dispatch(monkeypatch):
+    monkeypatch.setenv("ELASTICKV_SINGLE_INTERVAL_FASTPATH_2D", "0")
+    monkeypatch.setenv("ELASTICKV_SINGLE_INTERVAL_FASTPATH_3D", "0")
     _install_backend_stubs()
     module = _load_module(
         "vllm.v1.attention.backends.elastic_triton_attn_test",
@@ -1338,10 +1360,23 @@ def test_elastic_triton_base_path_dispatch_and_counters():
     assert counters["elastic_triton_base_ready_native_blocks"] == 2
 
 
-def test_elastic_triton_structured_backend_forwards_interval_only_metadata():
+@pytest.mark.parametrize(
+    ("gate_2d", "gate_3d"),
+    [(True, True), (False, True), (True, False), (False, False)],
+)
+def test_elastic_triton_backend_forwards_independent_structured_gates(
+    monkeypatch, gate_2d, gate_3d
+):
+    monkeypatch.setenv(
+        "ELASTICKV_SINGLE_INTERVAL_FASTPATH_2D", "1" if gate_2d else "0"
+    )
+    monkeypatch.setenv(
+        "ELASTICKV_SINGLE_INTERVAL_FASTPATH_3D", "1" if gate_3d else "0"
+    )
     _install_backend_stubs()
     module = _load_module(
-        "vllm.v1.attention.backends.elastic_triton_attn_test_structured",
+        "vllm.v1.attention.backends.elastic_triton_attn_test_structured_"
+        f"{gate_2d}_{gate_3d}",
         ROOT / "vllm/v1/attention/backends/elastic_triton_attn.py",
     )
     calls = []
@@ -1360,7 +1395,8 @@ def test_elastic_triton_structured_backend_forwards_interval_only_metadata():
         module,
         batch_has_base=True,
         max_query_len=2,
-        structured=True,
+        structured=gate_2d or gate_3d,
+        general_fallback_available=not (gate_2d and gate_3d),
     )
     layer = types.SimpleNamespace(
         _k_scale=torch.ones((1,), dtype=torch.float32),
@@ -1382,11 +1418,12 @@ def test_elastic_triton_structured_backend_forwards_interval_only_metadata():
 
     assert len(calls) == 1
     kwargs = calls[0]
-    assert kwargs["single_interval_structured_2d"] is True
-    assert kwargs["pair_mode_table"] is None
-    assert kwargs["has_base_seq"] is None
-    assert kwargs["base_interval_begin"] is metadata.elastic_base_interval_begin
-    assert kwargs["base_interval_end"] is metadata.elastic_base_interval_end
+    assert kwargs["single_interval_structured_2d"] is gate_2d
+    assert kwargs["single_interval_structured_3d"] is gate_3d
+    assert (kwargs["pair_mode_table"] is None) is (gate_2d and gate_3d)
+    assert (kwargs["has_base_seq"] is None) is (gate_2d and gate_3d)
+    assert (kwargs["base_interval_begin"] is not None) is (gate_2d or gate_3d)
+    assert (kwargs["base_interval_end"] is not None) is (gate_2d or gate_3d)
 
 
 def test_elastic_triton_non_decode_base_path_dispatch():
@@ -1532,6 +1569,8 @@ def _call_cpu_attention_dispatch(
     structured: bool,
     use_2d: bool = True,
     block_size: int = 16,
+    fastpath_2d_enabled: bool = True,
+    fastpath_3d_enabled: bool = True,
 ):
     batch = 2
     num_heads = 2
@@ -1541,6 +1580,9 @@ def _call_cpu_attention_dispatch(
     v = torch.zeros_like(k)
     pair_mode_table = torch.tensor([[0, 1], [0, 0]], dtype=torch.int32)
     has_base_seq = torch.tensor([True, False], dtype=torch.bool)
+    structured_2d = structured and fastpath_2d_enabled
+    structured_3d = structured and fastpath_3d_enabled
+    general_metadata = not (structured_2d and structured_3d)
     module.elastic_unified_attention(
         q=q,
         k=k,
@@ -1556,18 +1598,18 @@ def _call_cpu_attention_dispatch(
         block_table=torch.tensor(
             [[0, 1, 6, 6], [2, 3, -1, -1]], dtype=torch.int32
         ),
-        pair_mode_table=None if structured else pair_mode_table,
-        has_base_seq=None if structured else has_base_seq,
+        pair_mode_table=pair_mode_table if general_metadata else None,
+        has_base_seq=has_base_seq if general_metadata else None,
         elastic_layout_kind=(
-            None
-            if structured
-            else torch.tensor([2, 0], dtype=torch.int32)
+            torch.tensor([2, 0], dtype=torch.int32)
+            if general_metadata
+            else None
         ),
         elastic_base_prefix_pair_count=(
-            None if structured else torch.zeros(batch, dtype=torch.int32)
+            torch.zeros(batch, dtype=torch.int32) if general_metadata else None
         ),
         prefix_tail_seq=(
-            None if structured else torch.zeros(batch, dtype=torch.bool)
+            torch.zeros(batch, dtype=torch.bool) if general_metadata else None
         ),
         softcap=0.0,
         q_descale=None,
@@ -1584,12 +1626,17 @@ def _call_cpu_attention_dispatch(
         ),
         output_scale=None,
         base_interval_begin=(
-            torch.tensor([1, 0], dtype=torch.int32) if structured else None
+            torch.tensor([1, 0], dtype=torch.int32)
+            if structured_2d or structured_3d
+            else None
         ),
         base_interval_end=(
-            torch.tensor([2, 0], dtype=torch.int32) if structured else None
+            torch.tensor([2, 0], dtype=torch.int32)
+            if structured_2d or structured_3d
+            else None
         ),
-        single_interval_structured_2d=structured,
+        single_interval_structured_2d=structured_2d,
+        single_interval_structured_3d=structured_3d,
     )
 
 
@@ -1652,26 +1699,125 @@ def test_disabled_or_multi_island_batch_dispatches_exact_general_2d():
     assert "pair_mode_table_ptr" in general_kernel.calls[0][1]
 
 
-def test_structured_metadata_does_not_override_existing_3d_selection():
+def test_structured_3d_dispatch_is_one_pure_launch_plus_existing_reduction():
     _install_kernel_stubs()
     module = _load_module(
         "vllm.v1.attention.ops.elastic_triton_structured_3d_fallback_test",
         ROOT / "vllm/v1/attention/ops/elastic_triton_unified_attention.py",
     )
-    structured_kernel = _CaptureKernelLaunch()
+    structured_2d = _CaptureKernelLaunch()
+    structured_3d = _CaptureKernelLaunch()
     general_3d = _CaptureKernelLaunch()
     reduction = _CaptureKernelLaunch()
-    module.kernel_structured_attention_2d = structured_kernel
+    module.kernel_structured_attention_2d = structured_2d
+    module.kernel_structured_attention_3d = structured_3d
     module.kernel_unified_attention_3d = general_3d
     module.reduce_segments = reduction
 
-    # Runner staging never emits structured-only metadata for this case. Use
-    # general metadata here while explicitly checking that the 3D choice wins.
+    _call_cpu_attention_dispatch(module, structured=True, use_2d=False)
+
+    assert not structured_2d.calls
+    assert len(structured_3d.calls) == 1
+    assert not general_3d.calls
+    assert len(reduction.calls) == 1
+    launch_kwargs = structured_3d.calls[0][1]
+    assert "base_interval_begin_ptr" in launch_kwargs
+    assert "base_interval_end_ptr" in launch_kwargs
+    assert "pair_mode_table_ptr" not in launch_kwargs
+    assert "has_base_seq_ptr" not in launch_kwargs
+    assert "layout_kind_ptr" not in launch_kwargs
+
+
+def test_general_3d_fallback_is_unchanged():
+    _install_kernel_stubs()
+    module = _load_module(
+        "vllm.v1.attention.ops.elastic_triton_general_3d_fallback_test",
+        ROOT / "vllm/v1/attention/ops/elastic_triton_unified_attention.py",
+    )
+    structured_3d = _CaptureKernelLaunch()
+    general_3d = _CaptureKernelLaunch()
+    reduction = _CaptureKernelLaunch()
+    module.kernel_structured_attention_3d = structured_3d
+    module.kernel_unified_attention_3d = general_3d
+    module.reduce_segments = reduction
+
     _call_cpu_attention_dispatch(module, structured=False, use_2d=False)
 
-    assert not structured_kernel.calls
+    assert not structured_3d.calls
     assert len(general_3d.calls) == 1
     assert len(reduction.calls) == 1
+    assert "pair_mode_table_ptr" in general_3d.calls[0][1]
+
+
+@pytest.mark.parametrize(
+    (
+        "fastpath_2d_enabled",
+        "fastpath_3d_enabled",
+        "use_2d",
+        "expected_kernel",
+    ),
+    [
+        (False, True, True, "general_2d"),
+        (False, True, False, "structured_3d"),
+        (True, False, True, "structured_2d"),
+        (True, False, False, "general_3d"),
+    ],
+)
+def test_structured_gates_only_control_their_own_dispatch(
+    fastpath_2d_enabled,
+    fastpath_3d_enabled,
+    use_2d,
+    expected_kernel,
+):
+    _install_kernel_stubs()
+    module = _load_module(
+        "vllm.v1.attention.ops.elastic_triton_independent_gate_"
+        f"{fastpath_2d_enabled}_{fastpath_3d_enabled}_{use_2d}",
+        ROOT / "vllm/v1/attention/ops/elastic_triton_unified_attention.py",
+    )
+    kernels = {
+        "structured_2d": _CaptureKernelLaunch(),
+        "general_2d": _CaptureKernelLaunch(),
+        "structured_3d": _CaptureKernelLaunch(),
+        "general_3d": _CaptureKernelLaunch(),
+    }
+    module.kernel_structured_attention_2d = kernels["structured_2d"]
+    module.kernel_unified_attention_2d = kernels["general_2d"]
+    module.kernel_structured_attention_3d = kernels["structured_3d"]
+    module.kernel_unified_attention_3d = kernels["general_3d"]
+    module.reduce_segments = _CaptureKernelLaunch()
+
+    _call_cpu_attention_dispatch(
+        module,
+        structured=True,
+        use_2d=use_2d,
+        fastpath_2d_enabled=fastpath_2d_enabled,
+        fastpath_3d_enabled=fastpath_3d_enabled,
+    )
+
+    assert len(kernels[expected_kernel].calls) == 1
+    assert all(
+        not kernel.calls
+        for name, kernel in kernels.items()
+        if name != expected_kernel
+    )
+
+
+def test_structured_3d_kernel_source_excludes_arbitrary_layout_machinery():
+    source = (
+        ROOT / "vllm/v1/attention/ops/elastic_triton_unified_attention.py"
+    ).read_text()
+    begin = source.index("def kernel_structured_attention_3d(")
+    end = source.index("def kernel_unified_attention_2d(", begin)
+    structured_source = source[begin:end]
+
+    assert "pair_mode" not in structured_source
+    assert "layout_kind" not in structured_source
+    assert "has_base_seq" not in structured_source
+    assert "prefix_tail" not in structured_source
+    assert "NUM_SEGMENTS_PER_SEQ" in structured_source
+    assert "_load_structured_full_tile" in structured_source
+    assert "_load_structured_base_tile" in structured_source
 
 
 def test_unaligned_future_block_shape_falls_back_to_general_2d():
@@ -1693,31 +1839,58 @@ def test_unaligned_future_block_shape_falls_back_to_general_2d():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 @pytest.mark.parametrize(
-    ("block_size", "intervals", "seq_lens", "query_lens", "structured"),
+    (
+        "block_size",
+        "intervals",
+        "seq_lens",
+        "query_lens",
+        "structured",
+        "use_2d",
+    ),
     [
         # F*B*F*, FULL-only + FBF, and a single interior BASE pair with
         # different begin/end metadata in one structured decode batch.
-        (16, ((2, 5), None, (1, 2)), (256, 128, 192), (1, 1, 1), True),
+        (16, ((2, 5), None, (1, 2)), (256, 128, 192), (1, 1, 1), True, True),
         # B*F*, F*B*, and ALL_BASE (both FULL regions empty).
-        (16, ((0, 3), (2, 6), (0, 6)), (192, 192, 192), (1, 1, 1), True),
+        (16, ((0, 3), (2, 6), (0, 6)), (192, 192, 192), (1, 1, 1), True, True),
         # Chunked prefill: context ends inside BASE; later q-blocks reach the
         # FULL suffix. This exercises partial region visibility.
-        (16, ((2, 5),), (192,), (48,), True),
+        (16, ((2, 5),), (192,), (48,), True, True),
         # TILE_SIZE == BLOCK_SIZE production specialization.
-        (32, ((1, 3),), (256,), (1,), True),
+        (32, ((1, 3),), (256,), (1,), True, True),
         # Feature-gate=0 equivalent: eligible topology forced to general.
-        (16, ((1, 3),), (192,), (1,), False),
+        (16, ((1, 3),), (192,), (1,), False, True),
         # Two BASE islands must remain on the current general path.
-        (16, (((1, 3), (4, 6)),), (224,), (1,), False),
+        (16, (((1, 3), (4, 6)),), (224,), (1,), False, True),
+        # Production-like 16-segment decode. Collectively covers F*B*F*,
+        # FULL-only, one interior pair (one segment contains F/B/F), B*F*,
+        # F*B*, ALL_BASE, and segments that are pure FULL/pure BASE or cross
+        # either fidelity boundary.
+        (
+            16,
+            ((4, 100), None, (1, 2), (0, 3), (100, 256), (0, 256)),
+            (8192, 8192, 8192, 8192, 8192, 8192),
+            (1, 1, 1, 1, 1, 1),
+            True,
+            False,
+        ),
+        # 8193 tokens gives 33 tiles/segment (528 tokens). Segment 1 starts at
+        # the second tile of BASE pair 16, exercising a non-pair-aligned
+        # segment boundary without introducing per-lane fidelity selection.
+        (16, ((16, 18),), (8193,), (1,), True, False),
+        # Multi-island must remain exact current general 3D.
+        (16, (((1, 3), (7, 9)),), (8192,), (1,), False, False),
+        # Feature-gate=0 equivalent for an otherwise eligible 3D interval.
+        (16, ((4, 100),), (8192,), (1,), False, False),
     ],
 )
-def test_structured_2d_regions_match_high_precision_reference(
-    block_size, intervals, seq_lens, query_lens, structured
+def test_structured_regions_match_high_precision_reference(
+    block_size, intervals, seq_lens, query_lens, structured, use_2d
 ):
     _install_kernel_stubs()
     module = _load_module(
         "vllm.v1.attention.ops.elastic_triton_structured_gpu_"
-        f"{block_size}_{len(intervals)}_{max(query_lens)}_{structured}",
+        f"{block_size}_{len(intervals)}_{max(seq_lens)}_{structured}_{use_2d}",
         ROOT / "vllm/v1/attention/ops/elastic_triton_unified_attention.py",
     )
 
@@ -1730,6 +1903,7 @@ def test_structured_2d_regions_match_high_precision_reference(
         (seq_len + block_size - 1) // block_size for seq_len in seq_lens
     )
     max_blocks = max(num_logical_blocks)
+
     def _base_pair_ids(interval):
         if interval is None:
             return ()
@@ -1820,6 +1994,7 @@ def test_structured_2d_regions_match_high_precision_reference(
     )
     out = torch.empty_like(q)
     has_base_seq = pair_mode_table.any(dim=1)
+    num_segments = 2 if use_2d else 16
     module.elastic_unified_attention(
         q=q,
         k=packed_k,
@@ -1858,23 +2033,28 @@ def test_structured_2d_regions_match_high_precision_reference(
         v_descale=torch.ones(
             (num_reqs, num_heads), device=device, dtype=torch.float32
         ),
-        seq_threshold_3D=0,
-        num_par_softmax_segments=2,
+        seq_threshold_3D=0 if use_2d else num_reqs,
+        num_par_softmax_segments=num_segments,
         softmax_segm_output=torch.empty(
-            (num_reqs, num_heads, 2, head_size),
+            (sum(query_lens), num_heads, num_segments, head_size),
             device=device,
             dtype=torch.float32,
         ),
         softmax_segm_max=torch.empty(
-            (num_reqs, num_heads, 2), device=device, dtype=torch.float32
+            (sum(query_lens), num_heads, num_segments),
+            device=device,
+            dtype=torch.float32,
         ),
         softmax_segm_expsum=torch.empty(
-            (num_reqs, num_heads, 2), device=device, dtype=torch.float32
+            (sum(query_lens), num_heads, num_segments),
+            device=device,
+            dtype=torch.float32,
         ),
         output_scale=None,
         base_interval_begin=base_begin if structured else None,
         base_interval_end=base_end if structured else None,
         single_interval_structured_2d=structured,
+        single_interval_structured_3d=structured,
     )
 
     ref = _batched_reference(

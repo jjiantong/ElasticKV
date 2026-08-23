@@ -118,7 +118,8 @@ from vllm.v1.attention.elastic_metadata import (
     record_base_exec_debug_step,
     record_prefix_tail_exec_step,
     record_quality_exposure_step,
-    single_interval_fastpath_enabled,
+    single_interval_fastpath_2d_enabled,
+    single_interval_fastpath_3d_enabled,
 )
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -608,8 +609,11 @@ class GPUModelRunner(
         )
         # Server-lifetime feature gate. Recent/sink protection and all
         # demotion/restore policy remain independent of this execution choice.
-        self.elastic_single_interval_fastpath_enabled = (
-            single_interval_fastpath_enabled()
+        self.elastic_single_interval_fastpath_2d_enabled = (
+            single_interval_fastpath_2d_enabled()
+        )
+        self.elastic_single_interval_fastpath_3d_enabled = (
+            single_interval_fastpath_3d_enabled()
         )
         self.encoder_seq_lens = self._make_buffer(self.max_num_reqs, dtype=torch.int32)
         if self.dcp_world_size > 1:
@@ -1999,7 +2003,7 @@ class GPUModelRunner(
         prefix_tail_seq_gid_0: torch.Tensor | None = None
         elastic_base_interval_begin_gid_0: torch.Tensor | None = None
         elastic_base_interval_end_gid_0: torch.Tensor | None = None
-        elastic_single_interval_structured_2d = False
+        elastic_single_interval_structured = False
         batch_has_base = False
 
         canonical_block_table = self.input_batch.block_table[0]
@@ -2313,18 +2317,18 @@ class GPUModelRunner(
                         for ubatch_slice in ubatch_slices
                     ]
 
-                elastic_builder_2d_support = []
+                elastic_builder_structured_support = []
                 for attn_group in self._attn_group_iterator():
                     builder = attn_group.get_metadata_builder()
-                    supports_structured_2d = getattr(
+                    supports_structured = getattr(
                         builder,
-                        "supports_single_interval_structured_2d",
+                        "supports_single_interval_structured",
                         None,
                     )
-                    if supports_structured_2d is not None:
-                        elastic_builder_2d_support.append(
+                    if supports_structured is not None:
+                        elastic_builder_structured_support.append(
                             all(
-                                supports_structured_2d(
+                                supports_structured(
                                     num_seqs=invocation_num_seqs,
                                     max_query_len=invocation_max_query_len,
                                 )
@@ -2335,11 +2339,17 @@ class GPUModelRunner(
                             )
                         )
 
-                elastic_single_interval_structured_2d = (
-                    self.elastic_single_interval_fastpath_enabled
-                    and all_base_rows_single_interval
-                    and bool(elastic_builder_2d_support)
-                    and all(elastic_builder_2d_support)
+                elastic_single_interval_eligible = (
+                    all_base_rows_single_interval
+                    and bool(elastic_builder_structured_support)
+                    and all(elastic_builder_structured_support)
+                )
+                elastic_single_interval_structured = (
+                    elastic_single_interval_eligible
+                    and (
+                        self.elastic_single_interval_fastpath_2d_enabled
+                        or self.elastic_single_interval_fastpath_3d_enabled
+                    )
                 )
 
                 if should_record_base_exec_debug:
@@ -2429,7 +2439,7 @@ class GPUModelRunner(
                                 "the row attention work proxy exactly"
                             )
 
-                if elastic_single_interval_structured_2d:
+                if elastic_single_interval_structured:
                     self.elastic_base_interval_begin.np[:num_reqs_padded].fill(0)
                     self.elastic_base_interval_end.np[:num_reqs_padded].fill(0)
                     for row in prepared_base_rows:
@@ -2445,7 +2455,13 @@ class GPUModelRunner(
                     elastic_base_interval_end_gid_0 = (
                         self.elastic_base_interval_end.copy_to_gpu(num_reqs_padded)
                     )
-                else:
+                if (
+                    not elastic_single_interval_structured
+                    or not (
+                        self.elastic_single_interval_fastpath_2d_enabled
+                        and self.elastic_single_interval_fastpath_3d_enabled
+                    )
+                ):
                     has_base_seq_cpu = torch.zeros(
                         (num_reqs_padded,), dtype=torch.bool, device="cpu"
                     )
@@ -2582,8 +2598,8 @@ class GPUModelRunner(
             prefix_tail_seq=prefix_tail_seq_gid_0,
             elastic_base_interval_begin=elastic_base_interval_begin_gid_0,
             elastic_base_interval_end=elastic_base_interval_end_gid_0,
-            elastic_single_interval_structured_2d=(
-                elastic_single_interval_structured_2d
+            elastic_single_interval_structured=(
+                elastic_single_interval_structured
             ),
             batch_has_base=batch_has_base,
             causal=True,

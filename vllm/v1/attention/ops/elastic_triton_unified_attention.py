@@ -606,6 +606,357 @@ def kernel_structured_attention_2d(
 
 
 @triton.jit
+def kernel_structured_attention_3d(
+    segm_output_ptr,
+    segm_max_ptr,
+    segm_expsum_ptr,
+    query_ptr,
+    key_cache_ptr,
+    value_cache_ptr,
+    key_cache_byte_ptr,
+    value_cache_byte_ptr,
+    sink_ptr,
+    block_tables_ptr,
+    base_interval_begin_ptr,
+    base_interval_end_ptr,
+    seq_lens_ptr,
+    alibi_slopes_ptr,
+    qq_bias_ptr,
+    scale,
+    softcap,
+    num_query_heads: tl.constexpr,
+    num_queries_per_kv: tl.constexpr,
+    block_table_stride,
+    query_stride_0,
+    query_stride_1,
+    qq_bias_stride_0,
+    BLOCK_SIZE: tl.constexpr,
+    TILE_SIZE: tl.constexpr,
+    HEAD_SIZE: tl.constexpr,
+    HEAD_SIZE_PADDED: tl.constexpr,
+    USE_ALIBI_SLOPES: tl.constexpr,
+    USE_ALIBI_SQRT: tl.constexpr,
+    USE_QQ_BIAS: tl.constexpr,
+    USE_SOFTCAP: tl.constexpr,
+    USE_SINKS: tl.constexpr,
+    SLIDING_WINDOW: tl.constexpr,
+    USE_MM_PREFIX: tl.constexpr,
+    MAX_MM_RANGES: tl.constexpr,
+    mm_prefix_range_ptr,
+    stride_k_cache_0,
+    stride_k_cache_1,
+    stride_k_cache_2,
+    stride_k_cache_3: tl.constexpr,
+    stride_v_cache_0,
+    stride_v_cache_1,
+    stride_v_cache_2,
+    stride_v_cache_3: tl.constexpr,
+    stride_k_cache_byte_0,
+    stride_v_cache_byte_0,
+    query_start_len_ptr,
+    BLOCK_Q: tl.constexpr,
+    num_seqs,
+    BLOCK_M: tl.constexpr,
+    num_kv_heads: tl.constexpr,
+    NUM_SEGMENTS_PER_SEQ: tl.constexpr,
+):
+    """Segmented attention for one contiguous BASE interval per row."""
+
+    q_block_global_idx = tl.program_id(0)
+    kv_head_idx = tl.program_id(1)
+    segm_idx = tl.program_id(2)
+    seq_idx = find_seq_idx(
+        query_start_len_ptr, q_block_global_idx, num_seqs, BLOCK_Q, True
+    )
+    q_block_start_idx = tl.load(query_start_len_ptr + seq_idx) // BLOCK_Q + seq_idx
+    q_block_local_idx = q_block_global_idx - q_block_start_idx
+
+    cur_batch_in_all_start_index = tl.load(query_start_len_ptr + seq_idx)
+    cur_batch_in_all_stop_index = tl.load(query_start_len_ptr + seq_idx + 1)
+    cur_batch_query_len = cur_batch_in_all_stop_index - cur_batch_in_all_start_index
+    if q_block_local_idx * BLOCK_Q >= cur_batch_query_len:
+        return
+
+    seq_len = tl.load(seq_lens_ptr + seq_idx)
+    num_segments = NUM_SEGMENTS_PER_SEQ
+    tiles_per_segment = cdiv_fn(seq_len, num_segments * TILE_SIZE)
+    if segm_idx * tiles_per_segment * TILE_SIZE >= seq_len:
+        return
+
+    offs_m = tl.arange(0, BLOCK_M)
+    offs_d = tl.arange(0, HEAD_SIZE_PADDED)
+    offs_t = tl.arange(0, TILE_SIZE)
+    query_pos = q_block_local_idx * BLOCK_Q + offs_m // num_queries_per_kv
+    query_offset_0 = cur_batch_in_all_start_index + query_pos
+    query_offset_1 = kv_head_idx * num_queries_per_kv + offs_m % num_queries_per_kv
+    query_offset = (
+        query_offset_0[:, None] * query_stride_0
+        + query_offset_1[:, None] * query_stride_1
+        + offs_d[None, :]
+    )
+    dim_mask = (offs_d < HEAD_SIZE).to(tl.int1)
+    query_mask_0 = (query_pos < cur_batch_query_len).to(tl.int1)
+    query_mask_1 = (query_offset_1 < num_query_heads).to(tl.int1)
+    Q = tl.load(
+        query_ptr + query_offset,
+        mask=dim_mask[None, :] & query_mask_0[:, None] & query_mask_1[:, None],
+        other=0.0,
+    )
+
+    if USE_SINKS:
+        if segm_idx == 0:
+            M = tl.load(
+                sink_ptr + query_offset_1,
+                mask=query_mask_1,
+                other=float("-inf"),
+            ).to(tl.float32)
+        else:
+            M = tl.full([BLOCK_M], float("-inf"), dtype=tl.float32)
+    else:
+        M = tl.full([BLOCK_M], float("-inf"), dtype=tl.float32)
+    L = tl.full([BLOCK_M], 1.0, dtype=tl.float32)
+    acc = tl.zeros([BLOCK_M, HEAD_SIZE_PADDED], dtype=tl.float32)
+
+    context_len = seq_len - cur_batch_query_len
+    alibi_slope = tl.zeros([BLOCK_M], dtype=tl.float32)
+    if USE_ALIBI_SLOPES:
+        alibi_slope = tl.load(
+            alibi_slopes_ptr + query_offset_1,
+            mask=query_mask_1,
+            other=0.0,
+        )
+
+    max_seq_prefix_len = (
+        context_len
+        + q_block_local_idx * BLOCK_Q
+        + (BLOCK_M - 1) // num_queries_per_kv
+        + 1
+    )
+    max_seq_prefix_len = tl.minimum(max_seq_prefix_len, seq_len)
+    num_tiles = cdiv_fn(max_seq_prefix_len, TILE_SIZE)
+    tile_start = 0
+    tile_end = num_tiles
+    if SLIDING_WINDOW > 0 and not USE_MM_PREFIX:
+        qpos_lo = q_block_local_idx * BLOCK_Q
+        qpos_hi = tl.minimum(
+            qpos_lo + (BLOCK_M - 1) // num_queries_per_kv,
+            cur_batch_query_len - 1,
+        )
+        first_allowed_key = context_len + qpos_lo - SLIDING_WINDOW + 1
+        last_allowed_key = context_len + qpos_hi
+        tile_start = tl.maximum(0, first_allowed_key // TILE_SIZE)
+        tile_end = tl.minimum((last_allowed_key // TILE_SIZE) + 1, num_tiles)
+
+    # Preserve the exact current 3D decomposition. The global interval only
+    # partitions the already-selected segment-local visible tile range.
+    tile_loop_start = max(segm_idx * tiles_per_segment, tile_start)
+    tile_loop_end = min((segm_idx + 1) * tiles_per_segment, tile_end)
+    block_table_offset = seq_idx * block_table_stride
+    num_logical_blocks = cdiv_fn(seq_len, BLOCK_SIZE)
+    base_begin_pair = tl.load(base_interval_begin_ptr + seq_idx)
+    base_end_pair = tl.load(base_interval_end_ptr + seq_idx)
+    base_start_tile = (base_begin_pair * 2 * BLOCK_SIZE) // TILE_SIZE
+    base_end_tile = (base_end_pair * 2 * BLOCK_SIZE) // TILE_SIZE
+    prefix_end = tl.minimum(tile_loop_end, base_start_tile)
+    base_start = tl.maximum(tile_loop_start, base_start_tile)
+    base_end = tl.minimum(tile_loop_end, base_end_tile)
+    suffix_start = tl.maximum(tile_loop_start, base_end_tile)
+
+    for j in range(tile_loop_start, prefix_end):
+        seq_offset = j * TILE_SIZE + offs_t
+        tile_mask = seq_offset < max_seq_prefix_len
+        K, V = _load_structured_full_tile(
+            key_cache_ptr,
+            value_cache_ptr,
+            block_tables_ptr,
+            block_table_offset,
+            kv_head_idx,
+            j,
+            offs_t,
+            offs_d,
+            dim_mask,
+            tile_mask,
+            num_logical_blocks,
+            BLOCK_SIZE,
+            TILE_SIZE,
+            stride_k_cache_0,
+            stride_k_cache_1,
+            stride_k_cache_2,
+            stride_k_cache_3,
+            stride_v_cache_0,
+            stride_v_cache_1,
+            stride_v_cache_2,
+            stride_v_cache_3,
+        )
+        M, L, acc = _update_structured_online_softmax(
+            Q,
+            K,
+            V,
+            M,
+            L,
+            acc,
+            seq_offset,
+            context_len,
+            query_pos,
+            query_mask_0,
+            query_mask_1,
+            seq_idx,
+            q_block_local_idx,
+            alibi_slope,
+            qq_bias_ptr,
+            qq_bias_stride_0,
+            mm_prefix_range_ptr,
+            scale,
+            softcap,
+            BLOCK_Q,
+            BLOCK_M,
+            TILE_SIZE,
+            num_queries_per_kv,
+            USE_ALIBI_SLOPES,
+            USE_ALIBI_SQRT,
+            USE_QQ_BIAS,
+            USE_SOFTCAP,
+            SLIDING_WINDOW,
+            USE_MM_PREFIX,
+            MAX_MM_RANGES,
+        )
+
+    for j in range(base_start, base_end):
+        seq_offset = j * TILE_SIZE + offs_t
+        tile_mask = seq_offset < max_seq_prefix_len
+        K, V = _load_structured_base_tile(
+            key_cache_byte_ptr,
+            value_cache_byte_ptr,
+            block_tables_ptr,
+            block_table_offset,
+            kv_head_idx,
+            j,
+            offs_t,
+            offs_d,
+            dim_mask,
+            tile_mask,
+            num_kv_heads,
+            HEAD_SIZE,
+            BLOCK_SIZE,
+            TILE_SIZE,
+            stride_k_cache_byte_0,
+            stride_v_cache_byte_0,
+            Q,
+        )
+        M, L, acc = _update_structured_online_softmax(
+            Q,
+            K,
+            V,
+            M,
+            L,
+            acc,
+            seq_offset,
+            context_len,
+            query_pos,
+            query_mask_0,
+            query_mask_1,
+            seq_idx,
+            q_block_local_idx,
+            alibi_slope,
+            qq_bias_ptr,
+            qq_bias_stride_0,
+            mm_prefix_range_ptr,
+            scale,
+            softcap,
+            BLOCK_Q,
+            BLOCK_M,
+            TILE_SIZE,
+            num_queries_per_kv,
+            USE_ALIBI_SLOPES,
+            USE_ALIBI_SQRT,
+            USE_QQ_BIAS,
+            USE_SOFTCAP,
+            SLIDING_WINDOW,
+            USE_MM_PREFIX,
+            MAX_MM_RANGES,
+        )
+
+    for j in range(suffix_start, tile_loop_end):
+        seq_offset = j * TILE_SIZE + offs_t
+        tile_mask = seq_offset < max_seq_prefix_len
+        K, V = _load_structured_full_tile(
+            key_cache_ptr,
+            value_cache_ptr,
+            block_tables_ptr,
+            block_table_offset,
+            kv_head_idx,
+            j,
+            offs_t,
+            offs_d,
+            dim_mask,
+            tile_mask,
+            num_logical_blocks,
+            BLOCK_SIZE,
+            TILE_SIZE,
+            stride_k_cache_0,
+            stride_k_cache_1,
+            stride_k_cache_2,
+            stride_k_cache_3,
+            stride_v_cache_0,
+            stride_v_cache_1,
+            stride_v_cache_2,
+            stride_v_cache_3,
+        )
+        M, L, acc = _update_structured_online_softmax(
+            Q,
+            K,
+            V,
+            M,
+            L,
+            acc,
+            seq_offset,
+            context_len,
+            query_pos,
+            query_mask_0,
+            query_mask_1,
+            seq_idx,
+            q_block_local_idx,
+            alibi_slope,
+            qq_bias_ptr,
+            qq_bias_stride_0,
+            mm_prefix_range_ptr,
+            scale,
+            softcap,
+            BLOCK_Q,
+            BLOCK_M,
+            TILE_SIZE,
+            num_queries_per_kv,
+            USE_ALIBI_SLOPES,
+            USE_ALIBI_SQRT,
+            USE_QQ_BIAS,
+            USE_SOFTCAP,
+            SLIDING_WINDOW,
+            USE_MM_PREFIX,
+            MAX_MM_RANGES,
+        )
+
+    segm_output_offset = (
+        query_offset_0[:, None].to(tl.int64)
+        * (num_query_heads * NUM_SEGMENTS_PER_SEQ * HEAD_SIZE_PADDED)
+        + query_offset_1[:, None] * (NUM_SEGMENTS_PER_SEQ * HEAD_SIZE_PADDED)
+        + segm_idx * HEAD_SIZE_PADDED
+        + offs_d[None, :]
+    )
+    tl.store(
+        segm_output_ptr + segm_output_offset,
+        acc,
+        mask=dim_mask[None, :] & query_mask_0[:, None] & query_mask_1[:, None],
+    )
+    segm_offset = (
+        query_offset_0.to(tl.int64) * (num_query_heads * NUM_SEGMENTS_PER_SEQ)
+        + query_offset_1 * NUM_SEGMENTS_PER_SEQ
+        + segm_idx
+    )
+    tl.store(segm_max_ptr + segm_offset, M, mask=query_mask_0 & query_mask_1)
+    tl.store(segm_expsum_ptr + segm_offset, L, mask=query_mask_0 & query_mask_1)
+
+
+@triton.jit
 def kernel_unified_attention_2d(
     output_ptr,  # [num_tokens, num_query_heads, head_size]
     query_ptr,  # [num_tokens, num_query_heads, head_size]
@@ -2866,6 +3217,7 @@ def elastic_unified_attention(
     base_interval_begin=None,
     base_interval_end=None,
     single_interval_structured_2d=False,
+    single_interval_structured_3d=False,
 ):
     assert causal, "Only causal attention is supported"
     assert q_descale is None, "Q scales not supported"
@@ -2949,6 +3301,11 @@ def elastic_unified_attention(
         single_interval_structured_2d
         and use_2d
         and TILE_SIZE_PREFILL in (block_size, 2 * block_size)
+    )
+    use_structured_3d = (
+        single_interval_structured_3d
+        and not use_2d
+        and TILE_SIZE_DECODE in (block_size, 2 * block_size)
     )
 
     if use_structured_2d:
@@ -3089,6 +3446,85 @@ def elastic_unified_attention(
             LAYOUT_NATIVE_ONLY_MODE=LAYOUT_NATIVE_ONLY,
             LAYOUT_PREFIX_BASE_TAIL_FULL_MODE=LAYOUT_PREFIX_BASE_TAIL_FULL,
             LAYOUT_GENERAL_MIXED_MODE=LAYOUT_GENERAL_MIXED,
+            USE_FP8=output_scale is not None,
+        )
+    elif use_structured_3d:
+        assert base_interval_begin is not None
+        assert base_interval_end is not None
+        kernel_structured_attention_3d[
+            (total_num_q_blocks, num_kv_heads, num_par_softmax_segments)
+        ](
+            segm_output_ptr=softmax_segm_output,
+            segm_max_ptr=softmax_segm_max,
+            segm_expsum_ptr=softmax_segm_expsum,
+            query_ptr=q,
+            key_cache_ptr=k,
+            value_cache_ptr=v,
+            key_cache_byte_ptr=k_bytes,
+            value_cache_byte_ptr=v_bytes,
+            sink_ptr=sinks,
+            block_tables_ptr=block_table,
+            base_interval_begin_ptr=base_interval_begin,
+            base_interval_end_ptr=base_interval_end,
+            seq_lens_ptr=seqused_k,
+            alibi_slopes_ptr=alibi_slopes,
+            qq_bias_ptr=qq_bias,
+            scale=softmax_scale,
+            softcap=softcap,
+            num_query_heads=num_query_heads,
+            num_queries_per_kv=num_queries_per_kv,
+            block_table_stride=block_table.stride(0),
+            query_stride_0=q.stride(0),
+            query_stride_1=q.stride(1),
+            qq_bias_stride_0=qq_bias.stride(0) if use_qq_bias else 0,
+            BLOCK_SIZE=block_size,
+            TILE_SIZE=TILE_SIZE_DECODE,
+            HEAD_SIZE=head_size,
+            HEAD_SIZE_PADDED=triton.next_power_of_2(head_size),
+            USE_ALIBI_SLOPES=use_alibi_slopes,
+            USE_ALIBI_SQRT=use_alibi_sqrt,
+            USE_QQ_BIAS=use_qq_bias,
+            USE_SOFTCAP=(softcap > 0),
+            USE_SINKS=(sinks is not None),
+            USE_MM_PREFIX=use_mm_prefix,
+            MAX_MM_RANGES=max_mm_ranges,
+            mm_prefix_range_ptr=mm_prefix_range,
+            SLIDING_WINDOW=(1 + window_size[0]),
+            stride_k_cache_0=k.stride(0),
+            stride_k_cache_1=k.stride(1),
+            stride_k_cache_2=k.stride(2),
+            stride_k_cache_3=k.stride(3),
+            stride_v_cache_0=v.stride(0),
+            stride_v_cache_1=v.stride(1),
+            stride_v_cache_2=v.stride(2),
+            stride_v_cache_3=v.stride(3),
+            stride_k_cache_byte_0=k_bytes.stride(0),
+            stride_v_cache_byte_0=v_bytes.stride(0),
+            query_start_len_ptr=cu_seqlens_q,
+            BLOCK_Q=BLOCK_Q,
+            num_seqs=num_seqs,
+            BLOCK_M=BLOCK_M,
+            num_kv_heads=num_kv_heads,
+            NUM_SEGMENTS_PER_SEQ=num_par_softmax_segments,
+        )
+        reduce_segments[(q.shape[0], num_query_heads)](
+            output_ptr=out,
+            segm_output_ptr=softmax_segm_output,
+            segm_max_ptr=softmax_segm_max,
+            segm_expsum_ptr=softmax_segm_expsum,
+            seq_lens_ptr=seqused_k,
+            num_seqs=num_seqs,
+            num_query_heads=num_query_heads,
+            out_scale_inv=1 / output_scale if output_scale is not None else 1.0,
+            output_stride_0=out.stride(0),
+            output_stride_1=out.stride(1),
+            block_table_stride=block_table.stride(0),
+            TILE_SIZE=TILE_SIZE_DECODE,
+            HEAD_SIZE=head_size,
+            HEAD_SIZE_PADDED=triton.next_power_of_2(head_size),
+            query_start_len_ptr=cu_seqlens_q,
+            BLOCK_Q=BLOCK_Q,
+            NUM_SEGMENTS_PER_SEQ=num_par_softmax_segments,
             USE_FP8=output_scale is not None,
         )
     else:

@@ -17,7 +17,11 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
 from vllm.utils.math_utils import next_power_of_2
-from vllm.v1.attention.elastic_metadata import BASE
+from vllm.v1.attention.elastic_metadata import (
+    BASE,
+    single_interval_fastpath_2d_enabled,
+    single_interval_fastpath_3d_enabled,
+)
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
@@ -129,7 +133,7 @@ class ElasticTritonAttentionMetadata:
     prefix_tail_seq: torch.Tensor | None
     elastic_base_interval_begin: torch.Tensor | None
     elastic_base_interval_end: torch.Tensor | None
-    elastic_single_interval_structured_2d: bool
+    elastic_single_interval_structured: bool
     batch_has_base: bool
 
     seq_threshold_3D: int
@@ -267,15 +271,19 @@ class ElasticTritonAttentionMetadataBuilder(
 
         return max_query_len > 1 or num_seqs > self.seq_threshold_3D
 
-    def supports_single_interval_structured_2d(
+    def supports_single_interval_structured(
         self, *, num_seqs: int, max_query_len: int
     ) -> bool:
-        """Whether this invocation would use an aligned 2D attention tile."""
+        """Whether this invocation has a representation-pure tile shape."""
 
         uses_2d = max_query_len > 1 or num_seqs > self.seq_threshold_3D
-        # The existing 2D dispatch always uses its prefill tile size (32).
-        tile_size_2d = 32
-        return uses_2d and tile_size_2d in (
+        if uses_2d:
+            tile_size = 32
+        else:
+            sliding_window = getattr(self.kv_cache_spec, "sliding_window", None)
+            is_gemma3 = sliding_window == 1024 and self.headdim in (128, 256)
+            tile_size = 32 if is_gemma3 else 16
+        return tile_size in (
             self.block_size,
             2 * self.block_size,
         )
@@ -319,8 +327,8 @@ class ElasticTritonAttentionMetadataBuilder(
             common_attn_metadata.elastic_base_interval_begin
         )
         elastic_base_interval_end = common_attn_metadata.elastic_base_interval_end
-        elastic_single_interval_structured_2d = (
-            common_attn_metadata.elastic_single_interval_structured_2d
+        elastic_single_interval_structured = (
+            common_attn_metadata.elastic_single_interval_structured
         )
         batch_has_base = common_attn_metadata.batch_has_base
 
@@ -357,8 +365,8 @@ class ElasticTritonAttentionMetadataBuilder(
             prefix_tail_seq=prefix_tail_seq,
             elastic_base_interval_begin=elastic_base_interval_begin,
             elastic_base_interval_end=elastic_base_interval_end,
-            elastic_single_interval_structured_2d=(
-                elastic_single_interval_structured_2d
+            elastic_single_interval_structured=(
+                elastic_single_interval_structured
             ),
             batch_has_base=batch_has_base,
             use_cascade=use_cascade,
@@ -515,6 +523,12 @@ class ElasticTritonAttentionImpl(AttentionImpl):
                 f"num_heads: {num_heads}."
             )
         self.use_alibi_sqrt = use_alibi_sqrt
+        self.single_interval_fastpath_2d_enabled = (
+            single_interval_fastpath_2d_enabled()
+        )
+        self.single_interval_fastpath_3d_enabled = (
+            single_interval_fastpath_3d_enabled()
+        )
         self.supports_quant_query_input = current_platform.is_cuda()
         _bump_debug_counter("elastic_triton_backend_selected")
         if _elastic_triton_debug_enabled():
@@ -629,8 +643,8 @@ class ElasticTritonAttentionImpl(AttentionImpl):
         prefix_tail_seq = attn_metadata.prefix_tail_seq
         elastic_base_interval_begin = attn_metadata.elastic_base_interval_begin
         elastic_base_interval_end = attn_metadata.elastic_base_interval_end
-        elastic_single_interval_structured_2d = (
-            attn_metadata.elastic_single_interval_structured_2d
+        elastic_single_interval_structured = (
+            attn_metadata.elastic_single_interval_structured
         )
 
         seq_threshold_3D = attn_metadata.seq_threshold_3D
@@ -690,7 +704,7 @@ class ElasticTritonAttentionImpl(AttentionImpl):
                 "ELASTIC_TRITON_ATTN base-ready path does not support fp8 "
                 "KV cache."
             )
-        if elastic_single_interval_structured_2d:
+        if elastic_single_interval_structured:
             if (
                 elastic_base_interval_begin is None
                 or elastic_base_interval_end is None
@@ -699,20 +713,28 @@ class ElasticTritonAttentionImpl(AttentionImpl):
                     "ELASTIC_TRITON_ATTN structured path requires BASE interval "
                     "begin/end metadata."
                 )
-        elif (
-            has_base_seq is None
-            or elastic_layout_kind is None
-            or elastic_base_prefix_pair_count is None
-        ):
-            if max_seqlen_q != 1:
-                _bump_debug_counter("base_ready_non_decode_backend_violations")
-            _bump_debug_counter("elastic_triton_fallback_failures")
-            raise ValueError(
-                "ELASTIC_TRITON_ATTN base-ready path requires "
-                "has_base_seq/layout_kind/base_prefix_pair_count metadata."
+        requires_general_metadata = (
+            not elastic_single_interval_structured
+            or not (
+                self.single_interval_fastpath_2d_enabled
+                and self.single_interval_fastpath_3d_enabled
             )
-        elif prefix_tail_seq is None:
-            prefix_tail_seq = torch.zeros_like(seqused_k, dtype=torch.bool)
+        )
+        if requires_general_metadata:
+            if (
+                has_base_seq is None
+                or elastic_layout_kind is None
+                or elastic_base_prefix_pair_count is None
+            ):
+                if max_seqlen_q != 1:
+                    _bump_debug_counter("base_ready_non_decode_backend_violations")
+                _bump_debug_counter("elastic_triton_fallback_failures")
+                raise ValueError(
+                    "ELASTIC_TRITON_ATTN base-ready path requires "
+                    "has_base_seq/layout_kind/base_prefix_pair_count metadata."
+                )
+            if prefix_tail_seq is None:
+                prefix_tail_seq = torch.zeros_like(seqused_k, dtype=torch.bool)
 
         if max_seqlen_q != 1:
             decode_reqs, non_decode_reqs, is_mixed_batch = _classify_query_lens(
@@ -766,7 +788,12 @@ class ElasticTritonAttentionImpl(AttentionImpl):
                 base_interval_begin=elastic_base_interval_begin,
                 base_interval_end=elastic_base_interval_end,
                 single_interval_structured_2d=(
-                    elastic_single_interval_structured_2d
+                    elastic_single_interval_structured
+                    and self.single_interval_fastpath_2d_enabled
+                ),
+                single_interval_structured_3d=(
+                    elastic_single_interval_structured
+                    and self.single_interval_fastpath_3d_enabled
                 ),
                 softcap=self.logits_soft_cap,
                 q_descale=None,  # Not supported

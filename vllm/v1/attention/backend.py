@@ -319,7 +319,7 @@ class CommonAttentionMetadata:
     prefix_tail_seq: torch.Tensor | None = None
     elastic_base_interval_begin: torch.Tensor | None = None
     elastic_base_interval_end: torch.Tensor | None = None
-    elastic_single_interval_structured_2d: bool = False
+    elastic_single_interval_structured: bool = False
     batch_has_base: bool = False
 
     causal: bool = True
@@ -424,8 +424,8 @@ class CommonAttentionMetadata:
             elastic_base_interval_end=maybe_slice_reqs(
                 self.elastic_base_interval_end
             ),
-            elastic_single_interval_structured_2d=(
-                self.elastic_single_interval_structured_2d
+            elastic_single_interval_structured=(
+                self.elastic_single_interval_structured
             ),
             batch_has_base=self.batch_has_base,
             causal=self.causal,

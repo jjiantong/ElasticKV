@@ -293,8 +293,8 @@ def _make_metadata_with_slice(
         prefix_tail_seq=prefix_tail_seq,
         elastic_base_interval_begin=elastic_base_interval_begin,
         elastic_base_interval_end=elastic_base_interval_end,
-        elastic_single_interval_structured_2d=(
-            attn_metadata.elastic_single_interval_structured_2d
+        elastic_single_interval_structured=(
+            attn_metadata.elastic_single_interval_structured
         ),
         batch_has_base=attn_metadata.batch_has_base,
         _seq_lens_cpu=seq_lens_cpu,
