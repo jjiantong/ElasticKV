@@ -2580,7 +2580,11 @@ def test_base_exec_summaries_drain_when_enabled(monkeypatch):
         sequence_length=128,
     )
     assert interval_row is not None
-    elastic_metadata_mod.record_base_interval_coverage_batch([interval_row])
+    elastic_metadata_mod.record_base_interval_coverage_batch(
+        [interval_row],
+        single_interval_2d_attention_work_proxy=interval_row.attention_work_proxy,
+        single_interval_3d_attention_work_proxy=0,
+    )
 
     logged: list[str] = []
 

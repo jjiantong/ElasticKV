@@ -624,6 +624,9 @@ def _make_attention_metadata(
             [1], device=DEVICE, dtype=torch.int32
         ),
         prefix_tail_seq=torch.tensor([True], device=DEVICE, dtype=torch.bool),
+        elastic_base_interval_begin=None,
+        elastic_base_interval_end=None,
+        elastic_single_interval_structured_2d=False,
         batch_has_base=True,
         seq_threshold_3D=seq_threshold_3d,
         num_par_softmax_segments=2,

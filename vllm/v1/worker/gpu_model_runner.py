@@ -99,6 +99,7 @@ from vllm.utils.torch_utils import (
     kv_cache_dtype_str_to_dtype,
 )
 from vllm.v1.attention.elastic_metadata import (
+    BASE,
     ElasticAttentionRequestMetadata,
     LAYOUT_GENERAL_MIXED,
     LAYOUT_NATIVE_ONLY,
@@ -106,16 +107,18 @@ from vllm.v1.attention.elastic_metadata import (
     PrefixTailExecRowStats,
     base_exec_debug_enabled,
     build_dense_block_table_for_prefix_base_request,
-    build_pair_mode_table_for_request_with_visible_base_pair_ids,
     compute_base_interval_coverage_row_stats,
+    compute_causal_suffix_attention_work_proxy,
     compute_base_exec_debug_row_pattern_stats,
     compute_prefix_tail_exec_candidate_stats,
     compute_base_exec_debug_row_stats,
+    get_single_base_interval,
     quality_exposure_stats_enabled,
     record_base_interval_coverage_batch,
     record_base_exec_debug_step,
     record_prefix_tail_exec_step,
     record_quality_exposure_step,
+    single_interval_fastpath_enabled,
 )
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -194,6 +197,7 @@ from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
 from vllm.v1.worker.ubatch_utils import (
     UBatchSlices,
     check_ubatch_thresholds,
+    get_ubatch_attention_shape,
     maybe_create_ubatch_slices,
     split_attn_metadata,
 )
@@ -344,6 +348,14 @@ class ExecuteModelState(NamedTuple):
     ec_connector_output: ECConnectorOutput | None
     cudagraph_stats: CUDAGraphStat | None
     slot_mappings: dict[str, torch.Tensor] | list[dict[str, torch.Tensor]] | None
+
+
+class _ElasticPreparedAttentionRow(NamedTuple):
+    req_idx: int
+    elastic_metadata: ElasticAttentionRequestMetadata
+    visible_base_pair_ids: tuple[int, ...]
+    base_interval: tuple[int, int] | None
+    prefix_tail_path: bool
 
 
 class GPUModelRunner(
@@ -588,6 +600,17 @@ class GPUModelRunner(
             self.max_num_reqs + 1, dtype=torch.int32
         )
         self.seq_lens = self._make_buffer(self.max_num_reqs, dtype=torch.int32)
+        self.elastic_base_interval_begin = self._make_buffer(
+            self.max_num_reqs, dtype=torch.int32
+        )
+        self.elastic_base_interval_end = self._make_buffer(
+            self.max_num_reqs, dtype=torch.int32
+        )
+        # Server-lifetime feature gate. Recent/sink protection and all
+        # demotion/restore policy remain independent of this execution choice.
+        self.elastic_single_interval_fastpath_enabled = (
+            single_interval_fastpath_enabled()
+        )
         self.encoder_seq_lens = self._make_buffer(self.max_num_reqs, dtype=torch.int32)
         if self.dcp_world_size > 1:
             self.dcp_local_seq_lens = self._make_buffer(
@@ -1974,6 +1997,9 @@ class GPUModelRunner(
         elastic_layout_kind_gid_0: torch.Tensor | None = None
         elastic_base_prefix_pair_count_gid_0: torch.Tensor | None = None
         prefix_tail_seq_gid_0: torch.Tensor | None = None
+        elastic_base_interval_begin_gid_0: torch.Tensor | None = None
+        elastic_base_interval_end_gid_0: torch.Tensor | None = None
+        elastic_single_interval_structured_2d = False
         batch_has_base = False
 
         canonical_block_table = self.input_batch.block_table[0]
@@ -2014,26 +2040,16 @@ class GPUModelRunner(
             max_num_blocks = block_table_cpu.shape[1]
             max_num_pairs = (max_num_blocks + 1) // 2
             pair_mode_table_cpu: torch.Tensor | None = None
-            has_base_seq_cpu = torch.zeros(
-                (num_reqs_padded,), dtype=torch.bool, device="cpu"
-            )
-            elastic_layout_kind_cpu = torch.full(
-                (num_reqs_padded,),
-                LAYOUT_NATIVE_ONLY,
-                dtype=torch.int32,
-                device="cpu",
-            )
-            elastic_base_prefix_pair_count_cpu = torch.zeros(
-                (num_reqs_padded,), dtype=torch.int32, device="cpu"
-            )
-            prefix_tail_seq_cpu = torch.zeros(
-                (num_reqs_padded,), dtype=torch.bool, device="cpu"
-            )
+            prepared_base_rows: list[_ElasticPreparedAttentionRow] = []
+            all_base_rows_single_interval = True
             active_rows_this_step = 0
             base_row_stats = []
             base_interval_row_stats = (
                 [] if should_record_base_exec_debug else None
             )
+            if should_record_base_exec_debug:
+                single_interval_2d_attention_work_proxy = 0
+                single_interval_3d_attention_work_proxy = 0
             prefix_tail_candidate_rows_this_step = 0
             prefix_tail_path_rows_this_step = 0
             prefix_tail_fallback_rows_this_step = 0
@@ -2071,12 +2087,7 @@ class GPUModelRunner(
                     sequence_length, kernel_block_size
                 )
                 num_pairs = (num_logical_blocks + 1) // 2
-                elastic_layout_kind_cpu[req_idx] = elastic_metadata.layout_kind
-                elastic_base_prefix_pair_count_cpu[req_idx] = (
-                    elastic_metadata.base_prefix_pair_count
-                )
                 dense_block_table: list[int] | None = None
-                pair_mode_table: list[int] | None = None
                 if elastic_metadata.layout_kind == LAYOUT_PREFIX_BASE_TAIL_FULL:
                     visible_prefix_pair_count = min(
                         elastic_metadata.base_prefix_pair_count,
@@ -2121,22 +2132,21 @@ class GPUModelRunner(
                         )
                         has_base = bool(visible_base_pair_ids)
                 else:
-                    (
-                        dense_block_table,
-                        pair_mode_table,
-                        has_base,
-                        visible_base_pair_ids,
-                    ) = build_pair_mode_table_for_request_with_visible_base_pair_ids(
-                        native_block_table_row=block_table_cpu[req_idx].tolist(),
-                        num_logical_blocks=num_logical_blocks,
-                        elastic_metadata=elastic_metadata,
+                    dense_block_table, visible_base_pair_ids = (
+                        build_dense_block_table_for_prefix_base_request(
+                            native_block_table_row=block_table_cpu[
+                                req_idx
+                            ].tolist(),
+                            num_logical_blocks=num_logical_blocks,
+                            elastic_metadata=elastic_metadata,
+                        )
                     )
+                    has_base = bool(visible_base_pair_ids)
                 if not has_base:
-                    elastic_layout_kind_cpu[req_idx] = LAYOUT_NATIVE_ONLY
-                    elastic_base_prefix_pair_count_cpu[req_idx] = 0
                     continue
                 batch_has_base = True
-                has_base_seq_cpu[req_idx] = True
+                base_interval = get_single_base_interval(visible_base_pair_ids)
+                all_base_rows_single_interval &= base_interval is not None
                 if elastic_metadata.layout_kind == LAYOUT_GENERAL_MIXED:
                     general_mixed_dense_rows_this_step += 1
                 prefix_tail_row_stats = None
@@ -2165,7 +2175,7 @@ class GPUModelRunner(
                         sequence_length=sequence_length,
                     )
                     if interval_stats is not None:
-                        base_interval_row_stats.append(interval_stats)
+                        base_interval_row_stats.append((req_idx, interval_stats))
                     row_stats = compute_base_exec_debug_row_stats(
                         num_logical_blocks=num_logical_blocks,
                         base_pair_ids_in_req=visible_base_pair_ids,
@@ -2268,45 +2278,229 @@ class GPUModelRunner(
                                 )
                                 mixed_base_visible_pairs_this_step += num_base_pairs
                                 global_base_visible_pairs_this_step += num_base_pairs
-                if prefix_tail_row_stats is not None and split_is_tile_aligned:
-                    prefix_tail_seq_cpu[req_idx] = True
+                prefix_tail_path = (
+                    prefix_tail_row_stats is not None and split_is_tile_aligned
+                )
                 if dense_block_table is not None:
                     block_table_cpu[req_idx, :num_logical_blocks] = torch.tensor(
                         dense_block_table, dtype=torch.int32, device="cpu"
                     )
-                if pair_mode_table is not None:
-                    if pair_mode_table_cpu is None:
-                        pair_mode_table_cpu = torch.zeros(
-                            (num_reqs_padded, max_num_pairs),
-                            dtype=torch.int32,
-                            device="cpu",
-                        )
-                    pair_mode_table_cpu[req_idx, :num_pairs] = torch.tensor(
-                        pair_mode_table, dtype=torch.int32, device="cpu"
+                prepared_base_rows.append(
+                    _ElasticPreparedAttentionRow(
+                        req_idx=req_idx,
+                        elastic_metadata=elastic_metadata,
+                        visible_base_pair_ids=visible_base_pair_ids,
+                        base_interval=base_interval,
+                        prefix_tail_path=prefix_tail_path,
                     )
+                )
 
             if batch_has_base:
                 elastic_block_table_gid_0 = block_table_cpu.to(
                     self.device, non_blocking=True
                 )
-                if pair_mode_table_cpu is not None:
-                    pair_mode_table_gid_0 = pair_mode_table_cpu.to(
+
+                attention_invocation_shapes = [
+                    (num_reqs_padded, max_query_len)
+                ]
+                if ubatch_slices is not None:
+                    attention_invocation_shapes = [
+                        get_ubatch_attention_shape(
+                            ubatch_slice,
+                            self.query_start_loc.np,
+                            max_query_len,
+                        )
+                        for ubatch_slice in ubatch_slices
+                    ]
+
+                elastic_builder_2d_support = []
+                for attn_group in self._attn_group_iterator():
+                    builder = attn_group.get_metadata_builder()
+                    supports_structured_2d = getattr(
+                        builder,
+                        "supports_single_interval_structured_2d",
+                        None,
+                    )
+                    if supports_structured_2d is not None:
+                        elastic_builder_2d_support.append(
+                            all(
+                                supports_structured_2d(
+                                    num_seqs=invocation_num_seqs,
+                                    max_query_len=invocation_max_query_len,
+                                )
+                                for (
+                                    invocation_num_seqs,
+                                    invocation_max_query_len,
+                                ) in attention_invocation_shapes
+                            )
+                        )
+
+                elastic_single_interval_structured_2d = (
+                    self.elastic_single_interval_fastpath_enabled
+                    and all_base_rows_single_interval
+                    and bool(elastic_builder_2d_support)
+                    and all(elastic_builder_2d_support)
+                )
+
+                if should_record_base_exec_debug:
+                    assert base_interval_row_stats is not None
+                    invocation_uses_2d: list[bool] | None = None
+                    for attn_group in self._attn_group_iterator():
+                        builder = attn_group.get_metadata_builder()
+                        uses_2d_attention = getattr(
+                            builder, "uses_2d_attention", None
+                        )
+                        if uses_2d_attention is None:
+                            continue
+                        builder_decisions = [
+                            uses_2d_attention(
+                                num_seqs=invocation_num_seqs,
+                                max_query_len=invocation_max_query_len,
+                            )
+                            for (
+                                invocation_num_seqs,
+                                invocation_max_query_len,
+                            ) in attention_invocation_shapes
+                        ]
+                        if invocation_uses_2d is None:
+                            invocation_uses_2d = builder_decisions
+                        elif invocation_uses_2d != builder_decisions:
+                            raise RuntimeError(
+                                "BASE interval dispatch accounting requires "
+                                "consistent 2D/3D decisions across attention groups"
+                            )
+                    if invocation_uses_2d is None:
+                        raise RuntimeError(
+                            "BASE interval dispatch accounting requires the "
+                            "production 2D/3D shape decision"
+                        )
+
+                    for req_idx, interval_stats in base_interval_row_stats:
+                        if interval_stats.num_base_runs != 1:
+                            continue
+                        if ubatch_slices is None:
+                            work_proxy = interval_stats.attention_work_proxy
+                            if invocation_uses_2d[0]:
+                                single_interval_2d_attention_work_proxy += work_proxy
+                            else:
+                                single_interval_3d_attention_work_proxy += work_proxy
+                            continue
+
+                        req_query_begin = int(self.query_start_loc.np[req_idx])
+                        req_query_end = int(self.query_start_loc.np[req_idx + 1])
+                        classified_row_work_proxy = 0
+                        for ubatch_slice, uses_2d in zip(
+                            ubatch_slices, invocation_uses_2d, strict=True
+                        ):
+                            request_slice = ubatch_slice.request_slice
+                            if not (
+                                request_slice.start
+                                <= req_idx
+                                < request_slice.stop
+                            ):
+                                continue
+                            query_begin = max(
+                                req_query_begin, ubatch_slice.token_slice.start
+                            )
+                            query_end = min(
+                                req_query_end, ubatch_slice.token_slice.stop
+                            )
+                            query_tokens = max(0, query_end - query_begin)
+                            if query_tokens == 0:
+                                continue
+                            sequence_length = interval_stats.sequence_length - (
+                                req_query_end - query_end
+                            )
+                            work_proxy = compute_causal_suffix_attention_work_proxy(
+                                query_tokens=query_tokens,
+                                sequence_length=sequence_length,
+                            )
+                            classified_row_work_proxy += work_proxy
+                            if uses_2d:
+                                single_interval_2d_attention_work_proxy += work_proxy
+                            else:
+                                single_interval_3d_attention_work_proxy += work_proxy
+                        if (
+                            classified_row_work_proxy
+                            != interval_stats.attention_work_proxy
+                        ):
+                            raise RuntimeError(
+                                "BASE interval dispatch accounting did not cover "
+                                "the row attention work proxy exactly"
+                            )
+
+                if elastic_single_interval_structured_2d:
+                    self.elastic_base_interval_begin.np[:num_reqs_padded].fill(0)
+                    self.elastic_base_interval_end.np[:num_reqs_padded].fill(0)
+                    for row in prepared_base_rows:
+                        assert row.base_interval is not None
+                        begin, end = row.base_interval
+                        self.elastic_base_interval_begin.np[row.req_idx] = begin
+                        self.elastic_base_interval_end.np[row.req_idx] = end
+                    elastic_base_interval_begin_gid_0 = (
+                        self.elastic_base_interval_begin.copy_to_gpu(
+                            num_reqs_padded
+                        )
+                    )
+                    elastic_base_interval_end_gid_0 = (
+                        self.elastic_base_interval_end.copy_to_gpu(num_reqs_padded)
+                    )
+                else:
+                    has_base_seq_cpu = torch.zeros(
+                        (num_reqs_padded,), dtype=torch.bool, device="cpu"
+                    )
+                    elastic_layout_kind_cpu = torch.full(
+                        (num_reqs_padded,),
+                        LAYOUT_NATIVE_ONLY,
+                        dtype=torch.int32,
+                        device="cpu",
+                    )
+                    elastic_base_prefix_pair_count_cpu = torch.zeros(
+                        (num_reqs_padded,), dtype=torch.int32, device="cpu"
+                    )
+                    prefix_tail_seq_cpu = torch.zeros(
+                        (num_reqs_padded,), dtype=torch.bool, device="cpu"
+                    )
+                    for row in prepared_base_rows:
+                        req_idx = row.req_idx
+                        elastic_metadata = row.elastic_metadata
+                        has_base_seq_cpu[req_idx] = True
+                        elastic_layout_kind_cpu[req_idx] = (
+                            elastic_metadata.layout_kind
+                        )
+                        elastic_base_prefix_pair_count_cpu[req_idx] = (
+                            elastic_metadata.base_prefix_pair_count
+                        )
+                        prefix_tail_seq_cpu[req_idx] = row.prefix_tail_path
+                        if elastic_metadata.layout_kind == LAYOUT_GENERAL_MIXED:
+                            if pair_mode_table_cpu is None:
+                                pair_mode_table_cpu = torch.zeros(
+                                    (num_reqs_padded, max_num_pairs),
+                                    dtype=torch.int32,
+                                    device="cpu",
+                                )
+                            pair_mode_table_cpu[
+                                req_idx, list(row.visible_base_pair_ids)
+                            ] = BASE
+
+                    if pair_mode_table_cpu is not None:
+                        pair_mode_table_gid_0 = pair_mode_table_cpu.to(
+                            self.device, non_blocking=True
+                        )
+                    has_base_seq_gid_0 = has_base_seq_cpu.to(
                         self.device, non_blocking=True
                     )
-                has_base_seq_gid_0 = has_base_seq_cpu.to(
-                    self.device, non_blocking=True
-                )
-                elastic_layout_kind_gid_0 = elastic_layout_kind_cpu.to(
-                    self.device, non_blocking=True
-                )
-                elastic_base_prefix_pair_count_gid_0 = (
-                    elastic_base_prefix_pair_count_cpu.to(
+                    elastic_layout_kind_gid_0 = elastic_layout_kind_cpu.to(
                         self.device, non_blocking=True
                     )
-                )
-                prefix_tail_seq_gid_0 = prefix_tail_seq_cpu.to(
-                    self.device, non_blocking=True
-                )
+                    elastic_base_prefix_pair_count_gid_0 = (
+                        elastic_base_prefix_pair_count_cpu.to(
+                            self.device, non_blocking=True
+                        )
+                    )
+                    prefix_tail_seq_gid_0 = prefix_tail_seq_cpu.to(
+                        self.device, non_blocking=True
+                    )
 
         if should_record_base_exec_debug and base_reqs:
             assert base_interval_row_stats is not None
@@ -2320,7 +2514,15 @@ class GPUModelRunner(
                 active_rows=active_rows_this_step,
                 base_row_stats=base_row_stats,
             )
-            record_base_interval_coverage_batch(base_interval_row_stats)
+            record_base_interval_coverage_batch(
+                [row_stats for _, row_stats in base_interval_row_stats],
+                single_interval_2d_attention_work_proxy=(
+                    single_interval_2d_attention_work_proxy
+                ),
+                single_interval_3d_attention_work_proxy=(
+                    single_interval_3d_attention_work_proxy
+                ),
+            )
             record_prefix_tail_exec_step(
                 single_tail_candidate_rows=prefix_tail_candidate_rows_this_step,
                 single_tail_path_rows=prefix_tail_path_rows_this_step,
@@ -2378,6 +2580,11 @@ class GPUModelRunner(
             elastic_layout_kind=elastic_layout_kind_gid_0,
             elastic_base_prefix_pair_count=elastic_base_prefix_pair_count_gid_0,
             prefix_tail_seq=prefix_tail_seq_gid_0,
+            elastic_base_interval_begin=elastic_base_interval_begin_gid_0,
+            elastic_base_interval_end=elastic_base_interval_end_gid_0,
+            elastic_single_interval_structured_2d=(
+                elastic_single_interval_structured_2d
+            ),
             batch_has_base=batch_has_base,
             causal=True,
         )

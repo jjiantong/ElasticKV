@@ -9,6 +9,7 @@ import pathlib
 import sys
 import types
 
+import numpy as np
 import torch
 
 
@@ -69,6 +70,9 @@ def _make_common_metadata(backend_mod):
         pair_mode_table=torch.tensor([[1], [0]], dtype=torch.int32),
         has_base_seq=torch.tensor([True, False], dtype=torch.bool),
         prefix_tail_seq=torch.tensor([True, False], dtype=torch.bool),
+        elastic_base_interval_begin=torch.tensor([1, 0], dtype=torch.int32),
+        elastic_base_interval_end=torch.tensor([3, 0], dtype=torch.int32),
+        elastic_single_interval_structured_2d=True,
         batch_has_base=True,
     )
 
@@ -91,6 +95,15 @@ def test_common_attention_metadata_unpadded_slices_without_base_slot_table():
     assert unpadded.pair_mode_table.dtype == torch.int32
     assert torch.equal(unpadded.has_base_seq, torch.tensor([True], dtype=torch.bool))
     assert torch.equal(unpadded.prefix_tail_seq, torch.tensor([True], dtype=torch.bool))
+    assert torch.equal(
+        unpadded.elastic_base_interval_begin,
+        torch.tensor([1], dtype=torch.int32),
+    )
+    assert torch.equal(
+        unpadded.elastic_base_interval_end,
+        torch.tensor([3], dtype=torch.int32),
+    )
+    assert unpadded.elastic_single_interval_structured_2d is True
 
 
 def test_ubatch_slice_metadata_without_base_slot_table():
@@ -113,3 +126,33 @@ def test_ubatch_slice_metadata_without_base_slot_table():
     assert sliced.pair_mode_table.dtype == torch.int32
     assert torch.equal(sliced.has_base_seq, torch.tensor([True], dtype=torch.bool))
     assert torch.equal(sliced.prefix_tail_seq, torch.tensor([True], dtype=torch.bool))
+    assert torch.equal(
+        sliced.elastic_base_interval_begin,
+        torch.tensor([1], dtype=torch.int32),
+    )
+    assert torch.equal(
+        sliced.elastic_base_interval_end,
+        torch.tensor([3], dtype=torch.int32),
+    )
+    assert sliced.elastic_single_interval_structured_2d is True
+
+
+def test_ubatch_attention_shape_matches_split_query_visibility():
+    _, ubatch_utils_mod = _load_backend_and_ubatch_utils()
+    query_start_locs = np.array([0, 20, 21, 31], dtype=np.int32)
+
+    mixed_slice = ubatch_utils_mod.UBatchSlice(
+        request_slice=slice(0, 2),
+        token_slice=slice(8, 21),
+    )
+    assert ubatch_utils_mod.get_ubatch_attention_shape(
+        mixed_slice, query_start_locs, fallback_max_query_len=20
+    ) == (2, 12)
+
+    decode_slice = ubatch_utils_mod.UBatchSlice(
+        request_slice=slice(1, 2),
+        token_slice=slice(20, 21),
+    )
+    assert ubatch_utils_mod.get_ubatch_attention_shape(
+        decode_slice, query_start_locs, fallback_max_query_len=20
+    ) == (1, 1)

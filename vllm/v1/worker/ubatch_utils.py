@@ -131,6 +131,30 @@ def slice_query_start_locs(
     )
 
 
+def get_ubatch_attention_shape(
+    ubatch_slice: UBatchSlice,
+    query_start_locs: np.ndarray,
+    fallback_max_query_len: int,
+) -> tuple[int, int]:
+    """Return the exact (num sequences, max query length) for an ubatch."""
+
+    request_slice = ubatch_slice.request_slice
+    token_slice = ubatch_slice.token_slice
+    first_req = request_slice.start
+    last_req = request_slice.stop - 1
+    query_lens = np.diff(
+        query_start_locs[request_slice.start : request_slice.stop + 1]
+    ).copy()
+    if token_slice.start > query_start_locs[first_req]:
+        query_lens[0] -= token_slice.start - query_start_locs[first_req]
+    if token_slice.stop < query_start_locs[last_req + 1]:
+        query_lens[-1] -= query_start_locs[last_req + 1] - token_slice.stop
+    max_query_len = int(np.abs(query_lens).max()) if query_lens.size > 0 else 0
+    if max_query_len == 0:
+        max_query_len = fallback_max_query_len
+    return request_slice.stop - request_slice.start, max_query_len
+
+
 def _make_metadata_with_slice(
     ubatch_slice: UBatchSlice, attn_metadata: CommonAttentionMetadata
 ) -> CommonAttentionMetadata:
@@ -240,6 +264,16 @@ def _make_metadata_with_slice(
         if attn_metadata.prefix_tail_seq is not None
         else None
     )
+    elastic_base_interval_begin = (
+        attn_metadata.elastic_base_interval_begin[request_slice]
+        if attn_metadata.elastic_base_interval_begin is not None
+        else None
+    )
+    elastic_base_interval_end = (
+        attn_metadata.elastic_base_interval_end[request_slice]
+        if attn_metadata.elastic_base_interval_end is not None
+        else None
+    )
 
     return CommonAttentionMetadata(
         query_start_loc=query_start_loc,
@@ -257,6 +291,11 @@ def _make_metadata_with_slice(
         elastic_layout_kind=elastic_layout_kind,
         elastic_base_prefix_pair_count=elastic_base_prefix_pair_count,
         prefix_tail_seq=prefix_tail_seq,
+        elastic_base_interval_begin=elastic_base_interval_begin,
+        elastic_base_interval_end=elastic_base_interval_end,
+        elastic_single_interval_structured_2d=(
+            attn_metadata.elastic_single_interval_structured_2d
+        ),
         batch_has_base=attn_metadata.batch_has_base,
         _seq_lens_cpu=seq_lens_cpu,
         _num_computed_tokens_cpu=num_computed_tokens_cpu,

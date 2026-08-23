@@ -38,6 +38,9 @@ def _env_flag(name: str, default: bool = False) -> bool:
 
 _BASE_EXEC_DEBUG_ENABLED = _env_flag("BASE_EXEC_DEBUG")
 _QUALITY_EXPOSURE_STATS_ENABLED = _env_flag("ELASTICKV_BASE_EXPOSURE_STATS")
+_SINGLE_INTERVAL_FASTPATH_ENABLED = _env_flag(
+    "ELASTICKV_SINGLE_INTERVAL_FASTPATH", default=True
+)
 
 
 def base_exec_debug_enabled() -> bool:
@@ -46,6 +49,37 @@ def base_exec_debug_enabled() -> bool:
 
 def quality_exposure_stats_enabled() -> bool:
     return _QUALITY_EXPOSURE_STATS_ENABLED
+
+
+def single_interval_fastpath_enabled() -> bool:
+    """Return the server-lifetime gate for structured single-interval attention."""
+
+    return _SINGLE_INTERVAL_FASTPATH_ENABLED
+
+
+def get_single_base_interval(
+    visible_base_pair_ids: Sequence[int],
+) -> tuple[int, int] | None:
+    """Return the half-open BASE interval, or ``None`` for a non-single run.
+
+    The input is the already-visible sparse BASE metadata used to build the
+    attention block table. An empty input describes a FULL-only row and is not
+    itself a BASE interval.
+    """
+
+    if not visible_base_pair_ids:
+        return None
+
+    begin = int(visible_base_pair_ids[0])
+    if begin < 0:
+        return None
+    previous = begin
+    for pair_id in visible_base_pair_ids[1:]:
+        pair_id = int(pair_id)
+        if pair_id != previous + 1:
+            return None
+        previous = pair_id
+    return begin, previous + 1
 
 
 @dataclass
@@ -117,8 +151,12 @@ class BaseIntervalCoverageCumulativeStats:
     base_pairs: int = 0
     base_attention_work_proxy: int = 0
     single_interval_attention_work_proxy: int = 0
+    single_interval_2d_attention_work_proxy: int = 0
+    single_interval_3d_attention_work_proxy: int = 0
     fbf_attention_work_proxy: int = 0
     multi_island_attention_work_proxy: int = 0
+    single_interval_2d_batches: int = 0
+    single_interval_3d_batches: int = 0
     mixed_batches: int = 0
     all_single_interval_mixed_batches: int = 0
     mixed_batches_with_multi_island: int = 0
@@ -709,12 +747,43 @@ def reset_base_exec_debug_state_for_test() -> None:
 
 def record_base_interval_coverage_batch(
     row_stats: Sequence[BaseIntervalCoverageRowStats],
+    *,
+    single_interval_2d_attention_work_proxy: int,
+    single_interval_3d_attention_work_proxy: int,
 ) -> None:
     if not _BASE_EXEC_DEBUG_ENABLED or not row_stats:
         return
 
+    batch_single_interval_attention_work_proxy = sum(
+        row.attention_work_proxy for row in row_stats if row.num_base_runs == 1
+    )
+    classified_single_interval_attention_work_proxy = (
+        single_interval_2d_attention_work_proxy
+        + single_interval_3d_attention_work_proxy
+    )
+    if (
+        single_interval_2d_attention_work_proxy < 0
+        or single_interval_3d_attention_work_proxy < 0
+        or classified_single_interval_attention_work_proxy
+        != batch_single_interval_attention_work_proxy
+    ):
+        raise ValueError(
+            "2D/3D single-interval work must be non-negative and sum to "
+            "the batch single-interval attention work proxy"
+        )
+
     global _base_interval_coverage_cumulative_stats
     stats = _base_interval_coverage_cumulative_stats
+    stats.single_interval_2d_attention_work_proxy += (
+        single_interval_2d_attention_work_proxy
+    )
+    stats.single_interval_3d_attention_work_proxy += (
+        single_interval_3d_attention_work_proxy
+    )
+    if single_interval_2d_attention_work_proxy > 0:
+        stats.single_interval_2d_batches += 1
+    if single_interval_3d_attention_work_proxy > 0:
+        stats.single_interval_3d_batches += 1
     all_single_interval = True
     batch_base_attention_work_proxy = 0
     for row in row_stats:
@@ -786,6 +855,18 @@ def format_base_interval_coverage_summary() -> str | None:
         if stats.base_attention_work_proxy > 0
         else 0.0
     )
+    single_interval_2d_work_ratio = (
+        stats.single_interval_2d_attention_work_proxy
+        / stats.base_attention_work_proxy
+        if stats.base_attention_work_proxy > 0
+        else 0.0
+    )
+    single_interval_3d_work_ratio = (
+        stats.single_interval_3d_attention_work_proxy
+        / stats.base_attention_work_proxy
+        if stats.base_attention_work_proxy > 0
+        else 0.0
+    )
     fbf_work_ratio = (
         stats.fbf_attention_work_proxy / stats.base_attention_work_proxy
         if stats.base_attention_work_proxy > 0
@@ -811,11 +892,19 @@ def format_base_interval_coverage_summary() -> str | None:
         f"base_attention_work_proxy={stats.base_attention_work_proxy}",
         "single_interval_attention_work_proxy="
         f"{stats.single_interval_attention_work_proxy}",
+        "single_interval_2d_attention_work_proxy="
+        f"{stats.single_interval_2d_attention_work_proxy}",
+        "single_interval_3d_attention_work_proxy="
+        f"{stats.single_interval_3d_attention_work_proxy}",
         f"fbf_attention_work_proxy={stats.fbf_attention_work_proxy}",
         "multi_island_attention_work_proxy="
         f"{stats.multi_island_attention_work_proxy}",
         f"single_interval_work_ratio={single_interval_work_ratio:.6f}",
+        f"single_interval_2d_work_ratio={single_interval_2d_work_ratio:.6f}",
+        f"single_interval_3d_work_ratio={single_interval_3d_work_ratio:.6f}",
         f"fbf_work_ratio={fbf_work_ratio:.6f}",
+        f"single_interval_2d_batches={stats.single_interval_2d_batches}",
+        f"single_interval_3d_batches={stats.single_interval_3d_batches}",
         f"mixed_batches={stats.mixed_batches}",
         "all_single_interval_mixed_batches="
         f"{stats.all_single_interval_mixed_batches}",
