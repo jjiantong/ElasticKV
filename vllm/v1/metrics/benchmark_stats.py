@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -11,6 +12,32 @@ from typing import TypeVar
 import torch
 
 _T = TypeVar("_T")
+
+_BENCHMARK_CUDA_TIMING_ENV = "VLLM_BENCHMARK_CUDA_TIMING"
+
+
+def _read_benchmark_cuda_timing_enabled() -> bool:
+    value = os.getenv(_BENCHMARK_CUDA_TIMING_ENV, "1").strip().lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(
+        f"{_BENCHMARK_CUDA_TIMING_ENV} must be a boolean value, got {value!r}"
+    )
+
+
+_BENCHMARK_CUDA_TIMING_ENABLED = _read_benchmark_cuda_timing_enabled()
+
+
+def benchmark_cuda_timing_enabled() -> bool:
+    """Return whether benchmark-only CUDA event timing is enabled.
+
+    Keep the historical default enabled for existing users of these custom
+    metrics. Performance evaluations can explicitly disable the timing without
+    disabling the independent scheduler preemption counters.
+    """
+    return _BENCHMARK_CUDA_TIMING_ENABLED
 
 
 @dataclass
@@ -117,12 +144,16 @@ def _find_cuda_tensor(candidate: object) -> torch.Tensor | None:
 def time_attention_backend_call(
     tensor: torch.Tensor, fn: Callable[[], _T]
 ) -> _T:
+    if not _BENCHMARK_CUDA_TIMING_ENABLED:
+        return fn()
     return _attention_timing_recorder.time_call(tensor, fn)
 
 
 def time_model_execution_call(
     candidate: object, fn: Callable[[], _T]
 ) -> _T:
+    if not _BENCHMARK_CUDA_TIMING_ENABLED:
+        return fn()
     tensor = _find_cuda_tensor(candidate)
     if tensor is None:
         return fn()
@@ -130,11 +161,15 @@ def time_model_execution_call(
 
 
 def harvest_attention_timings() -> None:
+    if not _BENCHMARK_CUDA_TIMING_ENABLED:
+        return
     _attention_timing_recorder.harvest_ready()
     _model_execution_timing_recorder.harvest_ready()
 
 
 def drain_attention_stats() -> AttentionStatsDelta:
+    if not _BENCHMARK_CUDA_TIMING_ENABLED:
+        return AttentionStatsDelta()
     total_time_ms, calls = _attention_timing_recorder.drain()
     return AttentionStatsDelta(
         attention_total_time_ms=total_time_ms,
@@ -143,6 +178,8 @@ def drain_attention_stats() -> AttentionStatsDelta:
 
 
 def drain_model_execution_stats() -> ModelExecutionStatsDelta:
+    if not _BENCHMARK_CUDA_TIMING_ENABLED:
+        return ModelExecutionStatsDelta()
     total_time_ms, calls = _model_execution_timing_recorder.drain()
     return ModelExecutionStatsDelta(
         model_execution_total_time_ms=total_time_ms,
