@@ -886,10 +886,7 @@ class Scheduler(SchedulerInterface):
                 if summary is not None:
                     logger.info("%s", summary)
             if quality_exposure_debug:
-                quality_exposure_summary = drain_quality_exposure_summary(
-                    demoted_pairs=self.kv_cache_manager.free_demoted_pairs,
-                    restored_pairs=self.kv_cache_manager.restore_success_pairs,
-                )
+                quality_exposure_summary = drain_quality_exposure_summary()
                 if quality_exposure_summary is not None:
                     logger.info("%s", quality_exposure_summary)
             self._reset_run_summary_counters()

@@ -210,9 +210,6 @@ _prefix_tail_exec_cumulative_stats = PrefixTailExecCumulativeStats()
 class QualityExposureCumulativeStats:
     global_base_visible_pairs: int = 0
     global_total_visible_pairs: int = 0
-    mixed_base_visible_pairs: int = 0
-    mixed_total_visible_pairs: int = 0
-    native_visible_pairs: int = 0
 
 
 _quality_exposure_cumulative_stats = QualityExposureCumulativeStats()
@@ -451,31 +448,19 @@ def build_prefix_tail_exec_metadata_for_request(
 
 def record_quality_exposure_step(
     *,
+    global_base_visible_pairs_this_step: int,
     global_total_visible_pairs_this_step: int,
-    mixed_total_visible_pairs_this_step: int,
-    mixed_base_visible_pairs_this_step: int,
 ) -> None:
     if not _QUALITY_EXPOSURE_STATS_ENABLED:
         return
 
     global _quality_exposure_cumulative_stats
     stats = _quality_exposure_cumulative_stats
-    native_visible_pairs_this_step = max(
-        0,
-        global_total_visible_pairs_this_step - mixed_total_visible_pairs_this_step,
-    )
-    stats.global_base_visible_pairs += mixed_base_visible_pairs_this_step
+    stats.global_base_visible_pairs += global_base_visible_pairs_this_step
     stats.global_total_visible_pairs += global_total_visible_pairs_this_step
-    stats.mixed_base_visible_pairs += mixed_base_visible_pairs_this_step
-    stats.mixed_total_visible_pairs += mixed_total_visible_pairs_this_step
-    stats.native_visible_pairs += native_visible_pairs_this_step
 
 
-def drain_quality_exposure_summary(
-    *,
-    demoted_pairs: int | str,
-    restored_pairs: int | str,
-) -> str | None:
+def drain_quality_exposure_summary() -> str | None:
     if not _QUALITY_EXPOSURE_STATS_ENABLED:
         return None
 
@@ -486,34 +471,15 @@ def drain_quality_exposure_summary(
         if stats.global_total_visible_pairs > 0
         else 0.0
     )
-    mixed_ratio = (
-        stats.mixed_base_visible_pairs / stats.mixed_total_visible_pairs
-        if stats.mixed_total_visible_pairs > 0
-        else 0.0
-    )
     summary = (
         "[ElasticKV][QualityExposure] "
         "global_base_visible_pairs=%d "
         "global_total_visible_pairs=%d "
-        "global_base_visible_pair_ratio=%.6f "
-        "mixed_base_visible_pairs=%d "
-        "mixed_total_visible_pairs=%d "
-        "mixed_base_visible_pair_ratio=%.6f "
-        "native_visible_pairs=%d "
-        "global_ratio_scope=all_metadata_visible_pairs "
-        "mixed_ratio_scope=mixed_metadata_visible_pairs "
-        "demoted_pairs=%s "
-        "restored_pairs=%s"
+        "global_base_visible_pair_ratio=%.6f"
     ) % (
         stats.global_base_visible_pairs,
         stats.global_total_visible_pairs,
         global_ratio,
-        stats.mixed_base_visible_pairs,
-        stats.mixed_total_visible_pairs,
-        mixed_ratio,
-        stats.native_visible_pairs,
-        demoted_pairs,
-        restored_pairs,
     )
     _quality_exposure_cumulative_stats = QualityExposureCumulativeStats()
     return summary

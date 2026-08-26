@@ -359,6 +359,34 @@ class _ElasticPreparedAttentionRow(NamedTuple):
     prefix_tail_path: bool
 
 
+def _collect_base_req_rows_and_global_visible_pair_total(
+    *,
+    scheduled_req_ids: Sequence[str | None],
+    requests: dict[str, CachedRequestState],
+    seq_lens_cpu: torch.Tensor,
+    kernel_block_size: int,
+    record_quality_exposure: bool,
+) -> tuple[list[tuple[int, str, ElasticAttentionRequestMetadata]], int]:
+    base_req_rows: list[
+        tuple[int, str, ElasticAttentionRequestMetadata]
+    ] = []
+    global_total_visible_pairs = 0
+    for req_idx, req_id in enumerate(scheduled_req_ids):
+        if req_id is None:
+            continue
+        if record_quality_exposure:
+            num_logical_blocks = cdiv(
+                int(seq_lens_cpu[req_idx].item()), kernel_block_size
+            )
+            if num_logical_blocks > 0:
+                global_total_visible_pairs += (num_logical_blocks + 1) // 2
+        elastic_metadata = requests[req_id].elastic_attention_metadata
+        if elastic_metadata is None or not elastic_metadata.has_base:
+            continue
+        base_req_rows.append((req_idx, req_id, elastic_metadata))
+    return base_req_rows, global_total_visible_pairs
+
+
 class GPUModelRunner(
     LoRAModelRunnerMixin, KVConnectorModelRunnerMixin, ECConnectorModelRunnerMixin
 ):
@@ -2015,20 +2043,17 @@ class GPUModelRunner(
         should_record_quality_exposure = (
             not for_cudagraph_capture and quality_exposure_stats_enabled()
         )
-        global_total_visible_pairs_this_step = 0
         global_base_visible_pairs_this_step = 0
-        mixed_total_visible_pairs_this_step = 0
-        mixed_base_visible_pairs_this_step = 0
-        base_req_rows: list[
-            tuple[int, str, ElasticAttentionRequestMetadata]
-        ] = []
-        for req_idx, req_id in enumerate(scheduled_req_ids):
-            if req_id is None:
-                continue
-            elastic_metadata = self.requests[req_id].elastic_attention_metadata
-            if elastic_metadata is None or not elastic_metadata.has_base:
-                continue
-            base_req_rows.append((req_idx, req_id, elastic_metadata))
+        (
+            base_req_rows,
+            global_total_visible_pairs_this_step,
+        ) = _collect_base_req_rows_and_global_visible_pair_total(
+            scheduled_req_ids=scheduled_req_ids,
+            requests=self.requests,
+            seq_lens_cpu=self.seq_lens.cpu,
+            kernel_block_size=kernel_block_size,
+            record_quality_exposure=should_record_quality_exposure,
+        )
         base_reqs = [req_id for _, req_id, _ in base_req_rows]
         if base_reqs:
             if canonical_block_table.use_hybrid_blocks:
@@ -2073,18 +2098,6 @@ class GPUModelRunner(
                     )
                     if num_logical_blocks > 0:
                         active_rows_this_step += 1
-            if should_record_quality_exposure:
-                for req_idx, req_id in enumerate(scheduled_req_ids):
-                    if req_id is None:
-                        continue
-                    num_logical_blocks = cdiv(
-                        int(self.seq_lens.cpu[req_idx].item()), kernel_block_size
-                    )
-                    if num_logical_blocks > 0:
-                        global_total_visible_pairs_this_step += (
-                            num_logical_blocks + 1
-                        ) // 2
-
             for req_idx, req_id, elastic_metadata in base_req_rows:
                 sequence_length = int(self.seq_lens.cpu[req_idx].item())
                 num_logical_blocks = cdiv(
@@ -2149,6 +2162,10 @@ class GPUModelRunner(
                 if not has_base:
                     continue
                 batch_has_base = True
+                if should_record_quality_exposure:
+                    global_base_visible_pairs_this_step += len(
+                        visible_base_pair_ids
+                    )
                 base_interval = get_single_base_interval(visible_base_pair_ids)
                 all_base_rows_single_interval &= base_interval is not None
                 if elastic_metadata.layout_kind == LAYOUT_GENERAL_MIXED:
@@ -2185,7 +2202,7 @@ class GPUModelRunner(
                         base_pair_ids_in_req=visible_base_pair_ids,
                     )
                     if row_stats is not None:
-                        num_visible_pairs, num_base_pairs, _ = row_stats
+                        _, num_base_pairs, _ = row_stats
                         if num_base_pairs > 0:
                             pattern_stats = compute_base_exec_debug_row_pattern_stats(
                                 num_logical_blocks=num_logical_blocks,
@@ -2193,12 +2210,6 @@ class GPUModelRunner(
                             )
                             if pattern_stats is not None:
                                 base_row_stats.append(pattern_stats)
-                            if should_record_quality_exposure:
-                                mixed_total_visible_pairs_this_step += (
-                                    num_visible_pairs
-                                )
-                                mixed_base_visible_pairs_this_step += num_base_pairs
-                                global_base_visible_pairs_this_step += num_base_pairs
                     prefix_tail_candidate_stats = (
                         compute_prefix_tail_exec_candidate_stats(
                             num_logical_blocks=num_logical_blocks,
@@ -2269,19 +2280,6 @@ class GPUModelRunner(
                         split_pair = prefix_tail_row_stats.num_visible_pairs - 1
                         split_token = split_pair * 2 * kernel_block_size
                         split_is_tile_aligned = (split_token % 32) == 0
-                    if should_record_quality_exposure:
-                        row_stats = compute_base_exec_debug_row_stats(
-                            num_logical_blocks=num_logical_blocks,
-                            base_pair_ids_in_req=visible_base_pair_ids,
-                        )
-                        if row_stats is not None:
-                            num_visible_pairs, num_base_pairs, _ = row_stats
-                            if num_base_pairs > 0:
-                                mixed_total_visible_pairs_this_step += (
-                                    num_visible_pairs
-                                )
-                                mixed_base_visible_pairs_this_step += num_base_pairs
-                                global_base_visible_pairs_this_step += num_base_pairs
                 prefix_tail_path = (
                     prefix_tail_row_stats is not None and split_is_tile_aligned
                 )
@@ -2563,14 +2561,11 @@ class GPUModelRunner(
             and global_total_visible_pairs_this_step > 0
         ):
             record_quality_exposure_step(
+                global_base_visible_pairs_this_step=(
+                    global_base_visible_pairs_this_step
+                ),
                 global_total_visible_pairs_this_step=(
                     global_total_visible_pairs_this_step
-                ),
-                mixed_total_visible_pairs_this_step=(
-                    mixed_total_visible_pairs_this_step
-                ),
-                mixed_base_visible_pairs_this_step=(
-                    mixed_base_visible_pairs_this_step
                 ),
             )
 
