@@ -194,6 +194,35 @@ class EngineCoreOutputs(
             self.timestamp = time.monotonic()
 
 
+class EngineCoreOutputsWithWorkloadTelemetry(
+    msgspec.Struct,
+    array_like=True,  # type: ignore[call-arg]
+    omit_defaults=True,  # type: ignore[call-arg]
+    gc=False,
+):  # type: ignore[call-arg]
+    """EngineCoreOutputs wire extension used only when telemetry is enabled.
+
+    Array-like msgspec structs encode trailing defaults, so the optional field
+    cannot live on EngineCoreOutputs without changing telemetry-OFF payloads.
+    The receiver decodes both the legacy eight-field payload and this enabled
+    nine-field payload as this backward-compatible shape.
+    """
+
+    engine_index: int = 0
+    outputs: list[EngineCoreOutput] = []
+    scheduler_stats: SchedulerStats | None = None
+    timestamp: float = 0.0
+    utility_output: UtilityOutput | None = None
+    finished_requests: set[str] | None = None
+    wave_complete: int | None = None
+    start_wave: int | None = None
+    workload_telemetry: tuple[int, int, int, int, int] | None = None
+
+    def __post_init__(self):
+        if self.timestamp == 0.0:
+            self.timestamp = time.monotonic()
+
+
 class EngineCoreRequestType(enum.Enum):
     """
     Request types defined as hex byte strings, so it can be sent over sockets

@@ -9,10 +9,15 @@ import msgspec.msgpack
 import zmq
 
 from vllm.config import ParallelConfig
+from vllm.envs import ELASTICKV_WORKLOAD_TELEMETRY
 from vllm.logger import init_logger
 from vllm.utils.network_utils import make_zmq_socket
 from vllm.utils.system_utils import get_mp_context, set_process_title
-from vllm.v1.engine import EngineCoreOutputs, EngineCoreRequestType
+from vllm.v1.engine import (
+    EngineCoreOutputs,
+    EngineCoreOutputsWithWorkloadTelemetry,
+    EngineCoreRequestType,
+)
 from vllm.v1.serial_utils import MsgpackDecoder
 from vllm.v1.utils import get_engine_client_zmq_addr, shutdown
 
@@ -154,7 +159,12 @@ class DPCoordinatorProc:
         back_output_address: str,
         back_publish_address: str,
     ):
-        decoder = MsgpackDecoder(EngineCoreOutputs)
+        output_type = (
+            EngineCoreOutputsWithWorkloadTelemetry
+            if ELASTICKV_WORKLOAD_TELEMETRY
+            else EngineCoreOutputs
+        )
+        decoder = MsgpackDecoder(output_type)
 
         # For tracking request wave progression.
         current_wave = 0

@@ -99,6 +99,9 @@ class EngineClient(ABC):
     async def do_log_stats(self) -> None: ...
 
     @abstractmethod
+    async def do_log_workload_telemetry(self) -> None: ...
+
+    @abstractmethod
     async def check_health(self) -> None:
         """Raise if unhealthy"""
         ...

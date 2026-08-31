@@ -105,7 +105,11 @@ class ElasticRequestEntry:
     num_base_pairs: int = 0
 
 class LogicalBlockStateTable:
-    def __init__(self) -> None:
+    _RESIDENT_ABSENT = 0
+    _RESIDENT_BASE = 1
+    _RESIDENT_FULL = 2
+
+    def __init__(self, *, workload_telemetry_enabled: bool = False) -> None:
         self.block_records: dict[LogicalBlockKey, LogicalBlockRecord] = {}
         self.pairs_by_id: dict[int, ElasticPairEntry] = {}
         self.requests: dict[str, ElasticRequestEntry] = {}
@@ -117,6 +121,58 @@ class LogicalBlockStateTable:
         self.next_pair_id = 1
         self._complete_pair_ids_current: set[int] = set()
         self._complete_pair_ids_ever: set[int] = set()
+        self._workload_telemetry_enabled = workload_telemetry_enabled
+        self._current_resident_base_pairs = 0 if workload_telemetry_enabled else None
+        self._current_resident_full_pairs = 0 if workload_telemetry_enabled else None
+
+    def _classify_workload_telemetry_residency(
+        self, pair: ElasticPairEntry
+    ) -> int:
+        assert self._workload_telemetry_enabled
+        if not self._pair_is_complete(pair.pair_id):
+            return self._RESIDENT_ABSENT
+        if pair.representation == ElasticBlockRepresentation.BASE:
+            return self._RESIDENT_BASE
+        if pair.representation in (
+            ElasticBlockRepresentation.NATIVE_FULL,
+            ElasticBlockRepresentation.ELASTIC_FULL,
+        ):
+            return self._RESIDENT_FULL
+        return self._RESIDENT_ABSENT
+
+    def _commit_workload_telemetry_residency_change(
+        self,
+        before: int,
+        pair: ElasticPairEntry,
+    ) -> None:
+        assert self._workload_telemetry_enabled
+        after = self._classify_workload_telemetry_residency(pair)
+        if before == after:
+            return
+        assert self._current_resident_base_pairs is not None
+        assert self._current_resident_full_pairs is not None
+        if before == self._RESIDENT_BASE:
+            self._current_resident_base_pairs -= 1
+        elif before == self._RESIDENT_FULL:
+            self._current_resident_full_pairs -= 1
+        if after == self._RESIDENT_BASE:
+            self._current_resident_base_pairs += 1
+        elif after == self._RESIDENT_FULL:
+            self._current_resident_full_pairs += 1
+        assert self._current_resident_base_pairs >= 0
+        assert self._current_resident_full_pairs >= 0
+
+    def get_workload_telemetry_resident_pair_counts(
+        self,
+    ) -> tuple[int, int] | None:
+        if not self._workload_telemetry_enabled:
+            return None
+        assert self._current_resident_base_pairs is not None
+        assert self._current_resident_full_pairs is not None
+        return (
+            self._current_resident_base_pairs,
+            self._current_resident_full_pairs,
+        )
 
     def _normalize_transition_task_type(self, task_type: object) -> str:
         if hasattr(task_type, "value"):
@@ -336,6 +392,11 @@ class LogicalBlockStateTable:
         pair_id_in_req = block_id_in_req // 2
         pair_slot = block_id_in_req % 2
         pair = self._get_or_create_pair(request_id, pair_id_in_req)
+        telemetry_residency_before = (
+            self._classify_workload_telemetry_residency(pair)
+            if self._workload_telemetry_enabled
+            else None
+        )
         pair_slot_key = self._get_pair_slot_key(pair.pair_id, pair_slot)
         block_key = LogicalBlockKey(request_id=request_id, block_id_in_req=block_id_in_req)
         mapped_pair_slot = self.gpu_block_to_pair_slot.get(native_block_id)
@@ -376,6 +437,10 @@ class LogicalBlockStateTable:
         pair.representation = ElasticBlockRepresentation.NATIVE_FULL
         self._clear_pair_restore_targets(pair)
         self._sync_pair_completeness(pair.pair_id)
+        if telemetry_residency_before is not None:
+            self._commit_workload_telemetry_residency_change(
+                telemetry_residency_before, pair
+            )
         if refresh_request_entry:
             self._refresh_request_entry(request_id)
         return record
@@ -560,6 +625,11 @@ class LogicalBlockStateTable:
                 self.request_block_keys.pop(request_id, None)
 
         pair = self.pairs_by_id.get(record.pair_id)
+        telemetry_residency_before = (
+            self._classify_workload_telemetry_residency(pair)
+            if self._workload_telemetry_enabled and pair is not None
+            else None
+        )
         pair_slot_key = self._get_pair_slot_key(record.pair_id, record.pair_slot)
         self.pair_slot_to_block_key.pop(pair_slot_key, None)
         self._set_pair_cpu_block_sub_index(record.pair_id, record.pair_slot, None)
@@ -583,6 +653,10 @@ class LogicalBlockStateTable:
         else:
             self._sync_pair_completeness(pair.pair_id)
             self._refresh_request_entry(request_id)
+        if telemetry_residency_before is not None:
+            self._commit_workload_telemetry_residency_change(
+                telemetry_residency_before, pair
+            )
 
     def _remove_pair(self, pair: ElasticPairEntry) -> None:
         request_entry = self.requests.get(pair.request_id)
@@ -604,10 +678,21 @@ class LogicalBlockStateTable:
                 self.requests.pop(pair.request_id, None)
 
     def remove_request(self, request_id: str) -> None:
+        telemetry_residencies: dict[int, tuple[int, ElasticPairEntry]] | None = (
+            {} if self._workload_telemetry_enabled else None
+        )
         for record in list(self.get_request_records(request_id)):
             pair = self.pairs_by_id.get(record.pair_id)
             if pair is None:
                 continue
+            if (
+                telemetry_residencies is not None
+                and record.pair_id not in telemetry_residencies
+            ):
+                telemetry_residencies[record.pair_id] = (
+                    self._classify_workload_telemetry_residency(pair),
+                    pair,
+                )
             gpu_block_id = self._get_pair_gpu_block_id(pair, record.pair_slot)
             if gpu_block_id is not None:
                 self.gpu_block_to_pair_slot.pop(gpu_block_id, None)
@@ -633,6 +718,9 @@ class LogicalBlockStateTable:
                         ),
                         None,
                     )
+        if telemetry_residencies is not None:
+            for before, pair in telemetry_residencies.values():
+                self._commit_workload_telemetry_residency_change(before, pair)
 
     def mark_transition_submitted(self, pair_id: int, task_type: object) -> None:
         # GPU transition submission is retained only as a compatibility
@@ -686,6 +774,11 @@ class LogicalBlockStateTable:
         pair = self.pairs_by_id.get(pair_id)
         if pair is None:
             return "missing"
+        telemetry_residency_before = (
+            self._classify_workload_telemetry_residency(pair)
+            if self._workload_telemetry_enabled
+            else None
+        )
 
         task_type_name = self._normalize_transition_task_type(getattr(event, "task_type"))
         if getattr(event, "success"):
@@ -709,6 +802,10 @@ class LogicalBlockStateTable:
 
         if status == "applied":
             self._refresh_request_entry(pair.request_id)
+        if telemetry_residency_before is not None:
+            self._commit_workload_telemetry_residency_change(
+                telemetry_residency_before, pair
+            )
         return status
 
     def mark_restore_submitted(
@@ -745,6 +842,11 @@ class LogicalBlockStateTable:
         pair = self.pairs_by_id.get(pair_id)
         if pair is None:
             return "missing"
+        telemetry_residency_before = (
+            self._classify_workload_telemetry_residency(pair)
+            if self._workload_telemetry_enabled
+            else None
+        )
 
         request_id = pair.request_id
         target_gpu_block_id1 = getattr(event, "target_gpu_block_id1")
@@ -774,6 +876,10 @@ class LogicalBlockStateTable:
         self._clear_pair_restore_targets(pair)
         if refresh and status == "applied":
             self._refresh_request_entry(request_id)
+        if telemetry_residency_before is not None:
+            self._commit_workload_telemetry_residency_change(
+                telemetry_residency_before, pair
+            )
         return status
 
     def mark_cpu_full_backup_completed(

@@ -208,6 +208,7 @@ class KVCacheManager:
         dcp_world_size: int = 1,
         pcp_world_size: int = 1,
         metrics_collector: KVCacheMetricsCollector | None = None,
+        workload_telemetry_enabled: bool = False,
     ) -> None:
         self.max_model_len = max_model_len
 
@@ -215,6 +216,7 @@ class KVCacheManager:
         self.use_eagle = use_eagle
         self.log_stats = log_stats
         self.metrics_collector = metrics_collector
+        self._workload_telemetry_enabled = workload_telemetry_enabled
         # FIXME: make prefix cache stats conditional on log_stats. We still need
         # this comment because when the log stats is enabled there are still
         # potential configs we could expose in the future.
@@ -234,7 +236,9 @@ class KVCacheManager:
         self.num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
         self.block_pool = self.coordinator.block_pool
         self.kv_cache_config = kv_cache_config
-        self.logical_block_state_table = LogicalBlockStateTable()
+        self.logical_block_state_table = LogicalBlockStateTable(
+            workload_telemetry_enabled=workload_telemetry_enabled
+        )
         self._elastic_cpu_backup_warning_counts: dict[str, int] = {}
         self._elastic_transition_failed_event_count = 0
         self._backup_debug_enabled = _elastic_backup_debug_enabled_from_env()
@@ -511,6 +515,13 @@ class KVCacheManager:
 
     def get_num_free_blocks(self) -> int:
         return self.block_pool.get_num_free_blocks()
+
+    def get_workload_telemetry_resident_pair_counts(
+        self,
+    ) -> tuple[int, int] | None:
+        return (
+            self.logical_block_state_table.get_workload_telemetry_resident_pair_counts()
+        )
 
     def make_prefix_cache_stats(self) -> PrefixCacheStats | None:
         """Get (and reset) the prefix cache stats.
@@ -1311,6 +1322,13 @@ class KVCacheManager:
                 )
             pair = self.logical_block_state_table.get_pair_by_id(candidate.pair_id)
             assert pair is not None and pair.pair_gpu_block_id1 is not None
+            telemetry_residency_before = (
+                self.logical_block_state_table._classify_workload_telemetry_residency(
+                    pair
+                )
+                if self._workload_telemetry_enabled
+                else None
+            )
             request_blocks = self._get_request_block_list(pair.request_id)
             slot_idx_a = pair.pair_id_in_req * 2
             slot_idx_b = slot_idx_a + 1
@@ -1324,6 +1342,11 @@ class KVCacheManager:
             )
             pair.pair_gpu_block_id2 = None
             pair.representation = ElasticBlockRepresentation.BASE
+            if telemetry_residency_before is not None:
+                state_table = self.logical_block_state_table
+                state_table._commit_workload_telemetry_residency_change(
+                    telemetry_residency_before, pair
+                )
             dirty_request_ids.add(pair.request_id)
             demoted_pairs += 1
             freed_blocks += 1

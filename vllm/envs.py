@@ -44,6 +44,7 @@ if TYPE_CHECKING:
     VLLM_LOGGING_COLOR: str = "auto"
     NO_COLOR: bool = False
     VLLM_LOG_STATS_INTERVAL: float = 10.0
+    ELASTICKV_WORKLOAD_TELEMETRY: bool = False
     VLLM_TRACE_FUNCTION: int = 0
     VLLM_USE_FLASHINFER_SAMPLER: bool | None = None
     VLLM_PP_LAYER_PARTITION: str | None = None
@@ -683,6 +684,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_LOG_STATS_INTERVAL": lambda: val
     if (val := float(os.getenv("VLLM_LOG_STATS_INTERVAL", "10."))) > 0.0
     else 10.0,
+    # Enable the minimal raw workload telemetry used by ElasticKV Evaluation 7.
+    "ELASTICKV_WORKLOAD_TELEMETRY": lambda: os.getenv(
+        "ELASTICKV_WORKLOAD_TELEMETRY", "0"
+    ).strip().lower()
+    in ("1", "true"),
     # Trace function calls
     # If set to 1, vllm will trace function calls
     # Useful for debugging

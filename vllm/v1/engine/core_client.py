@@ -20,7 +20,7 @@ import zmq
 import zmq.asyncio
 
 from vllm.config import VllmConfig
-from vllm.envs import VLLM_ENGINE_READY_TIMEOUT_S
+from vllm.envs import ELASTICKV_WORKLOAD_TELEMETRY, VLLM_ENGINE_READY_TIMEOUT_S
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
 from vllm.tasks import SupportedTask
@@ -33,6 +33,7 @@ from vllm.utils.network_utils import (
 )
 from vllm.v1.engine import (
     EngineCoreOutputs,
+    EngineCoreOutputsWithWorkloadTelemetry,
     EngineCoreRequest,
     EngineCoreRequestType,
     ReconfigureDistributedRequest,
@@ -452,7 +453,12 @@ class MPClient(EngineCoreClient):
         self.vllm_config = vllm_config
         # Serialization setup.
         self.encoder = MsgpackEncoder()
-        self.decoder = MsgpackDecoder(EngineCoreOutputs)
+        output_type = (
+            EngineCoreOutputsWithWorkloadTelemetry
+            if ELASTICKV_WORKLOAD_TELEMETRY
+            else EngineCoreOutputs
+        )
+        self.decoder = MsgpackDecoder(output_type)
 
         # ZMQ setup.
         sync_ctx = zmq.Context(io_threads=2)
@@ -872,7 +878,11 @@ class AsyncMPClient(MPClient):
                             return
                         await output_handler(_self, outputs)
 
-                    if outputs.outputs or outputs.scheduler_stats:
+                    if (
+                        outputs.outputs
+                        or outputs.scheduler_stats
+                        or getattr(outputs, "workload_telemetry", None) is not None
+                    ):
                         outputs_queue.put_nowait(outputs)
             except Exception as e:
                 outputs_queue.put_nowait(e)

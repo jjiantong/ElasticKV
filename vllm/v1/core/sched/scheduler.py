@@ -123,6 +123,14 @@ class Scheduler(SchedulerInterface):
         self.kv_events_config = vllm_config.kv_events_config
         self.parallel_config = vllm_config.parallel_config
         self.log_stats = log_stats
+        self._workload_telemetry_enabled = envs.ELASTICKV_WORKLOAD_TELEMETRY
+        self._workload_telemetry_output_cls = None
+        if self._workload_telemetry_enabled:
+            from vllm.v1.engine import EngineCoreOutputsWithWorkloadTelemetry
+
+            self._workload_telemetry_output_cls = (
+                EngineCoreOutputsWithWorkloadTelemetry
+            )
         self.observability_config = vllm_config.observability_config
         self.kv_metrics_collector: KVCacheMetricsCollector | None = None
         if self.observability_config.kv_cache_metrics:
@@ -331,6 +339,7 @@ class Scheduler(SchedulerInterface):
             pcp_world_size=self.pcp_world_size,
             hash_block_size=self.block_size,
             metrics_collector=self.kv_metrics_collector,
+            workload_telemetry_enabled=self._workload_telemetry_enabled,
         )
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
         self.use_v2_model_runner = envs.VLLM_USE_V2_MODEL_RUNNER
@@ -2716,6 +2725,29 @@ class Scheduler(SchedulerInterface):
                 engine_core_outputs[0] = eco = EngineCoreOutputs()
             eco.scheduler_stats = stats
 
+        if (
+            workload_telemetry := self.make_workload_telemetry_snapshot()
+        ) is not None:
+            # Return telemetry to only one of the front-ends, matching stats.
+            telemetry_client_index = next(iter(engine_core_outputs), 0)
+            if (eco := engine_core_outputs.get(telemetry_client_index)) is None:
+                eco = EngineCoreOutputs()
+                engine_core_outputs[telemetry_client_index] = eco
+            telemetry_output_cls = self._workload_telemetry_output_cls
+            assert telemetry_output_cls is not None
+            telemetry_output = telemetry_output_cls(
+                engine_index=eco.engine_index,
+                outputs=eco.outputs,
+                scheduler_stats=eco.scheduler_stats,
+                timestamp=eco.timestamp,
+                utility_output=eco.utility_output,
+                finished_requests=eco.finished_requests,
+                wave_complete=eco.wave_complete,
+                start_wave=eco.start_wave,
+                workload_telemetry=workload_telemetry,
+            )
+            engine_core_outputs[telemetry_client_index] = telemetry_output
+
         if update_t0 is not None:
             self._record_hotpath_time(
                 "scheduler_update_from_output",
@@ -3078,6 +3110,23 @@ class Scheduler(SchedulerInterface):
             restore_skipped_cpu_not_native_full=self.kv_cache_manager.restore_skipped_cpu_not_native_full,
             restore_skipped_no_gpu_blocks=self.kv_cache_manager.restore_skipped_no_gpu_blocks,
             shortage_estimator_total_time_ms=self._shortage_estimator_total_time_ms,
+        )
+
+    def make_workload_telemetry_snapshot(
+        self,
+    ) -> tuple[int, int, int, int, int] | None:
+        if not self._workload_telemetry_enabled:
+            return None
+        resident_counts = (
+            self.kv_cache_manager.get_workload_telemetry_resident_pair_counts()
+        )
+        assert resident_counts is not None
+        return (
+            len(self.running),
+            len(self.waiting),
+            resident_counts[0],
+            resident_counts[1],
+            self.kv_cache_manager.get_num_free_blocks(),
         )
 
     def make_spec_decoding_stats(

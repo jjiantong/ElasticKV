@@ -90,8 +90,12 @@ _running_tasks: set[asyncio.Task] = set()
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     try:
+        workload_telemetry_enabled = envs.ELASTICKV_WORKLOAD_TELEMETRY
+        engine_client: EngineClient | None = None
+        if app.state.log_stats or workload_telemetry_enabled:
+            engine_client = app.state.engine_client
         if app.state.log_stats:
-            engine_client: EngineClient = app.state.engine_client
+            assert engine_client is not None
 
             async def _force_log():
                 while True:
@@ -104,6 +108,22 @@ async def lifespan(app: FastAPI):
         else:
             task = None
 
+        if workload_telemetry_enabled:
+            assert engine_client is not None
+
+            async def _log_workload_telemetry():
+                while True:
+                    await asyncio.sleep(5.0)
+                    await engine_client.do_log_workload_telemetry()
+
+            workload_telemetry_task = asyncio.create_task(
+                _log_workload_telemetry()
+            )
+            _running_tasks.add(workload_telemetry_task)
+            workload_telemetry_task.add_done_callback(_running_tasks.remove)
+        else:
+            workload_telemetry_task = None
+
         # Mark the startup heap as static so that it's ignored by GC.
         # Reduces pause times of oldest generation collections.
         freeze_gc_heap()
@@ -112,6 +132,8 @@ async def lifespan(app: FastAPI):
         finally:
             if task is not None:
                 task.cancel()
+            if workload_telemetry_task is not None:
+                workload_telemetry_task.cancel()
     finally:
         # Ensure app state including engine ref is gc'd
         del app.state

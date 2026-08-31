@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
+import json
 import os
 import socket
 import time
@@ -127,6 +128,10 @@ class AsyncLLM(EngineClient):
 
         has_custom_loggers = bool(custom_stat_loggers)
         self.log_stats = log_stats or has_custom_loggers
+        self._workload_telemetry_enabled = envs.ELASTICKV_WORKLOAD_TELEMETRY
+        self._workload_telemetry_latest_snapshot: (
+            list[tuple[int, int, int, int, int] | None] | None
+        ) = [None] if self._workload_telemetry_enabled else None
         if not log_stats and has_custom_loggers:
             logger.info(
                 "AsyncLLM created with log_stats=False, "
@@ -639,6 +644,9 @@ class AsyncLLM(EngineClient):
         output_processor = self.output_processor
         log_stats = self.log_stats
         logger_manager = self.logger_manager
+        workload_telemetry_latest_snapshot = (
+            self._workload_telemetry_latest_snapshot
+        )
         input_processor = self.input_processor
         chunk_size = envs.VLLM_V1_OUTPUT_PROC_CHUNK_SIZE
 
@@ -648,6 +656,16 @@ class AsyncLLM(EngineClient):
                     # 1) Pull EngineCoreOutputs from the EngineCore.
                     outputs = await engine_core.get_output_async()
                     num_outputs = len(outputs.outputs)
+                    if (
+                        workload_telemetry_latest_snapshot is not None
+                        and (
+                            workload_telemetry := getattr(
+                                outputs, "workload_telemetry", None
+                            )
+                        )
+                        is not None
+                    ):
+                        workload_telemetry_latest_snapshot[0] = workload_telemetry
 
                     iteration_stats = (
                         IterationStats() if (log_stats and num_outputs) else None
@@ -872,6 +890,30 @@ class AsyncLLM(EngineClient):
     async def do_log_stats(self) -> None:
         if self.logger_manager:
             self.logger_manager.log()
+
+    async def do_log_workload_telemetry(self) -> None:
+        latest_snapshot = self._workload_telemetry_latest_snapshot
+        if latest_snapshot is None or (snapshot := latest_snapshot[0]) is None:
+            return
+        (
+            running_requests,
+            waiting_requests,
+            resident_base_pairs,
+            resident_full_pairs,
+            free_gpu_physical_blocks,
+        ) = snapshot
+        record = {
+            "sample_monotonic_ns": time.monotonic_ns(),
+            "running_requests": running_requests,
+            "waiting_requests": waiting_requests,
+            "resident_base_pairs": resident_base_pairs,
+            "resident_full_pairs": resident_full_pairs,
+            "free_gpu_physical_blocks": free_gpu_physical_blocks,
+        }
+        logger.info(
+            "ELASTICKV_WORKLOAD_TELEMETRY %s",
+            json.dumps(record, separators=(",", ":"), sort_keys=True),
+        )
 
     async def check_health(self) -> None:
         logger.debug("Called check_health.")
