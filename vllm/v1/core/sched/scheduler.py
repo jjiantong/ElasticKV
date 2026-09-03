@@ -75,7 +75,6 @@ from vllm.v1.utils import record_function_or_nullcontext
 
 logger = init_logger(__name__)
 
-HOTPATH_DEMOTION_MAX_PAIRS = 64
 HOTPATH_DEMOTION_MIN_BATCH_PAIRS = 16
 HOTPATH_DEMOTION_RESERVE_LEAK_BLOCKS_PER_STEP = 2
 RESTORE_MAX_PAIRS_PER_STEP = 16
@@ -597,9 +596,9 @@ class Scheduler(SchedulerInterface):
         if shortage_blocks <= 0:
             return False, 0
 
-        target_pairs = min(
-            max(shortage_blocks, HOTPATH_DEMOTION_MIN_BATCH_PAIRS),
-            HOTPATH_DEMOTION_MAX_PAIRS,
+        target_pairs = max(
+            shortage_blocks,
+            HOTPATH_DEMOTION_MIN_BATCH_PAIRS,
         )
         if self._closed_loop_debug_enabled:
             self._ensure_run_summary_fields_initialized()
