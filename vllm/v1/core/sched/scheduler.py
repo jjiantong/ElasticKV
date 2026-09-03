@@ -1796,11 +1796,15 @@ class Scheduler(SchedulerInterface):
                 # This information is used to determine if a load is
                 # needed for this request.
                 if self.connector is not None:
-                    self.connector.update_state_after_alloc(
+                    elastic_reload_targets = self.connector.update_state_after_alloc(
                         request,
                         self.kv_cache_manager.get_blocks(request.request_id),
                         num_external_computed_tokens,
                     )
+                    if elastic_reload_targets:
+                        self.kv_cache_manager.mark_elastic_cpu_reloads_pending(
+                            elastic_reload_targets
+                        )
 
                 # Request was already popped from self.waiting
                 # unless it was re-added above due to new_blocks being None.

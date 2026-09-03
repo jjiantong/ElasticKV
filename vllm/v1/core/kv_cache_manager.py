@@ -23,7 +23,11 @@ from vllm.v1.core.sched.output import (
     ElasticKVRestoreTaskIntent,
 )
 from vllm.v1.kv_cache_interface import CrossAttentionSpec, KVCacheConfig
-from vllm.v1.kv_offload.elastic_cpu_backing import ElasticKVBackupCompletedEvent
+from vllm.v1.kv_offload.elastic_cpu_backing import (
+    ElasticKVBackupCompletedEvent,
+    ElasticKVCPUBackingInvalidatedEvent,
+    ElasticKVReloadTarget,
+)
 from vllm.v1.kv_offload.elastic_restore import (
     ElasticKVBlockTableRemap,
     ElasticKVRestoreCompletedEvent,
@@ -547,6 +551,7 @@ class KVCacheManager:
         request_id: str,
         blocks: Sequence[KVCacheBlock],
         start_block_id_in_req: int,
+        content_hashes: Sequence[bytes] | None = None,
     ) -> NativeRegisterSummaryUpdate:
         if self._logical_block_canonical_group_index is None:
             return NativeRegisterSummaryUpdate()
@@ -561,6 +566,12 @@ class KVCacheManager:
             if block.is_null:
                 continue
             block_id_in_req = start_block_id_in_req + offset
+            content_hash = (
+                content_hashes[block_id_in_req]
+                if content_hashes is not None
+                and block_id_in_req < len(content_hashes)
+                else None
+            )
             pair_id_in_req = block_id_in_req // 2
             pair_slot = block_id_in_req % 2
             pair = state_table.get_pair_by_request_pair_id_in_req(
@@ -606,6 +617,7 @@ class KVCacheManager:
                         request_id=request_id,
                         block_id_in_req=block_id_in_req,
                         native_block_id=block.block_id,
+                        content_hash=content_hash,
                         refresh_request_entry=False,
                     )
                 except ValueError as exc:
@@ -622,6 +634,7 @@ class KVCacheManager:
                         request_id=request_id,
                         block_id_in_req=block_id_in_req,
                         native_block_id=block.block_id,
+                        content_hash=content_hash,
                         refresh_request_entry=False,
                     )
                 except ValueError:
@@ -922,6 +935,7 @@ class KVCacheManager:
                 request_id=request.request_id,
                 blocks=canonical_blocks_after_computed[canonical_blocks_before_computed:],
                 start_block_id_in_req=canonical_blocks_before_computed,
+                content_hashes=request.block_hashes,
             )
             request_summary_native_full_delta += (
                 summary_update.native_full_pair_delta
@@ -953,6 +967,7 @@ class KVCacheManager:
                 request_id=request.request_id,
                 blocks=canonical_new_blocks,
                 start_block_id_in_req=canonical_start_index,
+                content_hashes=request.block_hashes,
             )
             request_summary_native_full_delta += (
                 summary_update.native_full_pair_delta
@@ -1437,10 +1452,37 @@ class KVCacheManager:
             target_gpu_block_id2=target_block2.block_id,
         )
 
+    def mark_elastic_cpu_reloads_pending(
+        self, targets: Sequence[ElasticKVReloadTarget]
+    ) -> None:
+        for target in targets:
+            try:
+                self.logical_block_state_table.mark_cpu_full_reload_pending(
+                    request_id=target.request_id,
+                    block_id_in_req=target.logical_block_id_in_req,
+                    native_block_id=target.native_block_id,
+                    cpu_block_id=target.cpu_block_id,
+                    cpu_block_sub_index=target.cpu_block_sub_index,
+                    logical_content_hash=target.logical_content_hash,
+                    offloaded_block_hash=target.offloaded_block_hash,
+                )
+            except ValueError:
+                # The native load still proceeds, but unproven provenance must
+                # remain ineligible as an Elastic exact CPU backing.
+                continue
+
     def apply_elastic_cpu_backup_events(
-        self, events: Sequence[ElasticKVBackupCompletedEvent]
+        self,
+        events: Sequence[
+            ElasticKVBackupCompletedEvent | ElasticKVCPUBackingInvalidatedEvent
+        ],
     ) -> None:
         for event in events:
+            if isinstance(event, ElasticKVCPUBackingInvalidatedEvent):
+                self.logical_block_state_table.invalidate_cpu_backing_by_store_hash(
+                    event.offloaded_block_hash
+                )
+                continue
             try:
                 status = self.logical_block_state_table.mark_cpu_full_backup_completed(
                     request_id=event.request_id,
@@ -1448,6 +1490,9 @@ class KVCacheManager:
                     native_block_id=event.native_block_id,
                     cpu_block_id=event.cpu_block_id,
                     cpu_block_sub_index=event.cpu_block_sub_index,
+                    logical_content_hash=event.logical_content_hash,
+                    offloaded_block_hash=event.offloaded_block_hash,
+                    source=event.source,
                     refresh=False,
                 )
             except ValueError as exc:

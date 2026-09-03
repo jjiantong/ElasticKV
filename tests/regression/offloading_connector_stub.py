@@ -162,6 +162,9 @@ def _install_offloading_connector_stubs():
         native_block_id: int
         cpu_block_id: int
         cpu_block_sub_index: int
+        logical_content_hash: str | None = None
+        offloaded_block_hash: str | None = None
+        source: str = "backup"
 
     @dataclasses.dataclass
     class ElasticKVBackupTarget:
@@ -170,9 +173,30 @@ def _install_offloading_connector_stubs():
         native_block_id: int
         cpu_block_id: int
         cpu_block_sub_index: int
+        logical_content_hash: str | None = None
+        offloaded_block_hash: str | None = None
 
+    @dataclasses.dataclass
+    class ElasticKVReloadTarget:
+        request_id: str
+        logical_block_id_in_req: int
+        native_block_id: int
+        cpu_block_id: int
+        cpu_block_sub_index: int
+        logical_content_hash: str
+        offloaded_block_hash: str
+
+    @dataclasses.dataclass
+    class ElasticKVCPUBackingInvalidatedEvent:
+        offloaded_block_hash: str
+
+    cpu_backing_mod.ELASTIC_BACKING_SOURCE_RELOAD = "reload"
     cpu_backing_mod.ElasticKVBackupCompletedEvent = ElasticKVBackupCompletedEvent
     cpu_backing_mod.ElasticKVBackupTarget = ElasticKVBackupTarget
+    cpu_backing_mod.ElasticKVReloadTarget = ElasticKVReloadTarget
+    cpu_backing_mod.ElasticKVCPUBackingInvalidatedEvent = (
+        ElasticKVCPUBackingInvalidatedEvent
+    )
     sys.modules["vllm.v1.kv_offload.elastic_cpu_backing"] = cpu_backing_mod
 
     restore_mod = types.ModuleType("vllm.v1.kv_offload.elastic_restore")
@@ -218,6 +242,14 @@ def _install_offloading_connector_stubs():
             return "cpu-subidx"
 
     @dataclasses.dataclass
+    class CPULoadStoreSpec:
+        block_ids: list[int]
+
+        @staticmethod
+        def medium() -> str:
+            return "cpu"
+
+    @dataclasses.dataclass
     class GPULoadStoreSpec:
         block_ids: list[int]
 
@@ -226,6 +258,7 @@ def _install_offloading_connector_stubs():
             return "gpu"
 
     mediums_mod.CPUBlockSubIndicesLoadStoreSpec = CPUBlockSubIndicesLoadStoreSpec
+    mediums_mod.CPULoadStoreSpec = CPULoadStoreSpec
     mediums_mod.GPULoadStoreSpec = GPULoadStoreSpec
     sys.modules["vllm.v1.kv_offload.mediums"] = mediums_mod
 
@@ -332,13 +365,16 @@ def test_get_reqs_to_store_touches_only_new_block_hashes():
         num_scheduled_tokens={"req-1": 1},
     )
 
-    reqs_to_store, backup_targets = scheduler._get_reqs_to_store(scheduler_output)
+    reqs_to_store, backup_targets, invalidations = scheduler._get_reqs_to_store(
+        scheduler_output
+    )
 
     assert manager.prepare_store_calls == [["h3"]]
     assert manager.touch_calls == [["h3"]]
     assert reqs_to_store["req-1"][0].block_ids == [103]
     assert reqs_to_store["req-1"][1].block_ids == [700]
     assert [target.native_block_id for target in backup_targets["req-1"]] == [103]
+    assert invalidations == []
 
 
 def test_get_reqs_to_store_still_touches_new_hashes_when_store_is_deduped():
@@ -369,12 +405,124 @@ def test_get_reqs_to_store_still_touches_new_hashes_when_store_is_deduped():
         num_scheduled_tokens={"req-1": 1},
     )
 
-    reqs_to_store, backup_targets = scheduler._get_reqs_to_store(scheduler_output)
+    reqs_to_store, backup_targets, invalidations = scheduler._get_reqs_to_store(
+        scheduler_output
+    )
 
     assert manager.prepare_store_calls == [["h3"]]
     assert manager.touch_calls == [["h3"]]
     assert reqs_to_store == {}
     assert backup_targets == {}
+    assert invalidations == []
+
+
+def test_native_reload_carries_provenance_and_does_not_schedule_fresh_store():
+    module = _install_offloading_connector_stubs()
+
+    class _LoadManager(_FakeManager):
+        def __init__(self):
+            super().__init__(None)
+            self.prepare_load_calls: list[list[str]] = []
+
+        def prepare_load(self, block_hashes):
+            block_hashes = list(block_hashes)
+            self.prepare_load_calls.append(block_hashes)
+            return module.CPULoadStoreSpec([700])
+
+    manager = _LoadManager()
+    scheduler = module.OffloadingConnectorScheduler(
+        _make_spec(manager, gpu_block_size=1, offloaded_block_size=2)
+    )
+    request = SimpleNamespace(
+        request_id="req-reload",
+        num_tokens=2,
+        num_computed_tokens=0,
+        block_hashes=["logical-0", "logical-1"],
+    )
+    blocks = SimpleNamespace(
+        get_block_ids=lambda: ([501, 502],),
+        blocks=([SimpleNamespace(block_hash=None), SimpleNamespace(block_hash=None)],),
+    )
+
+    reload_targets = scheduler.update_state_after_alloc(
+        request, blocks, num_external_tokens=2
+    )
+
+    assert manager.prepare_load_calls == [["logical-1"]]
+    assert [
+        (
+            target.logical_block_id_in_req,
+            target.native_block_id,
+            target.cpu_block_id,
+            target.logical_content_hash,
+            target.offloaded_block_hash,
+        )
+        for target in reload_targets
+    ] == [
+        (0, 501, 700, "logical-0", "logical-1"),
+        (1, 502, 700, "logical-1", "logical-1"),
+    ]
+
+    metadata = scheduler.build_connector_meta(
+        SimpleNamespace(
+            yield_req_data=[("req-reload", [[501, 502]], False)],
+            num_scheduled_tokens={"req-reload": 0},
+            elastic_restore_tasks=[],
+            preempted_req_ids=set(),
+        )
+    )
+    assert manager.prepare_store_calls == []
+    assert metadata.reqs_to_store == {}
+    assert metadata.elastic_reload_targets["req-reload"] == list(reload_targets)
+
+    worker = module.OffloadingConnectorWorker(_make_spec(manager=None))
+    worker.start_kv_transfers(metadata)
+    load_job_id, _ = worker.worker.submissions[0]
+    worker.worker.get_finished = lambda: [(load_job_id, True)]
+    assert worker.get_finished(set()) == (set(), {"req-reload"})
+    events = worker.get_elastic_backup_events()
+    assert [event.source for event in events] == ["reload", "reload"]
+    assert [event.native_block_id for event in events] == [501, 502]
+
+
+def test_native_cpu_store_eviction_emits_backing_invalidation():
+    module = _install_offloading_connector_stubs()
+    prepare_store_output_cls = sys.modules[
+        "vllm.v1.kv_offload.abstract"
+    ].PrepareStoreOutput
+    manager = _FakeManager(
+        prepare_store_output_cls(
+            block_hashes_to_store=["new-store-hash"],
+            store_spec=module.CPULoadStoreSpec([700]),
+            block_hashes_evicted=["evicted-store-hash"],
+        )
+    )
+    scheduler = module.OffloadingConnectorScheduler(_make_spec(manager))
+    request = SimpleNamespace(
+        request_id="req-evict",
+        num_computed_tokens=0,
+        block_hashes=["new-store-hash"],
+    )
+    scheduler._requests[request.request_id] = request
+    scheduler._request_block_ids[request.request_id] = []
+
+    metadata = scheduler.build_connector_meta(
+        SimpleNamespace(
+            yield_req_data=[("req-evict", [[100]], False)],
+            num_scheduled_tokens={"req-evict": 1},
+            elastic_restore_tasks=[],
+            preempted_req_ids=set(),
+        )
+    )
+
+    assert metadata.elastic_backing_invalidations == [
+        module.ElasticKVCPUBackingInvalidatedEvent("evicted-store-hash")
+    ]
+    worker = module.OffloadingConnectorWorker(_make_spec(manager=None))
+    worker.start_kv_transfers(metadata)
+    assert worker.get_elastic_backup_events() == (
+        metadata.elastic_backing_invalidations
+    )
 
 
 def test_hotpath_timing_fields_track_lookup_and_plan(monkeypatch):

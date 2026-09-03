@@ -14,7 +14,10 @@ from vllm.v1.core.sched.output import SchedulerOutput
 if TYPE_CHECKING:
     from vllm.distributed.kv_events import KVConnectorKVEvents
     from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
-    from vllm.v1.kv_offload.elastic_cpu_backing import ElasticKVBackupCompletedEvent
+    from vllm.v1.kv_offload.elastic_cpu_backing import (
+        ElasticKVBackupCompletedEvent,
+        ElasticKVCPUBackingInvalidatedEvent,
+    )
     from vllm.v1.kv_offload.elastic_restore import ElasticKVRestoreCompletedEvent
     from vllm.v1.worker.elastic_transition_engine import (
         ElasticTransitionCompletedEvent,
@@ -23,6 +26,7 @@ else:
     KVConnectorStats = object
     KVConnectorKVEvents = object
     ElasticKVBackupCompletedEvent = object
+    ElasticKVCPUBackingInvalidatedEvent = object
     ElasticKVRestoreCompletedEvent = object
     ElasticTransitionCompletedEvent = object
 
@@ -127,7 +131,9 @@ class KVConnectorOutput:
     finished_recving: set[str] | None = None
     kv_connector_stats: KVConnectorStats | None = None
     kv_cache_events: KVConnectorKVEvents | None = None
-    elastic_backup_events: list[ElasticKVBackupCompletedEvent] = field(
+    elastic_backup_events: list[
+        ElasticKVBackupCompletedEvent | ElasticKVCPUBackingInvalidatedEvent
+    ] = field(
         default_factory=list
     )
     elastic_transition_completed_events: list[ElasticTransitionCompletedEvent] = field(

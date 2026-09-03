@@ -63,6 +63,13 @@ class LogicalBlockRecord:
     pair_id: int
     pair_slot: int
     is_complete: bool = False
+    # Stable logical/content identity is independent from the current GPU
+    # physical mapping. Native offload only supplies hashes for full blocks.
+    content_hash: bytes | None = None
+    cpu_backing_store_hash: bytes | None = None
+    cpu_backing_valid: bool = False
+    # (native block, CPU block, CPU sub-index, logical hash, store hash).
+    pending_cpu_reload: tuple[int, int, int, bytes, bytes] | None = None
 
 
 @dataclass
@@ -117,6 +124,12 @@ class LogicalBlockStateTable:
         self.request_pair_to_id: dict[ElasticPairKey, int] = {}
         self.pair_slot_to_block_key: dict[tuple[int, int], LogicalBlockKey] = {}
         self.pair_slot_to_cpu_block_sub_index: dict[tuple[int, int], int] = {}
+        self.cpu_store_hash_to_pair_slots: dict[
+            bytes, set[tuple[int, int]]
+        ] = defaultdict(set)
+        self.pending_cpu_store_hash_to_pair_slots: dict[
+            bytes, set[tuple[int, int]]
+        ] = defaultdict(set)
         self.gpu_block_to_pair_slot: dict[int, tuple[int, int]] = {}
         self.next_pair_id = 1
         self._complete_pair_ids_current: set[int] = set()
@@ -247,12 +260,102 @@ class LogicalBlockStateTable:
             self._get_pair_slot_key(pair_id, pair_slot)
         )
 
+    def _get_record_for_pair_slot(
+        self, pair_id: int, pair_slot: int
+    ) -> LogicalBlockRecord | None:
+        block_key = self.pair_slot_to_block_key.get(
+            self._get_pair_slot_key(pair_id, pair_slot)
+        )
+        return None if block_key is None else self.block_records.get(block_key)
+
+    def _clear_pending_reload(self, record: LogicalBlockRecord) -> None:
+        pending = record.pending_cpu_reload
+        if pending is not None:
+            pending_store_hash = pending[4]
+            pair_slots = self.pending_cpu_store_hash_to_pair_slots.get(
+                pending_store_hash
+            )
+            if pair_slots is not None:
+                pair_slots.discard((record.pair_id, record.pair_slot))
+                if not pair_slots:
+                    self.pending_cpu_store_hash_to_pair_slots.pop(
+                        pending_store_hash, None
+                    )
+        record.pending_cpu_reload = None
+
+    def _refresh_pair_cpu_representation(self, pair: ElasticPairEntry) -> None:
+        records = (
+            self._get_record_for_pair_slot(pair.pair_id, 0),
+            self._get_record_for_pair_slot(pair.pair_id, 1),
+        )
+        if all(
+            record is not None
+            and record.cpu_backing_valid
+            for record in records
+        ) and all(
+            self._get_pair_cpu_block_id(pair, pair_slot) is not None
+            and self._get_pair_cpu_block_sub_index(pair.pair_id, pair_slot) is not None
+            for pair_slot in (0, 1)
+        ):
+            pair.cpu_representation = ElasticBlockRepresentation.NATIVE_FULL
+        else:
+            pair.cpu_representation = None
+
+    def _invalidate_slot_cpu_backing(
+        self,
+        pair: ElasticPairEntry,
+        pair_slot: int,
+        *,
+        clear_provenance: bool,
+    ) -> None:
+        record = self._get_record_for_pair_slot(pair.pair_id, pair_slot)
+        if record is not None:
+            store_hash = record.cpu_backing_store_hash
+            if clear_provenance and store_hash is not None:
+                slots = self.cpu_store_hash_to_pair_slots.get(store_hash)
+                if slots is not None:
+                    slots.discard(self._get_pair_slot_key(pair.pair_id, pair_slot))
+                    if not slots:
+                        self.cpu_store_hash_to_pair_slots.pop(store_hash, None)
+            record.cpu_backing_valid = False
+            if clear_provenance:
+                record.cpu_backing_store_hash = None
+                self._clear_pending_reload(record)
+        if clear_provenance:
+            self._set_pair_cpu_block_id(pair, pair_slot, None)
+            self._set_pair_cpu_block_sub_index(pair.pair_id, pair_slot, None)
+        self._refresh_pair_cpu_representation(pair)
+
+    def _set_slot_cpu_backing(
+        self,
+        pair: ElasticPairEntry,
+        record: LogicalBlockRecord,
+        *,
+        cpu_block_id: int,
+        cpu_block_sub_index: int,
+        logical_content_hash: bytes | None,
+        offloaded_block_hash: bytes | None,
+    ) -> None:
+        self._invalidate_slot_cpu_backing(
+            pair, record.pair_slot, clear_provenance=True
+        )
+        if logical_content_hash is not None:
+            record.content_hash = logical_content_hash
+        record.cpu_backing_store_hash = offloaded_block_hash
+        record.cpu_backing_valid = True
+        self._set_pair_cpu_block_id(pair, record.pair_slot, cpu_block_id)
+        self._set_pair_cpu_block_sub_index(
+            pair.pair_id, record.pair_slot, cpu_block_sub_index
+        )
+        if offloaded_block_hash is not None:
+            self.cpu_store_hash_to_pair_slots[offloaded_block_hash].add(
+                self._get_pair_slot_key(pair.pair_id, record.pair_slot)
+            )
+        self._refresh_pair_cpu_representation(pair)
+
     def _clear_pair_cpu_backing(self, pair: ElasticPairEntry) -> None:
-        pair.cpu_representation = None
-        pair.pair_cpu_block_id1 = None
-        pair.pair_cpu_block_id2 = None
-        self._set_pair_cpu_block_sub_index(pair.pair_id, 0, None)
-        self._set_pair_cpu_block_sub_index(pair.pair_id, 1, None)
+        self._invalidate_slot_cpu_backing(pair, 0, clear_provenance=True)
+        self._invalidate_slot_cpu_backing(pair, 1, clear_provenance=True)
 
     def _clear_pair_restore_targets(self, pair: ElasticPairEntry) -> None:
         pair.restore_target_gpu_block_id1 = None
@@ -328,12 +431,18 @@ class LogicalBlockStateTable:
         return pair_end_token <= max(0, historical_computed_frontier)
 
     def _has_pair_cpu_native_full_backing_ready(self, pair: ElasticPairEntry) -> bool:
+        record0 = self._get_record_for_pair_slot(pair.pair_id, 0)
+        record1 = self._get_record_for_pair_slot(pair.pair_id, 1)
         return (
             pair.cpu_representation == ElasticBlockRepresentation.NATIVE_FULL
             and pair.pair_cpu_block_id1 is not None
             and pair.pair_cpu_block_id2 is not None
             and self._get_pair_cpu_block_sub_index(pair.pair_id, 0) is not None
             and self._get_pair_cpu_block_sub_index(pair.pair_id, 1) is not None
+            and record0 is not None
+            and record1 is not None
+            and record0.cpu_backing_valid
+            and record1.cpu_backing_valid
         )
 
     def _is_pair_native_full_demotable(self, pair: ElasticPairEntry) -> bool:
@@ -384,6 +493,7 @@ class LogicalBlockStateTable:
         block_id_in_req: int,
         native_block_id: int,
         *,
+        content_hash: bytes | None = None,
         refresh_request_entry: bool = True,
     ) -> LogicalBlockRecord:
         if block_id_in_req < 0:
@@ -414,6 +524,7 @@ class LogicalBlockStateTable:
                 block_id_in_req=block_id_in_req,
                 pair_id=pair.pair_id,
                 pair_slot=pair_slot,
+                content_hash=content_hash,
             )
             self.block_records[block_key] = record
             self.request_block_keys[request_id].add(block_key)
@@ -428,9 +539,21 @@ class LogicalBlockStateTable:
                 )
 
         previous_gpu_block_id = self._get_pair_gpu_block_id(pair, pair_slot)
+        if content_hash is not None and record.content_hash != content_hash:
+            # A stable logical position now denotes different KV content. Any
+            # prior CPU copy or pending reload belongs to the old content.
+            self._invalidate_slot_cpu_backing(
+                pair, pair_slot, clear_provenance=True
+            )
+            record.content_hash = content_hash
         if previous_gpu_block_id is not None and previous_gpu_block_id != native_block_id:
             self.gpu_block_to_pair_slot.pop(previous_gpu_block_id, None)
-            self._clear_pair_cpu_backing(pair)
+            # Preserve the CPU-store provenance, but detach it from the new GPU
+            # residency until the matching native H2D completion arrives.
+            self._invalidate_slot_cpu_backing(
+                pair, pair_slot, clear_provenance=False
+            )
+            self._clear_pending_reload(record)
 
         self._set_pair_gpu_block_id(pair, pair_slot, native_block_id)
         self.gpu_block_to_pair_slot[native_block_id] = pair_slot_key
@@ -614,9 +737,16 @@ class LogicalBlockStateTable:
 
     def remove_by_request_block(self, request_id: str, block_id_in_req: int) -> None:
         block_key = LogicalBlockKey(request_id=request_id, block_id_in_req=block_id_in_req)
-        record = self.block_records.pop(block_key, None)
+        record = self.block_records.get(block_key)
         if record is None:
             return
+
+        pair = self.pairs_by_id.get(record.pair_id)
+        if pair is not None:
+            self._invalidate_slot_cpu_backing(
+                pair, record.pair_slot, clear_provenance=True
+            )
+        self.block_records.pop(block_key, None)
 
         request_block_keys = self.request_block_keys.get(request_id)
         if request_block_keys is not None:
@@ -624,7 +754,6 @@ class LogicalBlockStateTable:
             if not request_block_keys:
                 self.request_block_keys.pop(request_id, None)
 
-        pair = self.pairs_by_id.get(record.pair_id)
         telemetry_residency_before = (
             self._classify_workload_telemetry_residency(pair)
             if self._workload_telemetry_enabled and pair is not None
@@ -632,7 +761,6 @@ class LogicalBlockStateTable:
         )
         pair_slot_key = self._get_pair_slot_key(record.pair_id, record.pair_slot)
         self.pair_slot_to_block_key.pop(pair_slot_key, None)
-        self._set_pair_cpu_block_sub_index(record.pair_id, record.pair_slot, None)
         if pair is None:
             return
 
@@ -640,7 +768,6 @@ class LogicalBlockStateTable:
         if previous_gpu_block_id is not None:
             self.gpu_block_to_pair_slot.pop(previous_gpu_block_id, None)
         self._set_pair_gpu_block_id(pair, record.pair_slot, None)
-        self._set_pair_cpu_block_id(pair, record.pair_slot, None)
         if not self._pair_is_complete(pair.pair_id):
             pair.cpu_representation = None
             self._clear_pair_restore_targets(pair)
@@ -693,13 +820,15 @@ class LogicalBlockStateTable:
                     self._classify_workload_telemetry_residency(pair),
                     pair,
                 )
+            self._invalidate_slot_cpu_backing(
+                pair, record.pair_slot, clear_provenance=True
+            )
             gpu_block_id = self._get_pair_gpu_block_id(pair, record.pair_slot)
             if gpu_block_id is not None:
                 self.gpu_block_to_pair_slot.pop(gpu_block_id, None)
             self.pair_slot_to_block_key.pop(
                 self._get_pair_slot_key(record.pair_id, record.pair_slot), None
             )
-            self._set_pair_cpu_block_sub_index(record.pair_id, record.pair_slot, None)
             self.block_records.pop(
                 LogicalBlockKey(request_id=request_id, block_id_in_req=record.block_id_in_req),
                 None,
@@ -889,6 +1018,9 @@ class LogicalBlockStateTable:
         native_block_id: int,
         cpu_block_id: int | None,
         cpu_block_sub_index: int | None,
+        logical_content_hash: bytes | None = None,
+        offloaded_block_hash: bytes | None = None,
+        source: str = "backup",
         refresh: bool = True,
     ) -> str:
         record = self.get_by_request_block(request_id, block_id_in_req)
@@ -906,9 +1038,61 @@ class LogicalBlockStateTable:
                 f"actual_native_block_id={native_block_id}"
             )
 
+        if cpu_block_id is None or cpu_block_sub_index is None:
+            raise ValueError(
+                "CPU FULL backing completion is missing CPU location: "
+                f"request_id={request_id}, block_id_in_req={block_id_in_req}"
+            )
+        if (
+            logical_content_hash is not None
+            and record.content_hash is not None
+            and record.content_hash != logical_content_hash
+        ):
+            raise ValueError(
+                "Logical content mismatch while applying CPU backing completion: "
+                f"request_id={request_id}, block_id_in_req={block_id_in_req}"
+            )
+
         existing_cpu_block_id = self._get_pair_cpu_block_id(pair, record.pair_slot)
-        if existing_cpu_block_id is not None:
-            if existing_cpu_block_id == cpu_block_id:
+        existing_matches = (
+            record.cpu_backing_valid
+            and existing_cpu_block_id == cpu_block_id
+            and self._get_pair_cpu_block_sub_index(pair.pair_id, record.pair_slot)
+            == cpu_block_sub_index
+            and record.cpu_backing_store_hash == offloaded_block_hash
+        )
+
+        if source == "reload":
+            expected_pending = (
+                native_block_id,
+                cpu_block_id,
+                cpu_block_sub_index,
+                logical_content_hash,
+                offloaded_block_hash,
+            )
+            pending_matches = (
+                logical_content_hash is not None
+                and offloaded_block_hash is not None
+                and record.pending_cpu_reload == expected_pending
+            )
+            if not pending_matches:
+                if record.pending_cpu_reload is None and existing_matches:
+                    return "duplicate_idempotent"
+                raise ValueError(
+                    "Native reload completion does not match pending provenance: "
+                    f"request_id={request_id}, block_id_in_req={block_id_in_req}"
+                )
+        elif source == "backup":
+            if record.pending_cpu_reload is not None:
+                raise ValueError(
+                    "Stale CPU backup completion cannot satisfy pending native reload: "
+                    f"request_id={request_id}, block_id_in_req={block_id_in_req}"
+                )
+        else:
+            raise ValueError(f"Unsupported CPU backing completion source: {source!r}")
+
+        if record.cpu_backing_valid and existing_cpu_block_id is not None:
+            if existing_matches:
                 return "duplicate_idempotent"
             raise ValueError(
                 "Conflicting CPU FULL backup completion event for logical block: "
@@ -919,16 +1103,95 @@ class LogicalBlockStateTable:
                 f"cpu_block_sub_index={cpu_block_sub_index}"
             )
 
-        self._set_pair_cpu_block_id(pair, record.pair_slot, cpu_block_id)
-        self._set_pair_cpu_block_sub_index(
-            pair.pair_id, record.pair_slot, cpu_block_sub_index
+        self._set_slot_cpu_backing(
+            pair,
+            record,
+            cpu_block_id=cpu_block_id,
+            cpu_block_sub_index=cpu_block_sub_index,
+            logical_content_hash=logical_content_hash,
+            offloaded_block_hash=offloaded_block_hash,
         )
-        if pair.pair_cpu_block_id1 is not None and pair.pair_cpu_block_id2 is not None:
-            pair.cpu_representation = ElasticBlockRepresentation.NATIVE_FULL
-        else:
-            pair.cpu_representation = None
         del refresh
         return "applied"
+
+    def mark_cpu_full_reload_pending(
+        self,
+        request_id: str,
+        block_id_in_req: int,
+        native_block_id: int,
+        cpu_block_id: int,
+        cpu_block_sub_index: int,
+        logical_content_hash: bytes,
+        offloaded_block_hash: bytes,
+    ) -> str:
+        record = self.get_by_request_block(request_id, block_id_in_req)
+        if record is None:
+            return "missing"
+        pair = self.pairs_by_id[record.pair_id]
+        current_native_block_id = self._get_pair_gpu_block_id(pair, record.pair_slot)
+        if current_native_block_id != native_block_id:
+            raise ValueError(
+                "Native block mismatch while registering pending CPU reload: "
+                f"request_id={request_id}, block_id_in_req={block_id_in_req}, "
+                f"expected_native_block_id={current_native_block_id}, "
+                f"actual_native_block_id={native_block_id}"
+            )
+        if (
+            record.content_hash is not None
+            and record.content_hash != logical_content_hash
+        ):
+            self._invalidate_slot_cpu_backing(
+                pair, record.pair_slot, clear_provenance=True
+            )
+            raise ValueError(
+                "Logical content mismatch while registering pending CPU reload: "
+                f"request_id={request_id}, block_id_in_req={block_id_in_req}"
+            )
+        record.content_hash = logical_content_hash
+        self._invalidate_slot_cpu_backing(
+            pair, record.pair_slot, clear_provenance=False
+        )
+        self._clear_pending_reload(record)
+        record.pending_cpu_reload = (
+            native_block_id,
+            cpu_block_id,
+            cpu_block_sub_index,
+            logical_content_hash,
+            offloaded_block_hash,
+        )
+        self.pending_cpu_store_hash_to_pair_slots[offloaded_block_hash].add(
+            (record.pair_id, record.pair_slot)
+        )
+        return "applied"
+
+    def invalidate_cpu_backing_by_store_hash(
+        self, offloaded_block_hash: bytes
+    ) -> int:
+        pair_slots = tuple(
+            self.cpu_store_hash_to_pair_slots.get(offloaded_block_hash, set())
+            | self.pending_cpu_store_hash_to_pair_slots.get(
+                offloaded_block_hash, set()
+            )
+        )
+        invalidated = 0
+        for pair_id, pair_slot in pair_slots:
+            pair = self.pairs_by_id.get(pair_id)
+            record = self._get_record_for_pair_slot(pair_id, pair_slot)
+            if pair is None or record is None:
+                continue
+            if record.cpu_backing_store_hash == offloaded_block_hash:
+                self._invalidate_slot_cpu_backing(
+                    pair, pair_slot, clear_provenance=True
+                )
+                invalidated += 1
+            elif (
+                record.pending_cpu_reload is not None
+                and record.pending_cpu_reload[4] == offloaded_block_hash
+            ):
+                self._clear_pending_reload(record)
+        self.cpu_store_hash_to_pair_slots.pop(offloaded_block_hash, None)
+        self.pending_cpu_store_hash_to_pair_slots.pop(offloaded_block_hash, None)
+        return invalidated
 
     def check_invariants(self) -> None:
         """Validate internal table/index consistency.
@@ -962,6 +1225,23 @@ class LogicalBlockStateTable:
             )
             if cpu_block_id is None:
                 assert cpu_block_sub_index is None
+                assert not record.cpu_backing_valid
+            if record.cpu_backing_valid:
+                assert cpu_block_id is not None
+                assert cpu_block_sub_index is not None
+            if record.cpu_backing_store_hash is not None:
+                assert (record.pair_id, record.pair_slot) in (
+                    self.cpu_store_hash_to_pair_slots[
+                        record.cpu_backing_store_hash
+                    ]
+                )
+            if record.pending_cpu_reload is not None:
+                pending_store_hash = record.pending_cpu_reload[4]
+                assert (record.pair_id, record.pair_slot) in (
+                    self.pending_cpu_store_hash_to_pair_slots[
+                        pending_store_hash
+                    ]
+                )
 
         for request_id, request_entry in self.requests.items():
             for pair_id in request_entry.pair_ids:
@@ -978,3 +1258,18 @@ class LogicalBlockStateTable:
             pair_id, pair_slot = pair_slot_key
             pair = self.pairs_by_id[pair_id]
             assert self._get_pair_gpu_block_id(pair, pair_slot) == gpu_block_id
+
+        for store_hash, pair_slots in self.cpu_store_hash_to_pair_slots.items():
+            for pair_id, pair_slot in pair_slots:
+                record = self._get_record_for_pair_slot(pair_id, pair_slot)
+                assert record is not None
+                assert record.cpu_backing_store_hash == store_hash
+
+        for store_hash, pair_slots in (
+            self.pending_cpu_store_hash_to_pair_slots.items()
+        ):
+            for pair_id, pair_slot in pair_slots:
+                record = self._get_record_for_pair_slot(pair_id, pair_slot)
+                assert record is not None
+                assert record.pending_cpu_reload is not None
+                assert record.pending_cpu_reload[4] == store_hash

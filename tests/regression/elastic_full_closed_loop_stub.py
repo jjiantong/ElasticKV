@@ -179,8 +179,29 @@ def _install_kv_cache_manager_stubs():
         native_block_id: int
         cpu_block_id: int
         cpu_block_sub_index: int
+        logical_content_hash: bytes | None = None
+        offloaded_block_hash: bytes | None = None
+        source: str = "backup"
+
+    @dataclasses.dataclass
+    class ElasticKVCPUBackingInvalidatedEvent:
+        offloaded_block_hash: bytes
+
+    @dataclasses.dataclass
+    class ElasticKVReloadTarget:
+        request_id: str
+        logical_block_id_in_req: int
+        native_block_id: int
+        cpu_block_id: int
+        cpu_block_sub_index: int
+        logical_content_hash: bytes
+        offloaded_block_hash: bytes
 
     cpu_backing_mod.ElasticKVBackupCompletedEvent = ElasticKVBackupCompletedEvent
+    cpu_backing_mod.ElasticKVCPUBackingInvalidatedEvent = (
+        ElasticKVCPUBackingInvalidatedEvent
+    )
+    cpu_backing_mod.ElasticKVReloadTarget = ElasticKVReloadTarget
     sys.modules["vllm.v1.kv_offload.elastic_cpu_backing"] = cpu_backing_mod
 
     stats_mod = types.ModuleType("vllm.v1.metrics.stats")
