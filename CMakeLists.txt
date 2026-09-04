@@ -1135,7 +1135,6 @@ if (VLLM_GPU_LANG STREQUAL "CUDA")
     endif()
     include(cmake/external_projects/qutlass.cmake)
 
-    include(cmake/external_projects/elastic_flash_attn.cmake)
 
     # vllm-flash-attn should be last as it overwrites some CMake functions
     include(cmake/external_projects/vllm_flash_attn.cmake)

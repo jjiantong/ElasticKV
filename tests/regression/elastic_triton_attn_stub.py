@@ -415,7 +415,6 @@ def test_registry_contains_elastic_triton_backend():
     assert backend.name == "ELASTIC_TRITON_ATTN"
     assert "elastic_triton_attn.ElasticTritonAttentionBackend" in backend.get_path()
     assert enum_cls["TRITON_ATTN"].name == "TRITON_ATTN"
-    assert enum_cls["ELASTIC_FLASH_ATTN"].name == "ELASTIC_FLASH_ATTN"
 
 
 def test_build_pair_mode_table_for_request():
@@ -1257,6 +1256,12 @@ def test_prefix_tail_exec_summary(monkeypatch):
         "single_tail_split_not_aligned_rows": "1",
         "multi_tail_rows_fallback": "3",
         "all_base_rows_fallback": "2",
+        "prefix_tail_segmented_rows": "0",
+        "prefix_tail_segmented_tail_pairs_sum": "0",
+        "prefix_tail_segmented_tail_run_len_mean": "0.000000",
+        "general_mixed_dense_rows": "0",
+        "pair_mode_table_built_batches": "0",
+        "pair_mode_table_skipped_batches": "0",
     }
 
     drained = mod.drain_prefix_tail_exec_summary()

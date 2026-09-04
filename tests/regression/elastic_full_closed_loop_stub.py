@@ -506,8 +506,6 @@ def _init_hotpath_demotion_debug_fields(scheduler) -> None:
     scheduler._hotpath_demotion_demoted_pairs_sum = 0
     scheduler._hotpath_demotion_freed_blocks_sum = 0
     scheduler._hotpath_demotion_failed_steps = 0
-    scheduler._hotpath_demotion_kernel1_time_ms = 0.0
-    scheduler._hotpath_demotion_kernel2_time_ms = 0.0
 
 
 def _init_run_summary_fields(scheduler) -> None:
@@ -523,8 +521,6 @@ def _init_run_summary_fields(scheduler) -> None:
     scheduler._run_summary_restore_pairs_submitted_sum = 0
     scheduler._run_summary_restore_pairs_completed_sum = 0
     scheduler._run_summary_restore_pairs_failed_sum = 0
-    scheduler._run_summary_hotpath_demotion_kernel1_time_ms = 0.0
-    scheduler._run_summary_hotpath_demotion_kernel2_time_ms = 0.0
     scheduler._run_summary_exact_ready_steps = 0
     scheduler._run_summary_base_ready_steps = 0
     scheduler._run_summary_post_schedule_free_gpu_blocks_sum = 0
@@ -679,7 +675,6 @@ def test_gpu_prepare_eligibility_and_transition_completion():
         pair_id=pair0.pair_id,
         task_type=transition_mod.ElasticTransitionTaskType.GPU_NATIVE_TO_ELASTIC,
         success=True,
-        elapsed_ms=1.0,
         pair_gpu_block_id1=401,
         pair_gpu_block_id2=402,
     )
@@ -697,7 +692,6 @@ def test_gpu_prepare_eligibility_and_transition_completion():
         pair_id=pair1.pair_id,
         task_type=transition_mod.ElasticTransitionTaskType.GPU_NATIVE_TO_ELASTIC,
         success=False,
-        elapsed_ms=1.0,
         error_message="boom",
         pair_gpu_block_id1=501,
         pair_gpu_block_id2=502,
@@ -767,7 +761,6 @@ def test_manager_restore_cow_from_base_pair():
             pair_id=pair.pair_id,
             task_type=transition_mod.ElasticTransitionTaskType.GPU_NATIVE_TO_ELASTIC,
             success=True,
-            elapsed_ms=1.0,
             pair_gpu_block_id1=11,
             pair_gpu_block_id2=12,
         )
@@ -1047,7 +1040,14 @@ def test_scheduler_opportunistic_restore_respects_free_budget_cap_and_inflight()
         def get_num_free_blocks(self):
             return 40
 
-        def build_restore_intent(self, request_id: str, pair_id: int):
+        def build_restore_intent(
+            self,
+            request_id: str,
+            pair_id: int,
+            *,
+            refresh_request_entry: bool = True,
+        ):
+            assert refresh_request_entry is False
             self.emitted_pair_ids.append(pair_id)
             pair = self.logical_block_state_table.get_pair_by_id(pair_id)
             assert pair is not None
@@ -1165,7 +1165,13 @@ def test_scheduler_opportunistic_restore_skips_when_free_blocks_too_low():
         def get_num_free_blocks(self):
             return 1
 
-        def build_restore_intent(self, request_id: str, pair_id: int):
+        def build_restore_intent(
+            self,
+            request_id: str,
+            pair_id: int,
+            *,
+            refresh_request_entry: bool = True,
+        ):
             raise AssertionError("should not build restore intents without 2 free blocks")
 
         def maybe_log_restore_debug_summary(self):
@@ -1245,7 +1251,13 @@ def test_scheduler_opportunistic_restore_skips_when_cap_disabled():
         def get_num_free_blocks(self):
             return 40
 
-        def build_restore_intent(self, request_id: str, pair_id: int):
+        def build_restore_intent(
+            self,
+            request_id: str,
+            pair_id: int,
+            *,
+            refresh_request_entry: bool = True,
+        ):
             raise AssertionError("should not build restore intents when cap is zero")
 
         def maybe_log_restore_debug_summary(self):
@@ -1314,7 +1326,14 @@ def test_scheduler_opportunistic_restore_falls_back_to_bounded_pair_scan_without
         def get_num_free_blocks(self):
             return 40
 
-        def build_restore_intent(self, request_id: str, pair_id: int):
+        def build_restore_intent(
+            self,
+            request_id: str,
+            pair_id: int,
+            *,
+            refresh_request_entry: bool = True,
+        ):
+            assert refresh_request_entry is False
             self.emitted_pair_ids.append(pair_id)
             pair = self.logical_block_state_table.get_pair_by_id(pair_id)
             assert pair is not None
@@ -1364,6 +1383,16 @@ def test_hotpath_demotion_and_base_metadata_require_historical_prefix():
             request_id="req-chunked",
             block_id_in_req=block_id_in_req,
             native_block_id=gpu_block_id,
+        )
+        assert (
+            table.mark_cpu_full_backup_completed(
+                request_id="req-chunked",
+                block_id_in_req=block_id_in_req,
+                native_block_id=gpu_block_id,
+                cpu_block_id=1000 + block_id_in_req,
+                cpu_block_sub_index=block_id_in_req % 2,
+            )
+            == "applied"
         )
 
     class FakeBlockPool:
@@ -1987,7 +2016,7 @@ def test_hotpath_native_full_demotion_helper_controls_flow():
         }
     )
 
-    assert scheduler._maybe_run_hotpath_native_full_demotion(0) is False
+    assert scheduler._maybe_run_hotpath_native_full_demotion(0) == (False, 0)
     assert callback_calls == []
 
     assert (
@@ -1995,19 +2024,17 @@ def test_hotpath_native_full_demotion_helper_controls_flow():
             5,
             request_historical_frontiers={"req-tail": 32, "req-head": 64},
         )
-        is True
+        == (True, 2)
     )
     assert callback_calls == [([101, 103], [102, 104])]
     assert scheduler.kv_cache_manager.collected == [
-        (["req-tail", "req-head"], 5, {"req-tail": 32, "req-head": 64})
+        (["req-tail", "req-head"], 16, {"req-tail": 32, "req-head": 64})
     ]
     assert scheduler.kv_cache_manager.committed == [[11, 12]]
     assert scheduler._hotpath_demotion_attempt_steps == 1
     assert scheduler._hotpath_demotion_demoted_pairs_sum == 2
     assert scheduler._hotpath_demotion_freed_blocks_sum == 2
     assert scheduler._hotpath_demotion_failed_steps == 0
-    assert scheduler._hotpath_demotion_kernel1_time_ms == 1.5
-    assert scheduler._hotpath_demotion_kernel2_time_ms == 2.5
 
 
 def test_hotpath_native_full_demotion_helper_zero_candidates_and_waiting_skip_gate():
@@ -2028,7 +2055,7 @@ def test_hotpath_native_full_demotion_helper_zero_candidates_and_waiting_skip_ga
         "kernel2_time_ms": 0.0,
     }
 
-    assert scheduler._maybe_run_hotpath_native_full_demotion(3) is True
+    assert scheduler._maybe_run_hotpath_native_full_demotion(3) == (True, 0)
     assert scheduler._hotpath_demotion_attempt_steps == 1
     assert scheduler._hotpath_demotion_demoted_pairs_sum == 0
     assert scheduler._hotpath_demotion_failed_steps == 0
@@ -2036,7 +2063,7 @@ def test_hotpath_native_full_demotion_helper_zero_candidates_and_waiting_skip_ga
     scheduler_source = (
         ROOT / "vllm/v1/core/sched/scheduler.py"
     ).read_text()
-    assert "HOTPATH_DEMOTION_MAX_PAIRS = 64" in scheduler_source
+    assert "HOTPATH_DEMOTION_MIN_BATCH_PAIRS = 16" in scheduler_source
     assert "if not preempted_reqs and not skip_waiting_admission:" in scheduler_source
 
 
@@ -2089,7 +2116,7 @@ def test_hotpath_native_full_demotion_helper_gracefully_handles_layout_failure()
         "kernel2_time_ms": 0.0,
     }
 
-    assert scheduler._maybe_run_hotpath_native_full_demotion(2) is True
+    assert scheduler._maybe_run_hotpath_native_full_demotion(2) == (True, 0)
     assert committed == []
     assert scheduler._hotpath_demotion_failed_steps == 1
     assert scheduler._hotpath_demotion_demoted_pairs_sum == 0
@@ -2159,7 +2186,7 @@ def test_hotpath_native_full_demotion_prefilters_stale_candidates_and_keeps_vali
             2,
             request_historical_frontiers={"req-stale": 32, "req-valid": 32},
         )
-        is True
+        == (True, 1)
     )
     assert callback_calls == [([401], [402])]
     assert committed == [[41]]
@@ -2217,7 +2244,7 @@ def test_hotpath_native_full_demotion_all_stale_skips_worker_and_records_reason(
             2,
             request_historical_frontiers={"req-stale": 16},
         )
-        is True
+        == (True, 0)
     )
     assert callback_calls == []
     assert scheduler._hotpath_demotion_demoted_pairs_sum == 0
@@ -2379,8 +2406,6 @@ def test_closed_loop_debug_summary_string_and_env(monkeypatch):
     scheduler._run_summary_shortage_estimator_positive_shortage_blocks_sum = 40
     scheduler._run_summary_shortage_estimator_total_time_ms = 14.5
     scheduler._run_summary_hotpath_demotion_freed_blocks_sum = 46
-    scheduler._run_summary_hotpath_demotion_kernel1_time_ms = 51.5
-    scheduler._run_summary_hotpath_demotion_kernel2_time_ms = 52.5
     scheduler._run_summary_exact_ready_steps = 3
     scheduler._run_summary_base_ready_steps = 4
     scheduler._run_summary_post_schedule_free_gpu_blocks_sum = 36
@@ -2421,8 +2446,11 @@ def test_closed_loop_debug_summary_string_and_env(monkeypatch):
         "shortage_estimator_positive_shortage_blocks_sum=40 "
         "shortage_estimator_total_time_ms=14.500 "
         "hotpath_demotion_freed_blocks_sum=46 "
-        "hotpath_demotion_kernel1_time_ms=51.500 "
-        "hotpath_demotion_kernel2_time_ms=52.500 "
+        "hotpath_demotion_demoted_pairs_min=0 "
+        "hotpath_demotion_demoted_pairs_max=0 "
+        "restore_pairs_submitted_sum=0 "
+        "restore_pairs_completed_sum=0 "
+        "restore_pairs_failed_sum=0 "
         "exact_ready_steps=3 "
         "base_ready_steps=4 "
         "post_schedule_free_gpu_blocks_sum=36 "
@@ -2466,8 +2494,6 @@ def test_run_summary_logs_once_on_busy_to_idle_and_resets(monkeypatch):
         scheduler._run_summary_shortage_estimator_positive_shortage_blocks_sum = 4
         scheduler._run_summary_shortage_estimator_total_time_ms = 5.5
         scheduler._run_summary_hotpath_demotion_freed_blocks_sum = 6
-        scheduler._run_summary_hotpath_demotion_kernel1_time_ms = 7.5
-        scheduler._run_summary_hotpath_demotion_kernel2_time_ms = 8.5
         scheduler._record_run_summary_step_readiness(
             scheduled_requests_this_step=1,
             step_base_ready_requests=0,
@@ -2505,8 +2531,11 @@ def test_run_summary_logs_once_on_busy_to_idle_and_resets(monkeypatch):
             "shortage_estimator_positive_shortage_blocks_sum",
             "shortage_estimator_total_time_ms",
             "hotpath_demotion_freed_blocks_sum",
-            "hotpath_demotion_kernel1_time_ms",
-            "hotpath_demotion_kernel2_time_ms",
+            "hotpath_demotion_demoted_pairs_min",
+            "hotpath_demotion_demoted_pairs_max",
+            "restore_pairs_submitted_sum",
+            "restore_pairs_completed_sum",
+            "restore_pairs_failed_sum",
             "exact_ready_steps",
             "base_ready_steps",
             "post_schedule_free_gpu_blocks_sum",
@@ -2522,8 +2551,11 @@ def test_run_summary_logs_once_on_busy_to_idle_and_resets(monkeypatch):
         assert fields["shortage_estimator_positive_shortage_blocks_sum"] == "4"
         assert fields["shortage_estimator_total_time_ms"] == "5.500"
         assert fields["hotpath_demotion_freed_blocks_sum"] == "6"
-        assert fields["hotpath_demotion_kernel1_time_ms"] == "7.500"
-        assert fields["hotpath_demotion_kernel2_time_ms"] == "8.500"
+        assert fields["hotpath_demotion_demoted_pairs_min"] == "0"
+        assert fields["hotpath_demotion_demoted_pairs_max"] == "0"
+        assert fields["restore_pairs_submitted_sum"] == "0"
+        assert fields["restore_pairs_completed_sum"] == "0"
+        assert fields["restore_pairs_failed_sum"] == "0"
         assert fields["exact_ready_steps"] == "1"
         assert fields["base_ready_steps"] == "0"
         assert fields["post_schedule_free_gpu_blocks_sum"] == "18"
@@ -2541,8 +2573,11 @@ def test_run_summary_logs_once_on_busy_to_idle_and_resets(monkeypatch):
         )
         assert scheduler._run_summary_shortage_estimator_total_time_ms == 0.0
         assert scheduler._run_summary_hotpath_demotion_freed_blocks_sum == 0
-        assert scheduler._run_summary_hotpath_demotion_kernel1_time_ms == 0.0
-        assert scheduler._run_summary_hotpath_demotion_kernel2_time_ms == 0.0
+        assert scheduler._run_summary_hotpath_demotion_demoted_pairs_min == 0
+        assert scheduler._run_summary_hotpath_demotion_demoted_pairs_max == 0
+        assert scheduler._run_summary_restore_pairs_submitted_sum == 0
+        assert scheduler._run_summary_restore_pairs_completed_sum == 0
+        assert scheduler._run_summary_restore_pairs_failed_sum == 0
         assert scheduler._run_summary_exact_ready_steps == 0
         assert scheduler._run_summary_base_ready_steps == 0
         assert scheduler._run_summary_post_schedule_free_gpu_blocks_sum == 0
@@ -3003,7 +3038,6 @@ def test_manager_transition_events_track_prepare_success_failure_and_stale():
                 pair_id=pair0.pair_id,
                 task_type=transition_mod.ElasticTransitionTaskType.GPU_NATIVE_TO_ELASTIC,
                 success=True,
-                elapsed_ms=1.0,
                 pair_gpu_block_id1=301,
                 pair_gpu_block_id2=302,
             ),
@@ -3012,7 +3046,6 @@ def test_manager_transition_events_track_prepare_success_failure_and_stale():
                 pair_id=pair1.pair_id,
                 task_type=transition_mod.ElasticTransitionTaskType.GPU_NATIVE_TO_ELASTIC,
                 success=False,
-                elapsed_ms=1.0,
                 error_message="boom",
                 pair_gpu_block_id1=303,
                 pair_gpu_block_id2=304,
@@ -3022,7 +3055,6 @@ def test_manager_transition_events_track_prepare_success_failure_and_stale():
                 pair_id=999999,
                 task_type=transition_mod.ElasticTransitionTaskType.GPU_NATIVE_TO_ELASTIC,
                 success=True,
-                elapsed_ms=1.0,
                 pair_gpu_block_id1=1,
                 pair_gpu_block_id2=2,
             ),
