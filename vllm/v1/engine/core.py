@@ -101,6 +101,18 @@ class EngineCore:
 
         self.log_stats = log_stats
 
+        attention_backend = vllm_config.attention_config.backend
+        if (
+            attention_backend is not None
+            and attention_backend.name == "ELASTIC_TRITON_ATTN"
+            and vllm_config.parallel_config.world_size > 1
+        ):
+            raise RuntimeError(
+                "ELASTIC_TRITON_ATTN with TP/PP world_size > 1 remains "
+                "unsupported until ElasticKV distributed demotion atomicity "
+                "is implemented"
+            )
+
         # Setup Model.
         self.model_executor = executor_class(vllm_config)
         if executor_fail_callback is not None:

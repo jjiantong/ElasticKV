@@ -203,6 +203,9 @@ class Scheduler(SchedulerInterface):
         self._hotpath_demotion_failed_steps = 0
         self.demotion_reserve_blocks = 0
         self.max_restore_pairs_per_step = RESTORE_MAX_PAIRS_PER_STEP
+        self._elastic_restore_operation_counter = (
+            itertools.count() if self.parallel_config.world_size > 1 else None
+        )
         self._pending_elastic_block_table_remaps: list[
             ElasticKVBlockTableRemap
         ] = []
@@ -1176,6 +1179,9 @@ class Scheduler(SchedulerInterface):
         debug_enabled = getattr(self.kv_cache_manager, "_restore_debug_enabled", False)
         state_table = self.kv_cache_manager.logical_block_state_table
         metadata_by_request = elastic_attention_request_metadata or {}
+        restore_operation_counter = getattr(
+            self, "_elastic_restore_operation_counter", None
+        )
         emitted = 0
         budget_hit = False
 
@@ -1249,6 +1255,11 @@ class Scheduler(SchedulerInterface):
                 restore_intent = self.kv_cache_manager.build_restore_intent(
                     request_id,
                     pair_id,
+                    operation_id=(
+                        next(restore_operation_counter)
+                        if restore_operation_counter is not None
+                        else None
+                    ),
                     refresh_request_entry=False,
                 )
                 if restore_intent is None:

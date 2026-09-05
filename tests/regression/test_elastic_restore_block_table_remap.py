@@ -135,7 +135,7 @@ class _FakeWorkerInputBatch:
         pass
 
 
-def _prepare_restore() -> _RestoreSetup:
+def _prepare_restore(operation_id: int | None = None) -> _RestoreSetup:
     request_id = "req-bug3"
     old_block_ids = (11, 12)
     table = LogicalBlockStateTable()
@@ -152,6 +152,7 @@ def _prepare_restore() -> _RestoreSetup:
                 native_block_id=gpu_block_id,
                 cpu_block_id=300 + block_id_in_req,
                 cpu_block_sub_index=block_id_in_req,
+                offloaded_block_hash=f"store-{block_id_in_req}".encode(),
             )
             == "applied"
         )
@@ -190,7 +191,9 @@ def _prepare_restore() -> _RestoreSetup:
     manager.restore_skipped_cpu_not_native_full = 0
     manager.restore_skipped_no_gpu_blocks = 0
 
-    restore_intent = manager.build_restore_intent(request_id, pair.pair_id)
+    restore_intent = manager.build_restore_intent(
+        request_id, pair.pair_id, operation_id=operation_id
+    )
     assert restore_intent is not None
     new_block_ids = (
         restore_intent.target_gpu_block_id1,
@@ -452,3 +455,54 @@ def test_preempted_worker_state_resumes_from_scheduler_canonical_mapping(
     assert setup.runner.requests[setup.request_id].block_ids == resumed_block_ids
     worker_row = setup.runner.input_batch.block_table[0].get_numpy_array()[0, :2]
     assert worker_row.tolist() == resumed_block_ids[0]
+
+
+def test_stale_restore_generation_cannot_pop_or_free_retry_targets() -> None:
+    setup = _prepare_restore(operation_id=100)
+    first_target_ids = setup.new_block_ids
+
+    setup.manager.apply_elastic_restore_events(
+        [
+            ElasticKVRestoreCompletedEvent(
+                request_id=setup.request_id,
+                pair_id=setup.pair_id,
+                target_gpu_block_id1=first_target_ids[0],
+                target_gpu_block_id2=first_target_ids[1],
+                success=False,
+                operation_id=100,
+            )
+        ]
+    )
+    assert setup.manager.block_pool.freed_block_ids == [
+        first_target_ids[1],
+        first_target_ids[0],
+    ]
+
+    retry = setup.manager.build_restore_intent(
+        setup.request_id, setup.pair_id, operation_id=101
+    )
+    assert retry is not None
+    retry_key = (setup.request_id, setup.pair_id)
+    retry_pending = setup.manager._pending_restore_targets[retry_key]
+    freed_before_stale_event = list(setup.manager.block_pool.freed_block_ids)
+
+    setup.manager.apply_elastic_restore_events(
+        [
+            ElasticKVRestoreCompletedEvent(
+                request_id=setup.request_id,
+                pair_id=setup.pair_id,
+                target_gpu_block_id1=first_target_ids[0],
+                target_gpu_block_id2=first_target_ids[1],
+                success=True,
+                operation_id=100,
+            )
+        ]
+    )
+
+    assert setup.manager._pending_restore_targets[retry_key] == retry_pending
+    assert setup.manager.block_pool.freed_block_ids == freed_before_stale_event
+    pair = setup.manager.logical_block_state_table.get_pair_by_id(setup.pair_id)
+    assert pair is not None
+    assert pair.representation == ElasticBlockRepresentation.BASE
+    assert pair.restore_target_gpu_block_id1 == retry.target_gpu_block_id1
+    assert pair.restore_target_gpu_block_id2 == retry.target_gpu_block_id2

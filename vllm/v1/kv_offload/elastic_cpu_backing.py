@@ -19,6 +19,7 @@ class ElasticKVBackupTarget:
     cpu_block_sub_index: int = 0
     logical_content_hash: bytes | None = None
     offloaded_block_hash: bytes | None = None
+    operation_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -32,6 +33,7 @@ class ElasticKVReloadTarget:
     cpu_block_sub_index: int
     logical_content_hash: bytes
     offloaded_block_hash: bytes
+    operation_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -52,6 +54,7 @@ class ElasticKVBackupCompletedEvent:
     logical_content_hash: bytes | None = None
     offloaded_block_hash: bytes | None = None
     source: str = ELASTIC_BACKING_SOURCE_BACKUP
+    operation_id: int | None = None
 
 
 @dataclass(frozen=True)

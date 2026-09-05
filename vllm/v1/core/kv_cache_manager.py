@@ -265,7 +265,9 @@ class KVCacheManager:
         self._last_backup_debug_log_at: float | None = None
         self._last_restore_debug_log_at: float | None = None
         self._cpu_full_backup_mismatch_events_total = 0
-        self._pending_restore_targets: dict[tuple[str, int], tuple[KVCacheBlock, KVCacheBlock]] = {}
+        self._pending_restore_targets: dict[
+            tuple[str, int], tuple[int | None, KVCacheBlock, KVCacheBlock]
+        ] = {}
         self._pending_restore_old_blocks: dict[
             ElasticKVBlockTableRemap, KVCacheBlock
         ] = {}
@@ -1378,6 +1380,7 @@ class KVCacheManager:
         request_id: str,
         pair_id: int,
         *,
+        operation_id: int | None = None,
         refresh_request_entry: bool = True,
     ) -> ElasticKVRestoreTaskIntent | None:
         self._ensure_restore_debug_fields_initialized()
@@ -1412,6 +1415,17 @@ class KVCacheManager:
             self.restore_skipped_invalid_or_finished += 1
             self._maybe_log_restore_debug_summary()
             return None
+        record1 = self.logical_block_state_table._get_record_for_pair_slot(pair_id, 0)
+        record2 = self.logical_block_state_table._get_record_for_pair_slot(pair_id, 1)
+        if (
+            record1 is None
+            or record2 is None
+            or record1.cpu_backing_store_hash is None
+            or record2.cpu_backing_store_hash is None
+        ):
+            self.restore_skipped_invalid_or_finished += 1
+            self._maybe_log_restore_debug_summary()
+            return None
         assert pair.pair_cpu_block_id1 is not None and pair.pair_cpu_block_id2 is not None
         free_blocks = self.block_pool.get_num_free_blocks()
         if free_blocks < 2:
@@ -1435,6 +1449,7 @@ class KVCacheManager:
             self.block_pool.free_blocks([target_block2, target_block1])
             raise
         self._pending_restore_targets[(request_id, pair_id)] = (
+            operation_id,
             target_block1,
             target_block2,
         )
@@ -1450,6 +1465,9 @@ class KVCacheManager:
             pair_cpu_block_sub_index2=cpu_sub_index2,
             target_gpu_block_id1=target_block1.block_id,
             target_gpu_block_id2=target_block2.block_id,
+            pair_cpu_store_hash1=record1.cpu_backing_store_hash,
+            pair_cpu_store_hash2=record2.cpu_backing_store_hash,
+            operation_id=operation_id,
         )
 
     def mark_elastic_cpu_reloads_pending(
@@ -1584,11 +1602,15 @@ class KVCacheManager:
         for event in events:
             self.restore_events_completed += 1
             key = (event.request_id, event.pair_id)
-            pending_targets = self._pending_restore_targets.pop(key, None)
+            pending_targets = self._pending_restore_targets.get(key)
             if pending_targets is None:
                 self.restore_events_dropped_invalid += 1
                 continue
-            target_block1, target_block2 = pending_targets
+            operation_id, target_block1, target_block2 = pending_targets
+            if event.operation_id != operation_id:
+                self.restore_events_dropped_invalid += 1
+                continue
+            self._pending_restore_targets.pop(key)
             pair = self.logical_block_state_table.get_pair_by_id(event.pair_id)
             if pair is None:
                 self.block_pool.free_blocks([target_block2, target_block1])
@@ -1629,6 +1651,7 @@ class KVCacheManager:
                             target_gpu_block_id2=target_block2.block_id,
                             success=False,
                             error_message="restore_apply_invalid_request_or_pair",
+                            operation_id=operation_id,
                         ),
                         refresh=False,
                     )

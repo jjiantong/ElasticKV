@@ -209,6 +209,9 @@ class ElasticKVRestoreTaskIntent:
     pair_cpu_block_sub_index2: int
     target_gpu_block_id1: int
     target_gpu_block_id2: int
+    pair_cpu_store_hash1: bytes | None = None
+    pair_cpu_store_hash2: bytes | None = None
+    operation_id: int | None = None
 
 
 @bc_linter_include

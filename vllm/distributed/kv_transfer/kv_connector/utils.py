@@ -4,8 +4,9 @@
 KV cache helper for store.
 """
 
+from collections import deque
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import torch
@@ -15,6 +16,11 @@ from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.attention.backend import AttentionBackend
+from vllm.v1.kv_offload.elastic_cpu_backing import (
+    ElasticKVBackupCompletedEvent,
+    ElasticKVCPUBackingInvalidatedEvent,
+)
+from vllm.v1.kv_offload.elastic_restore import ElasticKVRestoreCompletedEvent
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 
 if TYPE_CHECKING:
@@ -23,6 +29,182 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 EngineId = str
+
+_ElasticOperationKey = tuple[Literal["backup", "restore"], int]
+
+
+@dataclass
+class _ElasticOperationState:
+    identity: tuple[Any, ...]
+    canonical_event: ElasticKVBackupCompletedEvent | ElasticKVRestoreCompletedEvent
+    completed_mask: int = 0
+    failed_mask: int = 0
+    first_error_message: str | None = None
+
+
+class _ElasticTPCompletionAggregator:
+    """Aggregate Elastic block/pair completion across model workers.
+
+    This is intentionally separate from request-level finished_sending and
+    finished_recving tracking: Elastic backing may become usable one block at
+    a time while its request continues running.
+    """
+
+    _MAX_RECENT_TERMINAL_OPERATIONS = 4096
+
+    def __init__(self, expected_participant_count: int):
+        if expected_participant_count <= 1:
+            raise ValueError("Elastic TP completion requires multiple participants")
+        self.expected_participant_count = expected_participant_count
+        self._full_mask = (1 << expected_participant_count) - 1
+        self._active = dict[_ElasticOperationKey, _ElasticOperationState]()
+        self._recent_terminal = dict[_ElasticOperationKey, tuple[Any, ...]]()
+        self._recent_terminal_order = deque[_ElasticOperationKey]()
+
+    @staticmethod
+    def _backup_identity(
+        event: ElasticKVBackupCompletedEvent,
+    ) -> tuple[Any, ...]:
+        return (
+            event.request_id,
+            event.logical_block_id_in_req,
+            event.native_block_id,
+            event.cpu_block_id,
+            event.cpu_block_sub_index,
+            event.logical_content_hash,
+            event.offloaded_block_hash,
+            event.source,
+        )
+
+    @staticmethod
+    def _restore_identity(
+        event: ElasticKVRestoreCompletedEvent,
+    ) -> tuple[Any, ...]:
+        return (
+            event.request_id,
+            event.pair_id,
+            event.target_gpu_block_id1,
+            event.target_gpu_block_id2,
+        )
+
+    def _get_or_create_state(
+        self,
+        key: _ElasticOperationKey,
+        identity: tuple[Any, ...],
+        event: ElasticKVBackupCompletedEvent | ElasticKVRestoreCompletedEvent,
+    ) -> _ElasticOperationState | None:
+        terminal_identity = self._recent_terminal.get(key)
+        if terminal_identity is not None:
+            if terminal_identity != identity:
+                raise RuntimeError(
+                    "Elastic completion payload changed after operation became "
+                    f"terminal: kind={key[0]} operation_id={key[1]}"
+                )
+            return None
+
+        state = self._active.get(key)
+        if state is None:
+            state = _ElasticOperationState(identity, event)
+            self._active[key] = state
+        elif state.identity != identity:
+            raise RuntimeError(
+                "Elastic completion payload mismatch across participants: "
+                f"kind={key[0]} operation_id={key[1]}"
+            )
+        return state
+
+    def _remember_terminal(
+        self, key: _ElasticOperationKey, identity: tuple[Any, ...]
+    ) -> None:
+        self._recent_terminal[key] = identity
+        self._recent_terminal_order.append(key)
+        if (
+            len(self._recent_terminal_order)
+            > self._MAX_RECENT_TERMINAL_OPERATIONS
+        ):
+            expired_key = self._recent_terminal_order.popleft()
+            self._recent_terminal.pop(expired_key, None)
+
+    def _participant_bit(self, participant_idx: int) -> int:
+        if not 0 <= participant_idx < self.expected_participant_count:
+            raise RuntimeError(
+                "Elastic completion participant index is out of range: "
+                f"participant_idx={participant_idx} "
+                f"expected_count={self.expected_participant_count}"
+            )
+        return 1 << participant_idx
+
+    def add_backup_completion(
+        self, participant_idx: int, event: ElasticKVBackupCompletedEvent
+    ) -> ElasticKVBackupCompletedEvent | None:
+        operation_id = event.operation_id
+        if operation_id is None:
+            raise RuntimeError(
+                "Elastic TP backup completion is missing operation_id"
+            )
+        key: _ElasticOperationKey = ("backup", operation_id)
+        identity = self._backup_identity(event)
+        state = self._get_or_create_state(key, identity, event)
+        if state is None:
+            return None
+
+        participant_bit = self._participant_bit(participant_idx)
+        if state.completed_mask & participant_bit:
+            return None
+        state.completed_mask |= participant_bit
+        if state.completed_mask != self._full_mask:
+            return None
+
+        self._active.pop(key)
+        self._remember_terminal(key, identity)
+        return cast(ElasticKVBackupCompletedEvent, state.canonical_event)
+
+    def add_restore_completion(
+        self, participant_idx: int, event: ElasticKVRestoreCompletedEvent
+    ) -> ElasticKVRestoreCompletedEvent | None:
+        operation_id = event.operation_id
+        if operation_id is None:
+            raise RuntimeError(
+                "Elastic TP restore completion is missing operation_id"
+            )
+        key: _ElasticOperationKey = ("restore", operation_id)
+        identity = self._restore_identity(event)
+        state = self._get_or_create_state(key, identity, event)
+        if state is None:
+            return None
+
+        participant_bit = self._participant_bit(participant_idx)
+        participant_failed = not event.success
+        if state.completed_mask & participant_bit:
+            recorded_failed = bool(state.failed_mask & participant_bit)
+            if recorded_failed != participant_failed:
+                raise RuntimeError(
+                    "Elastic restore participant reported conflicting terminal "
+                    f"results: operation_id={operation_id} "
+                    f"participant_idx={participant_idx}"
+                )
+            return None
+
+        state.completed_mask |= participant_bit
+        if participant_failed:
+            state.failed_mask |= participant_bit
+            if state.first_error_message is None:
+                state.first_error_message = event.error_message
+        if state.completed_mask != self._full_mask:
+            return None
+
+        self._active.pop(key)
+        self._remember_terminal(key, identity)
+        canonical_event = cast(
+            ElasticKVRestoreCompletedEvent, state.canonical_event
+        )
+        return replace(
+            canonical_event,
+            success=state.failed_mask == 0,
+            error_message=(
+                state.first_error_message if state.failed_mask else None
+            ),
+        )
 
 
 def get_kv_connector_cache_layout():
@@ -45,20 +227,42 @@ class KVOutputAggregator:
     """Utility class to aggregate the output of all workers into a single
     output corresponding to Rank 0 for scheduler."""
 
-    def __init__(self, expected_finished_count: int):
+    def __init__(
+        self,
+        expected_finished_count: int,
+        expected_elastic_participant_count: int | None = None,
+    ):
         # Complete transfer tracker. Used to track finished requests
         # [req_id -> n_remaining_workers]
         self._recv_remaining_count = dict[str, int]()
         self._send_remaining_count = dict[str, int]()
         self._expected_finished_count = expected_finished_count
+        elastic_participant_count = expected_elastic_participant_count or 1
+        self._elastic_tp_completion_aggregator = (
+            _ElasticTPCompletionAggregator(elastic_participant_count)
+            if elastic_participant_count > 1
+            else None
+        )
 
     @classmethod
     def from_connector(cls, connector: "KVConnectorBase", world_size: int):
-        return cls(connector.get_finished_count() or world_size)
+        return cls(
+            connector.get_finished_count() or world_size,
+            expected_elastic_participant_count=world_size,
+        )
 
     def aggregate(
         self, outputs: list[ModelRunnerOutput | None], output_rank: int = 0
     ) -> ModelRunnerOutput | None:
+        elastic_aggregator = self._elastic_tp_completion_aggregator
+        if elastic_aggregator is not None and (
+            len(outputs) != elastic_aggregator.expected_participant_count
+        ):
+            raise RuntimeError(
+                "Elastic completion received an unexpected worker output count: "
+                f"expected={elastic_aggregator.expected_participant_count} "
+                f"actual={len(outputs)}"
+            )
         if not outputs[output_rank]:
             return None
 
@@ -82,11 +286,18 @@ class KVOutputAggregator:
         finished_recving = set[str]()
         aggregated_kv_connector_stats = None
         combined_kv_cache_events = None
-        elastic_backup_events = []
+        elastic_backup_events: list[
+            ElasticKVBackupCompletedEvent | ElasticKVCPUBackingInvalidatedEvent
+        ] = []
         elastic_transition_completed_events = []
+        elastic_restore_completed_events = []
         elastic_restore_debug_snapshot = None
         invalid_block_ids = set[int]()
-        for model_runner_output in outputs:
+        seen_invalidation_hashes = set[bytes]()
+        # MultiprocExecutor collects one response per response_mq in worker
+        # order. The count check above makes that stable list position the
+        # participant identity without adding rank fields to every event.
+        for participant_idx, model_runner_output in enumerate(outputs):
             assert model_runner_output is not None
             kv_output = model_runner_output.kv_connector_output
             if not kv_output:
@@ -139,10 +350,31 @@ class KVOutputAggregator:
                 combined_kv_cache_events.add_events(worker_kv_cache_events)
                 combined_kv_cache_events.increment_workers(1)
 
-            elastic_backup_events.extend(kv_output.elastic_backup_events)
+            for event in kv_output.elastic_backup_events:
+                if isinstance(event, ElasticKVCPUBackingInvalidatedEvent):
+                    if event.offloaded_block_hash not in seen_invalidation_hashes:
+                        seen_invalidation_hashes.add(event.offloaded_block_hash)
+                        elastic_backup_events.append(event)
+                elif elastic_aggregator is None:
+                    elastic_backup_events.append(event)
+                elif backup_event := elastic_aggregator.add_backup_completion(
+                    participant_idx, event
+                ):
+                    elastic_backup_events.append(backup_event)
             elastic_transition_completed_events.extend(
                 kv_output.elastic_transition_completed_events
             )
+            if elastic_aggregator is None:
+                elastic_restore_completed_events.extend(
+                    kv_output.elastic_restore_completed_events
+                )
+            else:
+                for event in kv_output.elastic_restore_completed_events:
+                    restore_event = elastic_aggregator.add_restore_completion(
+                        participant_idx, event
+                    )
+                    if restore_event is not None:
+                        elastic_restore_completed_events.append(restore_event)
             if kv_output.elastic_restore_debug_snapshot:
                 elastic_restore_debug_snapshot = (
                     self._aggregate_restore_debug_snapshots(
@@ -163,6 +395,7 @@ class KVOutputAggregator:
             kv_cache_events=combined_kv_cache_events or None,
             elastic_backup_events=elastic_backup_events,
             elastic_transition_completed_events=elastic_transition_completed_events,
+            elastic_restore_completed_events=elastic_restore_completed_events,
             elastic_restore_debug_snapshot=elastic_restore_debug_snapshot,
             invalid_block_ids=invalid_block_ids,
             expected_finished_count=self._expected_finished_count,

@@ -17,6 +17,7 @@ class ElasticKVRestoreTarget:
     pair_cpu_block_sub_index2: int
     target_gpu_block_id1: int
     target_gpu_block_id2: int
+    operation_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -27,6 +28,7 @@ class ElasticKVRestoreCompletedEvent:
     target_gpu_block_id2: int
     success: bool
     error_message: str | None = None
+    operation_id: int | None = None
 
 
 @dataclass(frozen=True)

@@ -182,6 +182,7 @@ def _install_kv_cache_manager_stubs():
         logical_content_hash: bytes | None = None
         offloaded_block_hash: bytes | None = None
         source: str = "backup"
+        operation_id: int | None = None
 
     @dataclasses.dataclass
     class ElasticKVCPUBackingInvalidatedEvent:
@@ -196,6 +197,7 @@ def _install_kv_cache_manager_stubs():
         cpu_block_sub_index: int
         logical_content_hash: bytes
         offloaded_block_hash: bytes
+        operation_id: int | None = None
 
     cpu_backing_mod.ElasticKVBackupCompletedEvent = ElasticKVBackupCompletedEvent
     cpu_backing_mod.ElasticKVCPUBackingInvalidatedEvent = (
@@ -736,6 +738,7 @@ def test_manager_restore_cow_from_base_pair():
             native_block_id=11,
             cpu_block_id=300,
             cpu_block_sub_index=0,
+            offloaded_block_hash=b"restore-store-0",
         )
         == "applied"
     )
@@ -746,6 +749,7 @@ def test_manager_restore_cow_from_base_pair():
             native_block_id=12,
             cpu_block_id=301,
             cpu_block_sub_index=1,
+            offloaded_block_hash=b"restore-store-1",
         )
         == "applied"
     )
@@ -821,6 +825,8 @@ def test_manager_restore_cow_from_base_pair():
     assert restore_intent is not None
     assert restore_intent.pair_cpu_block_sub_index1 == 0
     assert restore_intent.pair_cpu_block_sub_index2 == 1
+    assert restore_intent.pair_cpu_store_hash1 == b"restore-store-0"
+    assert restore_intent.pair_cpu_store_hash2 == b"restore-store-1"
     assert pair.restore_target_gpu_block_id1 == restore_intent.target_gpu_block_id1
     assert pair.restore_target_gpu_block_id2 == restore_intent.target_gpu_block_id2
     assert pair.representation == state_mod.ElasticBlockRepresentation.BASE
@@ -854,7 +860,9 @@ def test_manager_restore_cow_from_base_pair():
     pair.pair_gpu_block_id1 = request_blocks[0].block_id
     pair.pair_gpu_block_id2 = None
     table._refresh_request_entry("req-restore")
-    failed_restore_intent = manager.build_restore_intent("req-restore", pair.pair_id)
+    failed_restore_intent = manager.build_restore_intent(
+        "req-restore", pair.pair_id, operation_id=100
+    )
     assert failed_restore_intent is not None
     manager.apply_elastic_restore_events(
         [
@@ -864,6 +872,7 @@ def test_manager_restore_cow_from_base_pair():
                 success=False,
                 target_gpu_block_id1=failed_restore_intent.target_gpu_block_id1,
                 target_gpu_block_id2=failed_restore_intent.target_gpu_block_id2,
+                operation_id=100,
             )
         ]
     )
@@ -872,6 +881,31 @@ def test_manager_restore_cow_from_base_pair():
     assert manager.restore_failed_pairs == 1
     assert pair.restore_target_gpu_block_id1 is None
     assert pair.restore_target_gpu_block_id2 is None
+
+    retry_intent = manager.build_restore_intent(
+        "req-restore", pair.pair_id, operation_id=101
+    )
+    assert retry_intent is not None
+    retry_key = ("req-restore", pair.pair_id)
+    retry_pending = manager._pending_restore_targets[retry_key]
+    freed_before_stale_event = list(manager.block_pool.freed_block_ids)
+    manager.apply_elastic_restore_events(
+        [
+            restore_mod.ElasticKVRestoreCompletedEvent(
+                request_id="req-restore",
+                pair_id=pair.pair_id,
+                success=True,
+                target_gpu_block_id1=failed_restore_intent.target_gpu_block_id1,
+                target_gpu_block_id2=failed_restore_intent.target_gpu_block_id2,
+                operation_id=100,
+            )
+        ]
+    )
+    assert manager._pending_restore_targets[retry_key] == retry_pending
+    assert manager.block_pool.freed_block_ids == freed_before_stale_event
+    assert pair.representation == state_mod.ElasticBlockRepresentation.BASE
+    assert pair.restore_target_gpu_block_id1 == retry_intent.target_gpu_block_id1
+    assert pair.restore_target_gpu_block_id2 == retry_intent.target_gpu_block_id2
 
 
 def test_manager_restore_invalid_event_frees_target_blocks():
@@ -891,6 +925,7 @@ def test_manager_restore_invalid_event_frees_target_blocks():
         native_block_id=41,
         cpu_block_id=500,
         cpu_block_sub_index=0,
+        offloaded_block_hash=b"invalid-restore-store-0",
     )
     table.mark_cpu_full_backup_completed(
         request_id="req-invalid-restore",
@@ -898,6 +933,7 @@ def test_manager_restore_invalid_event_frees_target_blocks():
         native_block_id=42,
         cpu_block_id=501,
         cpu_block_sub_index=1,
+        offloaded_block_hash=b"invalid-restore-store-1",
     )
     pair = table.get_pair_by_request_pair_id_in_req("req-invalid-restore", 0)
     assert pair is not None
@@ -1045,6 +1081,7 @@ def test_scheduler_opportunistic_restore_respects_free_budget_cap_and_inflight()
             request_id: str,
             pair_id: int,
             *,
+            operation_id: int | None = None,
             refresh_request_entry: bool = True,
         ):
             assert refresh_request_entry is False
@@ -1063,6 +1100,7 @@ def test_scheduler_opportunistic_restore_respects_free_budget_cap_and_inflight()
                 pair_cpu_block_sub_index2=1,
                 target_gpu_block_id1=self._next_target,
                 target_gpu_block_id2=self._next_target + 1,
+                operation_id=operation_id,
             )
             self._next_target += 2
             return intent
@@ -1077,6 +1115,7 @@ def test_scheduler_opportunistic_restore_respects_free_budget_cap_and_inflight()
     }
     scheduler.kv_cache_manager = FakeManager()
     scheduler.max_restore_pairs_per_step = 8
+    scheduler._elastic_restore_operation_counter = iter(range(100, 108))
 
     restore_tasks: list[object] = []
     scheduler._emit_restore_intents(
@@ -1088,6 +1127,7 @@ def test_scheduler_opportunistic_restore_respects_free_budget_cap_and_inflight()
     )
 
     assert len(restore_tasks) == 8
+    assert [intent.operation_id for intent in restore_tasks] == list(range(100, 108))
     assert scheduler.kv_cache_manager.restore_pairs_visited == 8
     assert scheduler.kv_cache_manager.restore_candidate_requests_visited == 1
     assert scheduler.kv_cache_manager.restore_early_stop_budget_hit == 1
@@ -1170,6 +1210,7 @@ def test_scheduler_opportunistic_restore_skips_when_free_blocks_too_low():
             request_id: str,
             pair_id: int,
             *,
+            operation_id: int | None = None,
             refresh_request_entry: bool = True,
         ):
             raise AssertionError("should not build restore intents without 2 free blocks")
@@ -1256,6 +1297,7 @@ def test_scheduler_opportunistic_restore_skips_when_cap_disabled():
             request_id: str,
             pair_id: int,
             *,
+            operation_id: int | None = None,
             refresh_request_entry: bool = True,
         ):
             raise AssertionError("should not build restore intents when cap is zero")
@@ -1331,6 +1373,7 @@ def test_scheduler_opportunistic_restore_falls_back_to_bounded_pair_scan_without
             request_id: str,
             pair_id: int,
             *,
+            operation_id: int | None = None,
             refresh_request_entry: bool = True,
         ):
             assert refresh_request_entry is False
@@ -1349,6 +1392,7 @@ def test_scheduler_opportunistic_restore_falls_back_to_bounded_pair_scan_without
                 pair_cpu_block_sub_index2=1,
                 target_gpu_block_id1=self._next_target,
                 target_gpu_block_id2=self._next_target + 1,
+                operation_id=operation_id,
             )
             self._next_target += 2
             return intent

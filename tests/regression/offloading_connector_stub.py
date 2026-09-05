@@ -131,6 +131,7 @@ def _install_offloading_connector_stubs():
     sys.modules["vllm.v1.core.kv_cache_utils"] = kv_cache_utils_mod
 
     sched_output_mod = types.ModuleType("vllm.v1.core.sched.output")
+    sched_output_mod.ElasticKVRestoreTaskIntent = object
     sched_output_mod.SchedulerOutput = object
     sys.modules["vllm.v1.core.sched.output"] = sched_output_mod
 
@@ -165,6 +166,7 @@ def _install_offloading_connector_stubs():
         logical_content_hash: str | None = None
         offloaded_block_hash: str | None = None
         source: str = "backup"
+        operation_id: int | None = None
 
     @dataclasses.dataclass
     class ElasticKVBackupTarget:
@@ -175,6 +177,7 @@ def _install_offloading_connector_stubs():
         cpu_block_sub_index: int
         logical_content_hash: str | None = None
         offloaded_block_hash: str | None = None
+        operation_id: int | None = None
 
     @dataclasses.dataclass
     class ElasticKVReloadTarget:
@@ -185,6 +188,7 @@ def _install_offloading_connector_stubs():
         cpu_block_sub_index: int
         logical_content_hash: str
         offloaded_block_hash: str
+        operation_id: int | None = None
 
     @dataclasses.dataclass
     class ElasticKVCPUBackingInvalidatedEvent:
@@ -209,6 +213,7 @@ def _install_offloading_connector_stubs():
         target_gpu_block_id2: int
         success: bool
         error_message: str | None = None
+        operation_id: int | None = None
 
     @dataclasses.dataclass
     class ElasticKVRestoreTarget:
@@ -221,6 +226,7 @@ def _install_offloading_connector_stubs():
         pair_cpu_block_sub_index2: int
         target_gpu_block_id1: int
         target_gpu_block_id2: int
+        operation_id: int | None = None
 
     restore_mod.ElasticKVRestoreCompletedEvent = ElasticKVRestoreCompletedEvent
     restore_mod.ElasticKVRestoreTarget = ElasticKVRestoreTarget
@@ -325,13 +331,19 @@ class _FakeManager:
         return ()
 
 
-def _make_spec(manager, *, gpu_block_size: int = 1, offloaded_block_size: int = 1):
+def _make_spec(
+    manager,
+    *,
+    gpu_block_size: int = 1,
+    offloaded_block_size: int = 1,
+    world_size: int = 1,
+):
     return SimpleNamespace(
         gpu_block_size=gpu_block_size,
         offloaded_block_size=offloaded_block_size,
         get_manager=lambda: manager,
         vllm_config=SimpleNamespace(
-            parallel_config=SimpleNamespace(world_size=1),
+            parallel_config=SimpleNamespace(world_size=world_size),
             cache_config=SimpleNamespace(enable_prefix_caching=False),
         ),
     )
@@ -374,7 +386,276 @@ def test_get_reqs_to_store_touches_only_new_block_hashes():
     assert reqs_to_store["req-1"][0].block_ids == [103]
     assert reqs_to_store["req-1"][1].block_ids == [700]
     assert [target.native_block_id for target in backup_targets["req-1"]] == [103]
+    assert backup_targets["req-1"][0].operation_id is None
     assert invalidations == []
+
+
+def test_distributed_backup_and_reload_operations_use_scheduler_ids():
+    module = _install_offloading_connector_stubs()
+    prepare_store_output_cls = sys.modules[
+        "vllm.v1.kv_offload.abstract"
+    ].PrepareStoreOutput
+    manager = _FakeManager(
+        prepare_store_output_cls(
+            block_hashes_to_store=["h0"],
+            store_spec=module.CPULoadStoreSpec([700]),
+            block_hashes_evicted=[],
+        )
+    )
+    scheduler = module.OffloadingConnectorScheduler(
+        _make_spec(manager, world_size=4)
+    )
+    request = SimpleNamespace(
+        request_id="req-store",
+        num_computed_tokens=0,
+        block_hashes=["h0"],
+    )
+    scheduler._requests[request.request_id] = request
+    scheduler._request_block_ids[request.request_id] = []
+
+    _, backup_targets, _ = scheduler._get_reqs_to_store(
+        SimpleNamespace(
+            yield_req_data=[("req-store", [[100]], False)],
+            num_scheduled_tokens={"req-store": 1},
+        )
+    )
+    backup_target = backup_targets["req-store"][0]
+    assert backup_target.operation_id == 0
+
+    worker = module.OffloadingConnectorWorker(
+        _make_spec(manager=None, world_size=4)
+    )
+    worker._complete_elastic_backup_job(
+        module.OffloadingJob(
+            req_id="req-store",
+            store=True,
+            elastic_backup_targets=(backup_target,),
+        )
+    )
+    assert worker.get_elastic_backup_events()[0].operation_id == 0
+
+    class _LoadManager(_FakeManager):
+        def prepare_load(self, block_hashes):
+            return module.CPULoadStoreSpec([701])
+
+    reload_scheduler = module.OffloadingConnectorScheduler(
+        _make_spec(
+            _LoadManager(None),
+            gpu_block_size=1,
+            offloaded_block_size=2,
+            world_size=4,
+        )
+    )
+    reload_targets = reload_scheduler.update_state_after_alloc(
+        SimpleNamespace(
+            request_id="req-reload",
+            num_tokens=2,
+            num_computed_tokens=0,
+            block_hashes=["l0", "l1"],
+        ),
+        SimpleNamespace(
+            get_block_ids=lambda: ([501, 502],),
+            blocks=(
+                [SimpleNamespace(block_hash=None), SimpleNamespace(block_hash=None)],
+            ),
+        ),
+        num_external_tokens=2,
+    )
+    assert [target.operation_id for target in reload_targets] == [0, 1]
+
+
+class _RestoreLifetimeManager(_FakeManager):
+    def __init__(self):
+        super().__init__(None)
+        self.cpu_ids_by_hash = {"store-hash": 700}
+        self.prepare_load_calls: list[tuple[str, ...]] = []
+        self.complete_load_calls: list[tuple[str, ...]] = []
+        self.lifetime_calls: list[tuple[str, tuple[str, ...]]] = []
+
+    def complete_store(self, block_hashes, success: bool = True):
+        block_hashes = tuple(block_hashes)
+        self.lifetime_calls.append(("complete_store", block_hashes))
+        super().complete_store(block_hashes, success)
+
+    def prepare_load(self, block_hashes):
+        block_hashes = tuple(block_hashes)
+        self.prepare_load_calls.append(block_hashes)
+        self.lifetime_calls.append(("prepare_load", block_hashes))
+        mediums = sys.modules["vllm.v1.kv_offload.mediums"]
+        return mediums.CPULoadStoreSpec(
+            [self.cpu_ids_by_hash[block_hash] for block_hash in block_hashes]
+        )
+
+    def complete_load(self, block_hashes):
+        block_hashes = tuple(block_hashes)
+        self.complete_load_calls.append(block_hashes)
+        self.lifetime_calls.append(("complete_load", block_hashes))
+
+
+def _restore_task(operation_id: int | None):
+    return SimpleNamespace(
+        request_id="req-restore",
+        pair_id=7,
+        pair_id_in_req=3,
+        pair_cpu_block_id1=700,
+        pair_cpu_block_sub_index1=0,
+        pair_cpu_block_id2=700,
+        pair_cpu_block_sub_index2=1,
+        pair_cpu_store_hash1="store-hash",
+        pair_cpu_store_hash2="store-hash",
+        target_gpu_block_id1=101,
+        target_gpu_block_id2=102,
+        operation_id=operation_id,
+    )
+
+
+def _build_restore_metadata(scheduler, task):
+    return scheduler.build_connector_meta(
+        SimpleNamespace(
+            yield_req_data=[],
+            num_scheduled_tokens={},
+            elastic_restore_tasks=[task],
+            preempted_req_ids=set(),
+        )
+    )
+
+
+def _connector_output(*, restore_events=None):
+    return SimpleNamespace(
+        finished_sending=None,
+        finished_recving=None,
+        elastic_restore_completed_events=restore_events or [],
+    )
+
+
+def test_restore_source_lifetime_is_pinned_until_exact_terminal_operation():
+    module = _install_offloading_connector_stubs()
+    manager = _RestoreLifetimeManager()
+    scheduler = module.OffloadingConnectorScheduler(
+        _make_spec(manager, world_size=4)
+    )
+    scheduler._reqs_being_stored["req-restore"].add("store-hash")
+
+    metadata = _build_restore_metadata(scheduler, _restore_task(100))
+    key100 = ("req-restore", 7, 100)
+    assert metadata.elastic_restore_tasks[0].operation_id == 100
+    assert manager.completed_store_calls == [({"store-hash"}, True)]
+    assert manager.prepare_load_calls == [("store-hash",)]
+    assert manager.lifetime_calls[:2] == [
+        ("complete_store", ("store-hash",)),
+        ("prepare_load", ("store-hash",)),
+    ]
+    # Retain the empty request entry so native request-level finished_sending
+    # still owns its existing delayed-free handshake.
+    assert "req-restore" in scheduler._reqs_being_stored
+    assert scheduler._reqs_being_stored["req-restore"] == set()
+    assert scheduler._elastic_restore_load_hashes[key100] == ("store-hash",)
+    assert manager.complete_load_calls == []
+
+    # No logical event (including the TP quorum waiting interval) leaves the
+    # source pinned. A stale operation cannot release it either.
+    scheduler.update_connector_output(_connector_output())
+    scheduler.update_connector_output(
+        _connector_output(
+            restore_events=[
+                module.ElasticKVRestoreCompletedEvent(
+                    request_id="req-restore",
+                    pair_id=7,
+                    target_gpu_block_id1=91,
+                    target_gpu_block_id2=92,
+                    success=False,
+                    operation_id=99,
+                )
+            ]
+        )
+    )
+    assert scheduler._elastic_restore_load_hashes[key100] == ("store-hash",)
+    assert manager.complete_load_calls == []
+
+    success = module.ElasticKVRestoreCompletedEvent(
+        request_id="req-restore",
+        pair_id=7,
+        target_gpu_block_id1=101,
+        target_gpu_block_id2=102,
+        success=True,
+        operation_id=100,
+    )
+    scheduler.update_connector_output(
+        _connector_output(restore_events=[success])
+    )
+    assert key100 not in scheduler._elastic_restore_load_hashes
+    assert manager.complete_load_calls == [("store-hash",)]
+
+    # A duplicate terminal event is idempotent at the ownership layer.
+    scheduler.update_connector_output(
+        _connector_output(restore_events=[success])
+    )
+    assert manager.complete_load_calls == [("store-hash",)]
+
+    _build_restore_metadata(scheduler, _restore_task(101))
+    key101 = ("req-restore", 7, 101)
+    failure = module.ElasticKVRestoreCompletedEvent(
+        request_id="req-restore",
+        pair_id=7,
+        target_gpu_block_id1=101,
+        target_gpu_block_id2=102,
+        success=False,
+        error_message="rank failed",
+        operation_id=101,
+    )
+    scheduler.update_connector_output(
+        _connector_output(restore_events=[failure])
+    )
+    assert key101 not in scheduler._elastic_restore_load_hashes
+    assert manager.complete_load_calls == [
+        ("store-hash",),
+        ("store-hash",),
+    ]
+
+    # Retry has a distinct pin. A late completion from operation 101 cannot
+    # release operation 102's source ownership.
+    _build_restore_metadata(scheduler, _restore_task(102))
+    key102 = ("req-restore", 7, 102)
+    scheduler.update_connector_output(
+        _connector_output(restore_events=[failure])
+    )
+    assert scheduler._elastic_restore_load_hashes[key102] == ("store-hash",)
+    assert len(manager.complete_load_calls) == 2
+    operation102 = dataclasses.replace(failure, operation_id=102)
+    scheduler.update_connector_output(
+        _connector_output(restore_events=[operation102])
+    )
+    assert scheduler._elastic_restore_load_hashes == {}
+    assert len(manager.complete_load_calls) == 3
+
+
+def test_tp1_restore_source_lifetime_uses_native_pin_without_quorum():
+    module = _install_offloading_connector_stubs()
+    manager = _RestoreLifetimeManager()
+    scheduler = module.OffloadingConnectorScheduler(_make_spec(manager))
+
+    metadata = _build_restore_metadata(scheduler, _restore_task(None))
+    assert metadata.elastic_restore_tasks[0].operation_id is None
+    assert scheduler._elastic_restore_load_hashes[
+        ("req-restore", 7, None)
+    ] == ("store-hash",)
+
+    scheduler.update_connector_output(
+        _connector_output(
+            restore_events=[
+                module.ElasticKVRestoreCompletedEvent(
+                    request_id="req-restore",
+                    pair_id=7,
+                    target_gpu_block_id1=101,
+                    target_gpu_block_id2=102,
+                    success=True,
+                    operation_id=None,
+                )
+            ]
+        )
+    )
+    assert scheduler._elastic_restore_load_hashes == {}
+    assert manager.complete_load_calls == [("store-hash",)]
 
 
 def test_get_reqs_to_store_still_touches_new_hashes_when_store_is_deduped():
@@ -462,6 +743,7 @@ def test_native_reload_carries_provenance_and_does_not_schedule_fresh_store():
         (0, 501, 700, "logical-0", "logical-1"),
         (1, 502, 700, "logical-1", "logical-1"),
     ]
+    assert all(target.operation_id is None for target in reload_targets)
 
     metadata = scheduler.build_connector_meta(
         SimpleNamespace(
@@ -850,6 +1132,7 @@ def test_restore_debug_counters_are_disabled_by_default(monkeypatch):
         pair_cpu_block_sub_index2=1,
         target_gpu_block_id1=100,
         target_gpu_block_id2=101,
+        operation_id=300,
     )
 
     worker.start_kv_transfers(
@@ -891,6 +1174,7 @@ def test_restore_debug_counters_track_submit_failures_when_enabled(monkeypatch):
         pair_cpu_block_sub_index2=1,
         target_gpu_block_id1=100,
         target_gpu_block_id2=101,
+        operation_id=300,
     )
 
     worker.start_kv_transfers(
@@ -910,6 +1194,7 @@ def test_restore_debug_counters_track_submit_failures_when_enabled(monkeypatch):
             target_gpu_block_id2=101,
             success=False,
             error_message="restore_transfer_submit_failed",
+            operation_id=300,
         )
     ]
     assert worker.get_transfer_debug_snapshot() == {

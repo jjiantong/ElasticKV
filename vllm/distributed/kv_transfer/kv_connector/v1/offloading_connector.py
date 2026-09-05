@@ -24,7 +24,7 @@ from vllm.logger import init_logger
 from vllm.v1.attention.backend import AttentionBackend, AttentionMetadata
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_utils import BlockHash
-from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.sched.output import ElasticKVRestoreTaskIntent, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.kv_offload.abstract import OffloadingManager
 from vllm.v1.kv_offload.elastic_cpu_backing import (
@@ -245,13 +245,25 @@ class OffloadingConnectorScheduler:
         # request ID -> set(block hashes being stored/load)
         self._reqs_being_stored = defaultdict[ReqId, set[BlockHash]](set)
         self._reqs_being_loaded = defaultdict[ReqId, set[BlockHash]](set)
+        self._elastic_restore_load_hashes: dict[
+            tuple[ReqId, int, int | None], tuple[BlockHash, ...]
+        ] = {}
         self._hotpath_timing_debug = (
             os.environ.get("ELASTICKV_HOTPATH_TIMING_DEBUG", "") == "1"
         )
         self._hotpath_timing_stats = {} if self._hotpath_timing_debug else None
-        self._elastic_backup_enabled = (
-            spec.vllm_config.parallel_config.world_size == 1
+        self._elastic_backup_enabled = True
+        self._elastic_distributed_completion = (
+            spec.vllm_config.parallel_config.world_size > 1
         )
+        self._next_elastic_operation_id = 0
+
+    def _new_elastic_operation_id(self) -> int | None:
+        if not self._elastic_distributed_completion:
+            return None
+        operation_id = self._next_elastic_operation_id
+        self._next_elastic_operation_id += 1
+        return operation_id
 
     def _record_hotpath_time(self, name: str, elapsed_sec: float) -> None:
         stats = getattr(self, "_hotpath_timing_stats", None)
@@ -464,6 +476,7 @@ class OffloadingConnectorScheduler:
                                 logical_block_id
                             ],
                             offloaded_block_hash=offloaded_hash,
+                            operation_id=self._new_elastic_operation_id(),
                         )
                     )
 
@@ -561,6 +574,7 @@ class OffloadingConnectorScheduler:
                                 gpu_block_idx + i
                             ],
                             offloaded_block_hash=blk_hash,
+                            operation_id=self._new_elastic_operation_id(),
                         )
                     )
             src_spec = GPULoadStoreSpec(src_block_ids)
@@ -585,10 +599,122 @@ class OffloadingConnectorScheduler:
             elastic_backing_invalidations,
         )
 
+    @staticmethod
+    def _elastic_restore_operation_key(
+        request_id: ReqId, pair_id: int, operation_id: int | None
+    ) -> tuple[ReqId, int, int | None]:
+        return request_id, pair_id, operation_id
+
+    def _prepare_elastic_restore_sources(
+        self, tasks: list[ElasticKVRestoreTaskIntent]
+    ) -> list[ElasticKVRestoreTarget]:
+        restore_targets: list[ElasticKVRestoreTarget] = []
+        prepared_keys: list[tuple[ReqId, int, int | None]] = []
+        try:
+            for task in tasks:
+                key = self._elastic_restore_operation_key(
+                    task.request_id, task.pair_id, task.operation_id
+                )
+                if key in self._elastic_restore_load_hashes:
+                    raise RuntimeError(
+                        "Duplicate Elastic restore operation submitted: "
+                        f"request_id={task.request_id} pair_id={task.pair_id} "
+                        f"operation_id={task.operation_id}"
+                    )
+
+                hash_and_cpu_ids = (
+                    (task.pair_cpu_store_hash1, task.pair_cpu_block_id1),
+                    (task.pair_cpu_store_hash2, task.pair_cpu_block_id2),
+                )
+                if any(store_hash is None for store_hash, _ in hash_and_cpu_ids):
+                    raise RuntimeError(
+                        "Elastic restore source is missing native CPU store hash: "
+                        f"request_id={task.request_id} pair_id={task.pair_id}"
+                    )
+
+                cpu_id_by_hash: dict[BlockHash, int] = {}
+                for store_hash, cpu_block_id in hash_and_cpu_ids:
+                    assert store_hash is not None
+                    prior_cpu_block_id = cpu_id_by_hash.setdefault(
+                        store_hash, cpu_block_id
+                    )
+                    if prior_cpu_block_id != cpu_block_id:
+                        raise RuntimeError(
+                            "Elastic restore source hash maps to multiple CPU "
+                            f"blocks: request_id={task.request_id} "
+                            f"pair_id={task.pair_id}"
+                        )
+                store_hashes = tuple(cpu_id_by_hash)
+
+                # A running request's completed Elastic D2H may still hold the
+                # native prepare_store reference. Make those pages loadable,
+                # then immediately acquire a native load reference. This leaves
+                # no allocator operation between publication and pinning.
+                pending_store_hashes = self._reqs_being_stored.get(task.request_id)
+                if pending_store_hashes:
+                    completed_store_hashes = [
+                        store_hash
+                        for store_hash in store_hashes
+                        if store_hash in pending_store_hashes
+                    ]
+                    if completed_store_hashes:
+                        self.manager.complete_store(completed_store_hashes)
+                        pending_store_hashes.difference_update(
+                            completed_store_hashes
+                        )
+
+                load_spec = self.manager.prepare_load(store_hashes)
+                try:
+                    if not isinstance(load_spec, CPULoadStoreSpec):
+                        raise TypeError(
+                            "Elastic restore source protection requires a CPU "
+                            "load spec"
+                        )
+                    expected_cpu_block_ids = [
+                        cpu_id_by_hash[store_hash] for store_hash in store_hashes
+                    ]
+                    actual_cpu_block_ids = [
+                        int(block_id) for block_id in load_spec.block_ids
+                    ]
+                    if actual_cpu_block_ids != expected_cpu_block_ids:
+                        raise RuntimeError(
+                            "Elastic restore source CPU blocks do not match "
+                            f"native ownership: request_id={task.request_id} "
+                            f"pair_id={task.pair_id}"
+                        )
+                except Exception:
+                    self.manager.complete_load(store_hashes)
+                    raise
+
+                self._elastic_restore_load_hashes[key] = store_hashes
+                prepared_keys.append(key)
+                restore_targets.append(
+                    ElasticKVRestoreTarget(
+                        request_id=task.request_id,
+                        pair_id=task.pair_id,
+                        pair_id_in_req=task.pair_id_in_req,
+                        pair_cpu_block_id1=task.pair_cpu_block_id1,
+                        pair_cpu_block_sub_index1=task.pair_cpu_block_sub_index1,
+                        pair_cpu_block_id2=task.pair_cpu_block_id2,
+                        pair_cpu_block_sub_index2=task.pair_cpu_block_sub_index2,
+                        target_gpu_block_id1=task.target_gpu_block_id1,
+                        target_gpu_block_id2=task.target_gpu_block_id2,
+                        operation_id=task.operation_id,
+                    )
+                )
+        except Exception:
+            for key in reversed(prepared_keys):
+                self.manager.complete_load(self._elastic_restore_load_hashes.pop(key))
+            raise
+        return restore_targets
+
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> KVConnectorMetadata:
         meta_t0 = time.perf_counter() if self._hotpath_timing_debug else None
+        elastic_restore_targets = self._prepare_elastic_restore_sources(
+            scheduler_output.elastic_restore_tasks
+        )
         (
             reqs_to_store,
             elastic_backup_targets,
@@ -598,20 +724,7 @@ class OffloadingConnectorScheduler:
             reqs_to_load=self._reqs_to_load,
             reqs_to_store=reqs_to_store,
             elastic_backup_targets=elastic_backup_targets,
-            elastic_restore_tasks=[
-                ElasticKVRestoreTarget(
-                    request_id=task.request_id,
-                    pair_id=task.pair_id,
-                    pair_id_in_req=task.pair_id_in_req,
-                    pair_cpu_block_id1=task.pair_cpu_block_id1,
-                    pair_cpu_block_sub_index1=task.pair_cpu_block_sub_index1,
-                    pair_cpu_block_id2=task.pair_cpu_block_id2,
-                    pair_cpu_block_sub_index2=task.pair_cpu_block_sub_index2,
-                    target_gpu_block_id1=task.target_gpu_block_id1,
-                    target_gpu_block_id2=task.target_gpu_block_id2,
-                )
-                for task in scheduler_output.elastic_restore_tasks
-            ],
+            elastic_restore_tasks=elastic_restore_targets,
             elastic_reload_targets=self._elastic_reload_targets,
             elastic_backing_invalidations=elastic_backing_invalidations,
         )
@@ -651,6 +764,14 @@ class OffloadingConnectorScheduler:
                 if self._blocks_being_loaded:
                     self._blocks_being_loaded.difference_update(block_hashes)
                 self.manager.complete_load(block_hashes)
+
+        for event in connector_output.elastic_restore_completed_events:
+            key = self._elastic_restore_operation_key(
+                event.request_id, event.pair_id, event.operation_id
+            )
+            store_hashes = self._elastic_restore_load_hashes.pop(key, None)
+            if store_hashes is not None:
+                self.manager.complete_load(store_hashes)
 
     def request_finished(
         self,
@@ -705,15 +826,7 @@ class OffloadingConnectorWorker:
         self.spec = spec
         self.worker = OffloadingWorker()
         self._backup_restore_debug_enabled = _backup_restore_debug_enabled_from_env()
-        self._elastic_backup_enabled = (
-            self.spec.vllm_config.parallel_config.world_size == 1
-        )
-        if not self._elastic_backup_enabled:
-            logger.warning(
-                "ElasticKV CPU FULL backup metadata is currently disabled when "
-                "world_size != 1. Current world_size=%d",
-                self.spec.vllm_config.parallel_config.world_size,
-            )
+        self._elastic_backup_enabled = True
 
         self._job_counter = 0
 
@@ -847,6 +960,7 @@ class OffloadingConnectorWorker:
                 target_gpu_block_id2=target.target_gpu_block_id2,
                 success=success,
                 error_message=error_message,
+                operation_id=target.operation_id,
             )
             for target in restore_targets
         )
@@ -981,6 +1095,7 @@ class OffloadingConnectorWorker:
                 cpu_block_sub_index=target.cpu_block_sub_index,
                 logical_content_hash=target.logical_content_hash,
                 offloaded_block_hash=target.offloaded_block_hash,
+                operation_id=target.operation_id,
             )
             for target in job.elastic_backup_targets
         )
@@ -998,6 +1113,7 @@ class OffloadingConnectorWorker:
                 logical_content_hash=target.logical_content_hash,
                 offloaded_block_hash=target.offloaded_block_hash,
                 source=ELASTIC_BACKING_SOURCE_RELOAD,
+                operation_id=target.operation_id,
             )
             for target in job.elastic_reload_targets
         )
