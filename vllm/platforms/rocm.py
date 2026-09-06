@@ -282,6 +282,10 @@ class RocmPlatform(Platform):
             logger.info("Using Triton Attention backend.")
             return AttentionBackendEnum.TRITON_ATTN.get_path()
 
+        if selected_backend == AttentionBackendEnum.ELASTIC_TRITON_ATTN:
+            logger.info("Using ElasticKV Triton Attention backend.")
+            return AttentionBackendEnum.ELASTIC_TRITON_ATTN.get_path()
+
         if selected_backend == AttentionBackendEnum.ROCM_ATTN:
             logger.info("Using Rocm Attention backend.")
             return AttentionBackendEnum.ROCM_ATTN.get_path()
