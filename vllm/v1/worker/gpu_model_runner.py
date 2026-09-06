@@ -186,6 +186,7 @@ from vllm.v1.worker.cp_utils import (
 from vllm.v1.worker.dp_utils import coordinate_batch_across_dp
 from vllm.v1.worker.ec_connector_model_runner_mixin import ECConnectorModelRunnerMixin
 from vllm.v1.worker.elastic_transition_engine import (
+    ElasticHotpathDemotionMetrics,
     ElasticTransitionEngine,
     ElasticTransitionRegistry,
     ElasticTransitionTaskType,
@@ -966,6 +967,49 @@ class GPUModelRunner(
             pair_gpu_block_id1=pair_gpu_block_id1,
             pair_gpu_block_id2=pair_gpu_block_id2,
             last_kv_use_event=last_kv_use_event,
+        )
+
+    def hotpath_prepare_native_full_pairs_to_base_sync(
+        self,
+        transaction_id: int,
+        pair_gpu_block_id1: list[int] | tuple[int, ...],
+        pair_gpu_block_id2: list[int] | tuple[int, ...],
+    ) -> ElasticHotpathDemotionMetrics:
+        # Registry lookup is rank-local preparation and therefore must happen
+        # before any rank is allowed to mutate KV. Also invalidate an abandoned
+        # prior transaction even if registry lookup itself fails.
+        self.elastic_transition_engine.discard_prepared_hotpath_demotion()
+        try:
+            transition_groups = self._get_elastic_transition_registry().hotpath_groups
+            last_kv_use_event = (
+                self._last_kv_use_event if self._last_kv_use_event_recorded else None
+            )
+        except Exception as exc:
+            logger.warning(
+                "[ElasticKV][HotpathDemotion] PREPARE runner state failed "
+                "without KV mutation: %s",
+                exc,
+            )
+            return ElasticHotpathDemotionMetrics(
+                demoted_pairs=0,
+                success=False,
+            )
+
+        return self.elastic_transition_engine.prepare_native_full_pairs_to_base_inplace_sync(
+            transaction_id=transaction_id,
+            transition_groups=transition_groups,
+            pair_gpu_block_id1=pair_gpu_block_id1,
+            pair_gpu_block_id2=pair_gpu_block_id2,
+            last_kv_use_event=last_kv_use_event,
+        )
+
+    def hotpath_execute_prepared_native_full_pairs_to_base_sync(
+        self, transaction_id: int
+    ) -> ElasticHotpathDemotionMetrics:
+        return (
+            self.elastic_transition_engine.execute_prepared_native_full_pairs_to_base_inplace_sync(
+                transaction_id
+            )
         )
 
     def reset_mm_cache(self) -> None:

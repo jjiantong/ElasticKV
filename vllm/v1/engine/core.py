@@ -52,6 +52,7 @@ from vllm.v1.engine import (
     UtilityOutput,
     UtilityResult,
 )
+from vllm.v1.engine.elastic_demotion import _ElasticTPDemotionOrchestrator
 from vllm.v1.engine.utils import (
     EngineHandshakeMetadata,
     EngineZmqAddresses,
@@ -109,8 +110,8 @@ class EngineCore:
         ):
             raise RuntimeError(
                 "ELASTIC_TRITON_ATTN with TP/PP world_size > 1 remains "
-                "unsupported until ElasticKV distributed demotion atomicity "
-                "is implemented"
+                "disabled until ElasticKV distributed demotion passes real "
+                "multi-GPU integration validation"
             )
 
         # Setup Model.
@@ -155,9 +156,17 @@ class EngineCore:
             log_stats=self.log_stats,
             block_size=scheduler_block_size,
         )
+        self._elastic_tp_demotion_orchestrator = (
+            _ElasticTPDemotionOrchestrator(vllm_config.parallel_config.world_size)
+            if vllm_config.parallel_config.world_size > 1
+            else None
+        )
         if hasattr(self.scheduler, "set_hotpath_native_full_demoter"):
+            hotpath_demoter = self._run_hotpath_native_full_demoter
+            if self._elastic_tp_demotion_orchestrator is not None:
+                hotpath_demoter = self._run_distributed_hotpath_native_full_demoter
             self.scheduler.set_hotpath_native_full_demoter(  # type: ignore[attr-defined]
-                self._run_hotpath_native_full_demoter
+                hotpath_demoter
             )
         self.use_spec_decode = vllm_config.speculative_config is not None
         if self.scheduler.connector is not None:  # type: ignore
@@ -242,6 +251,26 @@ class EngineCore:
             "hotpath_demote_native_full_pairs_to_base_sync",
             args=(pair_gpu_block_id1, pair_gpu_block_id2),
         )
+        return self._aggregate_hotpath_native_full_demotion_metrics(worker_metrics)
+
+    def _run_distributed_hotpath_native_full_demoter(
+        self,
+        pair_gpu_block_id1: list[int],
+        pair_gpu_block_id2: list[int],
+    ) -> dict[str, Any]:
+        orchestrator = self._elastic_tp_demotion_orchestrator
+        assert orchestrator is not None
+        worker_metrics = orchestrator.run(
+            self.model_executor.collective_rpc,
+            pair_gpu_block_id1,
+            pair_gpu_block_id2,
+        )
+        return self._aggregate_hotpath_native_full_demotion_metrics(worker_metrics)
+
+    @staticmethod
+    def _aggregate_hotpath_native_full_demotion_metrics(
+        worker_metrics: list[Any],
+    ) -> dict[str, Any]:
         hotpath_demotion_ids_prepare_time_ms = 0.0
         hotpath_demotion_layout_analyze_time_ms = 0.0
         hotpath_demotion_ids_cpu_build_time_ms = 0.0

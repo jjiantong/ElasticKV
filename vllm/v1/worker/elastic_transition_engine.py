@@ -14,6 +14,7 @@ from typing import TypeAlias
 
 import torch
 from vllm.utils.platform_utils import is_pin_memory_available
+
 try:
     from vllm.triton_utils import HAS_TRITON, tl, triton
 except ModuleNotFoundError:
@@ -139,6 +140,24 @@ class ElasticHotpathTransitionGroup:
     layer_stride_bytes: int
     component_stride_bytes: int
     component_elements: int
+
+
+@dataclass(frozen=True)
+class _PreparedHotpathDemotion:
+    transaction_id: int | None
+    transition_groups: tuple[ElasticHotpathTransitionGroup, ...]
+    launch_grids: tuple[tuple[int, int, int], ...]
+    ids_a_view: torch.Tensor
+    ids_b_view: torch.Tensor
+    num_pairs: int
+    stream: torch.cuda.Stream
+    completion_event: torch.cuda.Event
+    ids_prepare_time_ms: float
+    layout_analyze_time_ms: float
+    ids_cpu_build_time_ms: float
+    ids_gpu_alloc_time_ms: float
+    ids_h2d_copy_time_ms: float
+    wait_current_stream_time_ms: float
 
 
 @dataclass(frozen=True)
@@ -650,6 +669,7 @@ class ElasticTransitionEngine:
         self._hotpath_seen_block_ids: set[int] = set()
         self._hotpath_cpu_ids_pin_memory = is_pin_memory_available()
         self._hotpath_layout_warning_emitted = False
+        self._prepared_hotpath_demotion: _PreparedHotpathDemotion | None = None
 
         if self.device.type == "cuda" and torch.cuda.is_available():
             self._prepare_stream = torch.cuda.Stream(device=self.device)
@@ -665,6 +685,7 @@ class ElasticTransitionEngine:
             self._restore_stream = None
 
     def shutdown(self) -> None:
+        self._prepared_hotpath_demotion = None
         self._cpu_executor.shutdown(wait=False, cancel_futures=True)
 
     def has_restore_backlog(self) -> bool:
@@ -838,17 +859,20 @@ class ElasticTransitionEngine:
             block_bytes=block_bytes,
         )
 
-    def demote_native_full_pairs_to_base_inplace_sync(
+    def discard_prepared_hotpath_demotion(self) -> None:
+        self._prepared_hotpath_demotion = None
+
+    def _prepare_hotpath_demotion(
         self,
         *,
-        transition_groups: (
-            tuple[ElasticHotpathTransitionGroup, ...] | None
-        ) = None,
+        transaction_id: int | None,
+        transition_groups: (tuple[ElasticHotpathTransitionGroup, ...] | None) = None,
         block_tensors: list[torch.Tensor] | tuple[torch.Tensor, ...] | None = None,
         pair_gpu_block_id1: list[int] | tuple[int, ...],
         pair_gpu_block_id2: list[int] | tuple[int, ...],
         last_kv_use_event: torch.cuda.Event | None = None,
-    ) -> ElasticHotpathDemotionMetrics:
+        synchronize_id_staging: bool,
+    ) -> _PreparedHotpathDemotion | ElasticHotpathDemotionMetrics:
         if len(pair_gpu_block_id1) != len(pair_gpu_block_id2):
             raise ValueError("A/B block id lists must have the same length")
         num_pairs = len(pair_gpu_block_id1)
@@ -858,8 +882,6 @@ class ElasticTransitionEngine:
         ids_gpu_alloc_time_ms = 0.0
         ids_h2d_copy_time_ms = 0.0
         wait_current_stream_time_ms = 0.0
-        kernel_launch_and_sync_time_ms = 0.0
-        post_wait_time_ms = 0.0
         if num_pairs == 0:
             return ElasticHotpathDemotionMetrics(
                 demoted_pairs=0,
@@ -919,12 +941,16 @@ class ElasticTransitionEngine:
 
         assert transition_groups is not None
         max_block_id = transition_groups[0].num_blocks - 1
+        launch_grids: list[tuple[int, int, int]] = []
         for group in transition_groups:
             if group.byte_blocks.device != self.device:
                 raise ValueError(
                     "Hot-path transition registry device does not match engine"
                 )
             max_block_id = min(max_block_id, group.num_blocks - 1)
+            num_units = group.num_layers * group.num_components
+            num_tiles = triton.cdiv(group.component_elements, 1024)
+            launch_grids.append((num_pairs, num_units, num_tiles))
 
         if self._hotpath_timing_debug:
             ids_gpu_alloc_t0 = time.perf_counter()
@@ -976,8 +1002,6 @@ class ElasticTransitionEngine:
         stream = torch.cuda.current_stream(self.device)
         completion_event = torch.cuda.Event(enable_timing=False)
 
-        if self._hotpath_timing_debug:
-            kernel_launch_t0 = time.perf_counter()
         with torch.cuda.stream(stream):
             if self._hotpath_timing_debug:
                 ids_h2d_copy_t0 = time.perf_counter()
@@ -985,67 +1009,215 @@ class ElasticTransitionEngine:
             ids_b_buf[:num_pairs].copy_(ids_b_cpu_view)
             if self._hotpath_timing_debug:
                 ids_h2d_copy_time_ms = (time.perf_counter() - ids_h2d_copy_t0) * 1000.0
-                ids_prepare_time_ms = (time.perf_counter() - ids_prepare_t0) * 1000.0
-            for group in transition_groups:
-                num_units = group.num_layers * group.num_components
-                num_tiles = triton.cdiv(group.component_elements, 1024)
-                grid = (num_pairs, num_units, num_tiles)
-                _hotpath_pack_a_inplace_kernel[grid](
-                    group.byte_blocks,
-                    group.block_stride_bytes,
-                    group.layer_stride_bytes,
-                    group.component_stride_bytes,
-                    ids_a_view,
-                    ids_b_view,
-                    num_pairs,
-                    group.component_elements,
-                    num_components=group.num_components,
-                    tile_elements=1024,
-                    num_warps=8,
-                )
-            for group in transition_groups:
-                num_units = group.num_layers * group.num_components
-                num_tiles = triton.cdiv(group.component_elements, 1024)
-                grid = (num_pairs, num_units, num_tiles)
-                _hotpath_pack_b_to_a_kernel[grid](
-                    group.byte_blocks,
-                    group.block_stride_bytes,
-                    group.layer_stride_bytes,
-                    group.component_stride_bytes,
-                    ids_a_view,
-                    ids_b_view,
-                    num_pairs,
-                    group.component_elements,
-                    num_components=group.num_components,
-                    tile_elements=1024,
-                    num_warps=8,
-                )
-            completion_event.record(stream)
+            if synchronize_id_staging:
+                completion_event.record(stream)
 
-        try:
+        if synchronize_id_staging:
+            wait_t0 = time.perf_counter() if self._hotpath_timing_debug else None
             completion_event.synchronize()
-        except RuntimeError as exc:
-            raise RuntimeError(
-                "Hot-path native FULL -> BASE demotion CUDA failure after in-place "
-                "kernel launch; metadata rollback is unsafe"
-            ) from exc
+            if wait_t0 is not None:
+                wait_current_stream_time_ms = (time.perf_counter() - wait_t0) * 1000.0
+            # EXECUTE needs its own terminal event after the preparation event
+            # has been consumed above.
+            completion_event = torch.cuda.Event(enable_timing=False)
         if self._hotpath_timing_debug:
+            ids_prepare_time_ms = (time.perf_counter() - ids_prepare_t0) * 1000.0
+
+        return _PreparedHotpathDemotion(
+            transaction_id=transaction_id,
+            transition_groups=transition_groups,
+            launch_grids=tuple(launch_grids),
+            ids_a_view=ids_a_view,
+            ids_b_view=ids_b_view,
+            num_pairs=num_pairs,
+            stream=stream,
+            completion_event=completion_event,
+            ids_prepare_time_ms=ids_prepare_time_ms,
+            layout_analyze_time_ms=layout_analyze_time_ms,
+            ids_cpu_build_time_ms=ids_cpu_build_time_ms,
+            ids_gpu_alloc_time_ms=ids_gpu_alloc_time_ms,
+            ids_h2d_copy_time_ms=ids_h2d_copy_time_ms,
+            wait_current_stream_time_ms=wait_current_stream_time_ms,
+        )
+
+    def prepare_native_full_pairs_to_base_inplace_sync(
+        self,
+        *,
+        transaction_id: int,
+        transition_groups: tuple[ElasticHotpathTransitionGroup, ...],
+        pair_gpu_block_id1: list[int] | tuple[int, ...],
+        pair_gpu_block_id2: list[int] | tuple[int, ...],
+        last_kv_use_event: torch.cuda.Event | None = None,
+    ) -> ElasticHotpathDemotionMetrics:
+        # One bounded slot is sufficient because EngineCore serializes PREPARE
+        # and EXECUTE. A retry replaces any abandoned partial-quorum plan.
+        self._prepared_hotpath_demotion = None
+        try:
+            if transaction_id < 0:
+                raise ValueError("demotion transaction_id must be non-negative")
+            prepared = self._prepare_hotpath_demotion(
+                transaction_id=transaction_id,
+                transition_groups=transition_groups,
+                pair_gpu_block_id1=pair_gpu_block_id1,
+                pair_gpu_block_id2=pair_gpu_block_id2,
+                last_kv_use_event=last_kv_use_event,
+                synchronize_id_staging=True,
+            )
+        except Exception as exc:
+            logger.warning(
+                "[ElasticKV][HotpathDemotion] PREPARE failed without KV mutation: %s",
+                exc,
+            )
+            return self._make_hotpath_failure_metrics(
+                failure_reason=f"prepare_failed:{type(exc).__name__}"
+            )
+
+        if isinstance(prepared, ElasticHotpathDemotionMetrics):
+            if prepared.success:
+                return self._make_hotpath_failure_metrics(
+                    failure_reason="empty_prepare_batch"
+                )
+            return prepared
+
+        self._prepared_hotpath_demotion = prepared
+        return ElasticHotpathDemotionMetrics(
+            demoted_pairs=0,
+            success=True,
+            hotpath_demotion_ids_prepare_time_ms=prepared.ids_prepare_time_ms,
+            hotpath_demotion_layout_analyze_time_ms=(
+                prepared.layout_analyze_time_ms
+            ),
+            hotpath_demotion_ids_cpu_build_time_ms=(
+                prepared.ids_cpu_build_time_ms
+            ),
+            hotpath_demotion_ids_gpu_alloc_time_ms=(
+                prepared.ids_gpu_alloc_time_ms
+            ),
+            hotpath_demotion_ids_h2d_copy_time_ms=(
+                prepared.ids_h2d_copy_time_ms
+            ),
+            hotpath_demotion_wait_current_stream_time_ms=(
+                prepared.wait_current_stream_time_ms
+            ),
+        )
+
+    def _execute_prepared_hotpath_demotion(
+        self, prepared: _PreparedHotpathDemotion
+    ) -> ElasticHotpathDemotionMetrics:
+        kernel_launch_t0 = time.perf_counter() if self._hotpath_timing_debug else None
+        try:
+            with torch.cuda.stream(prepared.stream):
+                for group, grid in zip(
+                    prepared.transition_groups, prepared.launch_grids
+                ):
+                    _hotpath_pack_a_inplace_kernel[grid](
+                        group.byte_blocks,
+                        group.block_stride_bytes,
+                        group.layer_stride_bytes,
+                        group.component_stride_bytes,
+                        prepared.ids_a_view,
+                        prepared.ids_b_view,
+                        prepared.num_pairs,
+                        group.component_elements,
+                        num_components=group.num_components,
+                        tile_elements=1024,
+                        num_warps=8,
+                    )
+                for group, grid in zip(
+                    prepared.transition_groups, prepared.launch_grids
+                ):
+                    _hotpath_pack_b_to_a_kernel[grid](
+                        group.byte_blocks,
+                        group.block_stride_bytes,
+                        group.layer_stride_bytes,
+                        group.component_stride_bytes,
+                        prepared.ids_a_view,
+                        prepared.ids_b_view,
+                        prepared.num_pairs,
+                        group.component_elements,
+                        num_components=group.num_components,
+                        tile_elements=1024,
+                        num_warps=8,
+                    )
+                prepared.completion_event.record(prepared.stream)
+            prepared.completion_event.synchronize()
+        except Exception as exc:
+            raise RuntimeError(
+                "Hot-path native FULL -> BASE demotion EXECUTE failed after "
+                "destructive mutation became possible; replica must terminate"
+            ) from exc
+        if kernel_launch_t0 is not None:
             kernel_launch_and_sync_time_ms = (
                 time.perf_counter() - kernel_launch_t0
             ) * 1000.0
+        else:
+            kernel_launch_and_sync_time_ms = 0.0
 
         return ElasticHotpathDemotionMetrics(
-            demoted_pairs=num_pairs,
+            demoted_pairs=prepared.num_pairs,
             success=True,
-            hotpath_demotion_ids_prepare_time_ms=ids_prepare_time_ms,
-            hotpath_demotion_layout_analyze_time_ms=layout_analyze_time_ms,
-            hotpath_demotion_ids_cpu_build_time_ms=ids_cpu_build_time_ms,
-            hotpath_demotion_ids_gpu_alloc_time_ms=ids_gpu_alloc_time_ms,
-            hotpath_demotion_ids_h2d_copy_time_ms=ids_h2d_copy_time_ms,
-            hotpath_demotion_wait_current_stream_time_ms=wait_current_stream_time_ms,
+            hotpath_demotion_ids_prepare_time_ms=prepared.ids_prepare_time_ms,
+            hotpath_demotion_layout_analyze_time_ms=(
+                prepared.layout_analyze_time_ms
+            ),
+            hotpath_demotion_ids_cpu_build_time_ms=(
+                prepared.ids_cpu_build_time_ms
+            ),
+            hotpath_demotion_ids_gpu_alloc_time_ms=(
+                prepared.ids_gpu_alloc_time_ms
+            ),
+            hotpath_demotion_ids_h2d_copy_time_ms=(
+                prepared.ids_h2d_copy_time_ms
+            ),
+            hotpath_demotion_wait_current_stream_time_ms=(
+                prepared.wait_current_stream_time_ms
+            ),
             hotpath_demotion_kernel_launch_and_sync_time_ms=kernel_launch_and_sync_time_ms,
-            hotpath_demotion_post_wait_time_ms=post_wait_time_ms,
         )
+
+    def execute_prepared_native_full_pairs_to_base_inplace_sync(
+        self, transaction_id: int
+    ) -> ElasticHotpathDemotionMetrics:
+        prepared = self._prepared_hotpath_demotion
+        if prepared is None:
+            raise RuntimeError("No prepared hot-path demotion is available for EXECUTE")
+        if prepared.transaction_id != transaction_id:
+            raise RuntimeError(
+                "Hot-path demotion EXECUTE transaction mismatch: "
+                f"prepared={prepared.transaction_id} requested={transaction_id}"
+            )
+
+        # Consume before launch. Duplicate EXECUTE cannot repeat a destructive
+        # mutation, including when the first EXECUTE raises and terminates the
+        # replica as required.
+        self._prepared_hotpath_demotion = None
+        return self._execute_prepared_hotpath_demotion(prepared)
+
+    def demote_native_full_pairs_to_base_inplace_sync(
+        self,
+        *,
+        transition_groups: (
+            tuple[ElasticHotpathTransitionGroup, ...] | None
+        ) = None,
+        block_tensors: list[torch.Tensor] | tuple[torch.Tensor, ...] | None = None,
+        pair_gpu_block_id1: list[int] | tuple[int, ...],
+        pair_gpu_block_id2: list[int] | tuple[int, ...],
+        last_kv_use_event: torch.cuda.Event | None = None,
+    ) -> ElasticHotpathDemotionMetrics:
+        # TP1 retains one combined call and the original single terminal CUDA
+        # synchronization. It does not populate the distributed prepared slot.
+        prepared = self._prepare_hotpath_demotion(
+            transaction_id=None,
+            transition_groups=transition_groups,
+            block_tensors=block_tensors,
+            pair_gpu_block_id1=pair_gpu_block_id1,
+            pair_gpu_block_id2=pair_gpu_block_id2,
+            last_kv_use_event=last_kv_use_event,
+            synchronize_id_staging=False,
+        )
+        if isinstance(prepared, ElasticHotpathDemotionMetrics):
+            return prepared
+        return self._execute_prepared_hotpath_demotion(prepared)
 
     def _describe_tensor(self, name: str, tensor: torch.Tensor) -> str:
         return (
