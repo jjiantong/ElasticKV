@@ -262,8 +262,13 @@ class Executor(ABC):
 
     def init_kv_output_aggregator(self, connector: "KVConnectorBase") -> None:
         """Init KVOutputAggregator"""
+        # Native request completion retains its executor-wide count. Elastic
+        # block/pair completion is intentionally scoped to this DP replica's
+        # TP workers and must never use world_size_across_dp.
         self.kv_output_aggregator = KVOutputAggregator.from_connector(
-            connector, self.parallel_config.world_size
+            connector,
+            self.parallel_config.world_size,
+            elastic_participant_count=self.parallel_config.tensor_parallel_size,
         )
 
     @cached_property  # Avoid unnecessary RPC calls

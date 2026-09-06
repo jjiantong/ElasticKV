@@ -337,13 +337,21 @@ def _make_spec(
     gpu_block_size: int = 1,
     offloaded_block_size: int = 1,
     world_size: int = 1,
+    tensor_parallel_size: int | None = None,
 ):
     return SimpleNamespace(
         gpu_block_size=gpu_block_size,
         offloaded_block_size=offloaded_block_size,
         get_manager=lambda: manager,
         vllm_config=SimpleNamespace(
-            parallel_config=SimpleNamespace(world_size=world_size),
+            parallel_config=SimpleNamespace(
+                world_size=world_size,
+                tensor_parallel_size=(
+                    world_size
+                    if tensor_parallel_size is None
+                    else tensor_parallel_size
+                ),
+            ),
             cache_config=SimpleNamespace(enable_prefix_caching=False),
         ),
     )
@@ -462,6 +470,36 @@ def test_distributed_backup_and_reload_operations_use_scheduler_ids():
         num_external_tokens=2,
     )
     assert [target.operation_id for target in reload_targets] == [0, 1]
+
+
+def test_distributed_operation_ids_are_replica_local():
+    module = _install_offloading_connector_stubs()
+    manager_a = object()
+    manager_b = object()
+    replica_a = module.OffloadingConnectorScheduler(
+        _make_spec(manager=manager_a, world_size=4)
+    )
+    replica_b = module.OffloadingConnectorScheduler(
+        _make_spec(manager=manager_b, world_size=4)
+    )
+
+    assert replica_a.manager is manager_a
+    assert replica_b.manager is manager_b
+    assert replica_a.manager is not replica_b.manager
+    assert replica_a._new_elastic_operation_id() == 0
+    assert replica_b._new_elastic_operation_id() == 0
+    assert replica_a._new_elastic_operation_id() == 1
+    assert replica_b._new_elastic_operation_id() == 1
+
+
+def test_tp1_does_not_use_dp_expanded_count_for_distributed_operations():
+    module = _install_offloading_connector_stubs()
+    scheduler = module.OffloadingConnectorScheduler(
+        _make_spec(manager=object(), world_size=2, tensor_parallel_size=1)
+    )
+
+    assert scheduler._elastic_distributed_completion is False
+    assert scheduler._new_elastic_operation_id() is None
 
 
 class _RestoreLifetimeManager(_FakeManager):

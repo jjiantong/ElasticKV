@@ -203,8 +203,12 @@ class Scheduler(SchedulerInterface):
         self._hotpath_demotion_failed_steps = 0
         self.demotion_reserve_blocks = 0
         self.max_restore_pairs_per_step = RESTORE_MAX_PAIRS_PER_STEP
+        # This Scheduler is replica-local under ordinary dense internal DP.
+        # A distributed restore operation exists only when local TP has >1 rank.
         self._elastic_restore_operation_counter = (
-            itertools.count() if self.parallel_config.world_size > 1 else None
+            itertools.count()
+            if self.parallel_config.tensor_parallel_size > 1
+            else None
         )
         self._pending_elastic_block_table_remaps: list[
             ElasticKVBlockTableRemap

@@ -253,8 +253,10 @@ class OffloadingConnectorScheduler:
         )
         self._hotpath_timing_stats = {} if self._hotpath_timing_debug else None
         self._elastic_backup_enabled = True
+        # Dense internal DP owns one scheduler connector per replica. Only TP
+        # workers participate in a logical Elastic backup/reload operation.
         self._elastic_distributed_completion = (
-            spec.vllm_config.parallel_config.world_size > 1
+            spec.vllm_config.parallel_config.tensor_parallel_size > 1
         )
         self._next_elastic_operation_id = 0
 

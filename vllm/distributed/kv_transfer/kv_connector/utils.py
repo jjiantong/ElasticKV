@@ -245,10 +245,16 @@ class KVOutputAggregator:
         )
 
     @classmethod
-    def from_connector(cls, connector: "KVConnectorBase", world_size: int):
+    def from_connector(
+        cls,
+        connector: "KVConnectorBase",
+        world_size: int,
+        *,
+        elastic_participant_count: int,
+    ):
         return cls(
             connector.get_finished_count() or world_size,
-            expected_elastic_participant_count=world_size,
+            expected_elastic_participant_count=elastic_participant_count,
         )
 
     def aggregate(

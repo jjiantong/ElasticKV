@@ -7,6 +7,7 @@ import importlib.util
 import pathlib
 import sys
 import time
+import types
 
 import torch
 
@@ -241,6 +242,22 @@ def _hotpath_layout_analysis_tests(transition_mod) -> None:
 
 def main() -> None:
     repo_root = pathlib.Path(__file__).resolve().parents[2]
+    platform_utils = types.ModuleType("vllm.utils.platform_utils")
+    platform_utils.is_pin_memory_available = lambda: False
+    sys.modules["vllm.utils.platform_utils"] = platform_utils
+    triton_utils = types.ModuleType("vllm.triton_utils")
+    try:
+        import triton
+        import triton.language as tl
+    except ModuleNotFoundError:
+        triton_utils.HAS_TRITON = False
+        triton_utils.tl = None
+        triton_utils.triton = None
+    else:
+        triton_utils.HAS_TRITON = True
+        triton_utils.tl = tl
+        triton_utils.triton = triton
+    sys.modules["vllm.triton_utils"] = triton_utils
     block_mod = _load_module(
         "elastic_block_state_transition_stub",
         repo_root / "vllm/v1/core/elastic_block_state.py",

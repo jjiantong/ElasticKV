@@ -16,6 +16,7 @@ from typing import Any, TypeVar, cast
 import msgspec
 import zmq
 
+import vllm.envs as envs
 from vllm.config import ParallelConfig, VllmConfig
 from vllm.distributed import stateless_destroy_torch_distributed_process_group
 from vllm.envs import enable_envs_cache
@@ -52,7 +53,10 @@ from vllm.v1.engine import (
     UtilityOutput,
     UtilityResult,
 )
-from vllm.v1.engine.elastic_demotion import _ElasticTPDemotionOrchestrator
+from vllm.v1.engine.elastic_demotion import (
+    _ElasticTPDemotionOrchestrator,
+    _validate_elastic_topology,
+)
 from vllm.v1.engine.utils import (
     EngineHandshakeMetadata,
     EngineZmqAddresses,
@@ -103,15 +107,14 @@ class EngineCore:
         self.log_stats = log_stats
 
         attention_backend = vllm_config.attention_config.backend
+        elastic_tp_participant_count = 1
         if (
             attention_backend is not None
             and attention_backend.name == "ELASTIC_TRITON_ATTN"
-            and vllm_config.parallel_config.world_size > 1
         ):
-            raise RuntimeError(
-                "ELASTIC_TRITON_ATTN with TP/PP world_size > 1 remains "
-                "disabled until ElasticKV distributed demotion passes real "
-                "multi-GPU integration validation"
+            elastic_tp_participant_count = _validate_elastic_topology(
+                vllm_config,
+                use_v2_model_runner=envs.VLLM_USE_V2_MODEL_RUNNER,
             )
 
         # Setup Model.
@@ -157,8 +160,8 @@ class EngineCore:
             block_size=scheduler_block_size,
         )
         self._elastic_tp_demotion_orchestrator = (
-            _ElasticTPDemotionOrchestrator(vllm_config.parallel_config.world_size)
-            if vllm_config.parallel_config.world_size > 1
+            _ElasticTPDemotionOrchestrator(elastic_tp_participant_count)
+            if elastic_tp_participant_count > 1
             else None
         )
         if hasattr(self.scheduler, "set_hotpath_native_full_demoter"):

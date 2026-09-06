@@ -107,18 +107,16 @@ class _FakeCollective:
         raise AssertionError(f"unexpected RPC method: {method}")
 
 
+@pytest.mark.parametrize("participant_count", [2, 4])
 def test_tp_prepare_partial_failure_never_executes_and_retry_replaces_slots(
-    demotion_modules,
+    demotion_modules, participant_count
 ):
     transition, orchestration = demotion_modules
-    participants = [
-        _FakeParticipant(transition),
-        _FakeParticipant(transition),
-        _FakeParticipant(transition, prepare_success=False),
-        _FakeParticipant(transition),
-    ]
+    failing_participant = participant_count - 1
+    participants = [_FakeParticipant(transition) for _ in range(participant_count)]
+    participants[failing_participant].prepare_success = False
     collective = _FakeCollective(participants)
-    orchestrator = orchestration._ElasticTPDemotionOrchestrator(4)
+    orchestrator = orchestration._ElasticTPDemotionOrchestrator(participant_count)
 
     results = orchestrator.run(collective, [10, 12], [11, 13])
     assert not all(result.success for result in results)
@@ -127,15 +125,12 @@ def test_tp_prepare_partial_failure_never_executes_and_retry_replaces_slots(
     ]
     assert all(participant.mutation_count == 0 for participant in participants)
     assert [participant.prepared_transaction_id for participant in participants] == [
-        0,
-        0,
-        None,
-        0,
+        None if idx == failing_participant else 0 for idx in range(participant_count)
     ]
 
     # There is only one slot per worker: the retry replaces transaction 0
     # rather than accumulating abandoned prepared plans.
-    participants[2].prepare_success = True
+    participants[failing_participant].prepare_success = True
     retry_results = orchestrator.run(collective, [20, 22], [21, 23])
     assert all(result.success for result in retry_results)
     assert [method for method, _ in collective.calls[-2:]] == [
@@ -150,12 +145,15 @@ def test_tp_prepare_partial_failure_never_executes_and_retry_replaces_slots(
     )
 
 
-def test_tp_all_prepare_success_executes_exactly_once(demotion_modules):
+@pytest.mark.parametrize("participant_count", [2, 4])
+def test_tp_all_prepare_success_executes_exactly_once(
+    demotion_modules, participant_count
+):
     transition, orchestration = demotion_modules
-    participants = [_FakeParticipant(transition) for _ in range(4)]
+    participants = [_FakeParticipant(transition) for _ in range(participant_count)]
     collective = _FakeCollective(participants)
 
-    results = orchestration._ElasticTPDemotionOrchestrator(4).run(
+    results = orchestration._ElasticTPDemotionOrchestrator(participant_count).run(
         collective, [30, 32], [31, 33]
     )
 
@@ -167,14 +165,17 @@ def test_tp_all_prepare_success_executes_exactly_once(demotion_modules):
     assert all(participant.mutation_count == 1 for participant in participants)
 
 
-def test_execute_runtime_failure_propagates_as_fatal(demotion_modules):
+@pytest.mark.parametrize("participant_count", [2, 4])
+def test_execute_runtime_failure_propagates_as_fatal(
+    demotion_modules, participant_count
+):
     transition, orchestration = demotion_modules
-    participants = [_FakeParticipant(transition) for _ in range(4)]
+    participants = [_FakeParticipant(transition) for _ in range(participant_count)]
     participants[1].execute_failure = True
     collective = _FakeCollective(participants)
 
     with pytest.raises(RuntimeError, match="destructive kernel failure"):
-        orchestration._ElasticTPDemotionOrchestrator(4).run(
+        orchestration._ElasticTPDemotionOrchestrator(participant_count).run(
             collective, [40, 42], [41, 43]
         )
 
@@ -193,6 +194,20 @@ def test_execute_recoverable_result_is_rejected_as_fatal(demotion_modules):
         orchestration._ElasticTPDemotionOrchestrator(4).run(
             _FakeCollective(participants), [50, 52], [51, 53]
         )
+
+
+def test_demotion_transaction_namespaces_are_replica_local(demotion_modules):
+    transition, orchestration = demotion_modules
+    collective_a = _FakeCollective([_FakeParticipant(transition) for _ in range(2)])
+    collective_b = _FakeCollective([_FakeParticipant(transition) for _ in range(2)])
+    replica_a = orchestration._ElasticTPDemotionOrchestrator(2)
+    replica_b = orchestration._ElasticTPDemotionOrchestrator(2)
+
+    replica_a.run(collective_a, [10, 12], [11, 13])
+    replica_b.run(collective_b, [20, 22], [21, 23])
+
+    assert collective_a.calls[0][1][0] == 0
+    assert collective_b.calls[0][1][0] == 0
 
 
 def test_stale_and_duplicate_execute_cannot_mutate(demotion_modules):

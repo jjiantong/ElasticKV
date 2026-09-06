@@ -149,11 +149,17 @@ def _aggregate_step(
     return aggregator.aggregate(outputs)
 
 
-def test_backup_tp4_quorum_duplicate_stale_and_payload_invariant(monkeypatch):
+@pytest.mark.parametrize("participant_count", [2, 4])
+def test_backup_tp_quorum_duplicate_stale_and_payload_invariant(
+    monkeypatch, participant_count
+):
     utils, backing, _, kv_output_type, model_output_type = _load_completion_modules(
         monkeypatch
     )
-    aggregator = utils.KVOutputAggregator(4, expected_elastic_participant_count=4)
+    aggregator = utils.KVOutputAggregator(
+        participant_count,
+        expected_elastic_participant_count=participant_count,
+    )
 
     def event(operation_id: int, *, native_block_id: int = 11):
         return backing.ElasticKVBackupCompletedEvent(
@@ -169,44 +175,67 @@ def test_backup_tp4_quorum_duplicate_stale_and_payload_invariant(monkeypatch):
 
     output_types = (kv_output_type, model_output_type)
     assert not _aggregate_step(
-        aggregator, output_types, backup_events={0: [event(100)]}
+        aggregator,
+        output_types,
+        participant_count=participant_count,
+        backup_events={0: [event(100)]},
     ).kv_connector_output.elastic_backup_events
     # A duplicate from participant 0 must not count as participant 1.
     assert not _aggregate_step(
-        aggregator, output_types, backup_events={0: [event(100)]}
+        aggregator,
+        output_types,
+        participant_count=participant_count,
+        backup_events={0: [event(100)]},
     ).kv_connector_output.elastic_backup_events
-    for participant_idx in (1, 2):
+    for participant_idx in range(1, participant_count - 1):
         assert not _aggregate_step(
             aggregator,
             output_types,
+            participant_count=participant_count,
             backup_events={participant_idx: [event(100)]},
         ).kv_connector_output.elastic_backup_events
     completed = _aggregate_step(
-        aggregator, output_types, backup_events={3: [event(100)]}
+        aggregator,
+        output_types,
+        participant_count=participant_count,
+        backup_events={participant_count - 1: [event(100)]},
     ).kv_connector_output.elastic_backup_events
     assert completed == [event(100)]
 
     # A post-terminal duplicate is stale and cannot emit twice.
     assert not _aggregate_step(
-        aggregator, output_types, backup_events={2: [event(100)]}
+        aggregator,
+        output_types,
+        participant_count=participant_count,
+        backup_events={participant_count - 1: [event(100)]},
     ).kv_connector_output.elastic_backup_events
 
     assert not _aggregate_step(
-        aggregator, output_types, backup_events={0: [event(101)]}
+        aggregator,
+        output_types,
+        participant_count=participant_count,
+        backup_events={0: [event(101)]},
     ).kv_connector_output.elastic_backup_events
     with pytest.raises(RuntimeError, match="payload mismatch"):
         _aggregate_step(
             aggregator,
             output_types,
+            participant_count=participant_count,
             backup_events={1: [event(101, native_block_id=12)]},
         )
 
 
-def test_restore_tp4_waits_for_all_terminal_and_aggregates_failure(monkeypatch):
+@pytest.mark.parametrize("participant_count", [2, 4])
+def test_restore_tp_waits_for_all_terminal_and_aggregates_failure(
+    monkeypatch, participant_count
+):
     utils, _, restore, kv_output_type, model_output_type = _load_completion_modules(
         monkeypatch
     )
-    aggregator = utils.KVOutputAggregator(4, expected_elastic_participant_count=4)
+    aggregator = utils.KVOutputAggregator(
+        participant_count,
+        expected_elastic_participant_count=participant_count,
+    )
 
     def event(
         operation_id: int,
@@ -225,50 +254,64 @@ def test_restore_tp4_waits_for_all_terminal_and_aggregates_failure(monkeypatch):
         )
 
     output_types = (kv_output_type, model_output_type)
-    for participant_idx in (0, 1, 2):
+    for participant_idx in range(participant_count - 1):
         assert not _aggregate_step(
             aggregator,
             output_types,
+            participant_count=participant_count,
             restore_events={participant_idx: [event(199)]},
         ).kv_connector_output.elastic_restore_completed_events
     success = _aggregate_step(
         aggregator,
         output_types,
-        restore_events={3: [event(199)]},
+        participant_count=participant_count,
+        restore_events={participant_count - 1: [event(199)]},
     ).kv_connector_output.elastic_restore_completed_events
     assert success == [event(199)]
 
-    for participant_idx in (0, 1):
+    for participant_idx in range(participant_count - 2):
         assert not _aggregate_step(
             aggregator,
             output_types,
+            participant_count=participant_count,
             restore_events={participant_idx: [event(200)]},
         ).kv_connector_output.elastic_restore_completed_events
-    # Failure is terminal for rank 2, but target pages cannot be released while
-    # rank 3 may still be writing them.
+    failing_participant = participant_count - 2
+    # Failure is terminal for one rank, but target pages cannot be released
+    # while the final participant may still be writing them.
     assert not _aggregate_step(
         aggregator,
         output_types,
-        restore_events={2: [event(200, success=False, error_message="rank 2 failed")]},
+        participant_count=participant_count,
+        restore_events={
+            failing_participant: [
+                event(200, success=False, error_message="rank failed")
+            ]
+        },
     ).kv_connector_output.elastic_restore_completed_events
     completed = _aggregate_step(
         aggregator,
         output_types,
-        restore_events={3: [event(200)]},
+        participant_count=participant_count,
+        restore_events={participant_count - 1: [event(200)]},
     ).kv_connector_output.elastic_restore_completed_events
     assert len(completed) == 1
     assert completed[0].operation_id == 200
     assert completed[0].success is False
-    assert completed[0].error_message == "rank 2 failed"
+    assert completed[0].error_message == "rank failed"
 
 
+@pytest.mark.parametrize("participant_count", [2, 4])
 def test_restore_retry_ignores_terminal_generation_without_touching_new_one(
-    monkeypatch,
+    monkeypatch, participant_count
 ):
     utils, _, restore, kv_output_type, model_output_type = _load_completion_modules(
         monkeypatch
     )
-    aggregator = utils.KVOutputAggregator(4, expected_elastic_participant_count=4)
+    aggregator = utils.KVOutputAggregator(
+        participant_count,
+        expected_elastic_participant_count=participant_count,
+    )
 
     def event(operation_id: int):
         return restore.ElasticKVRestoreCompletedEvent(
@@ -281,10 +324,11 @@ def test_restore_retry_ignores_terminal_generation_without_touching_new_one(
         )
 
     output_types = (kv_output_type, model_output_type)
-    for participant_idx in range(4):
+    for participant_idx in range(participant_count):
         _aggregate_step(
             aggregator,
             output_types,
+            participant_count=participant_count,
             restore_events={participant_idx: [event(100)]},
         )
 
@@ -292,26 +336,30 @@ def test_restore_retry_ignores_terminal_generation_without_touching_new_one(
     _aggregate_step(
         aggregator,
         output_types,
+        participant_count=participant_count,
         restore_events={0: [event(101)]},
     )
     stale_output = _aggregate_step(
         aggregator,
         output_types,
+        participant_count=participant_count,
         restore_events={1: [event(100)]},
     )
     assert not stale_output.kv_connector_output.elastic_restore_completed_events
 
-    for participant_idx in (1, 2):
+    for participant_idx in range(1, participant_count - 1):
         output = _aggregate_step(
             aggregator,
             output_types,
+            participant_count=participant_count,
             restore_events={participant_idx: [event(101)]},
         )
         assert not output.kv_connector_output.elastic_restore_completed_events
     completed = _aggregate_step(
         aggregator,
         output_types,
-        restore_events={3: [event(101)]},
+        participant_count=participant_count,
+        restore_events={participant_count - 1: [event(101)]},
     ).kv_connector_output.elastic_restore_completed_events
     assert completed == [event(101)]
 
@@ -324,7 +372,11 @@ def test_tp1_aggregator_path_is_direct_and_requires_no_operation_id(monkeypatch)
         kv_output_type,
         model_output_type,
     ) = _load_completion_modules(monkeypatch)
-    aggregator = utils.KVOutputAggregator(1, expected_elastic_participant_count=1)
+    aggregator = utils.KVOutputAggregator.from_connector(
+        SimpleNamespace(get_finished_count=lambda: 0),
+        world_size=1,
+        elastic_participant_count=1,
+    )
     assert aggregator._elastic_tp_completion_aggregator is None
 
     backup = backing.ElasticKVBackupCompletedEvent(
@@ -352,14 +404,85 @@ def test_tp1_aggregator_path_is_direct_and_requires_no_operation_id(monkeypatch)
     assert output.kv_connector_output.elastic_restore_completed_events == [restored]
 
 
-def test_tp_completion_requires_complete_worker_output_list(monkeypatch):
+def test_native_world_and_elastic_tp_participant_counts_are_distinct(monkeypatch):
+    utils, _, _, _, _ = _load_completion_modules(monkeypatch)
+
+    connector = SimpleNamespace(get_finished_count=lambda: 0)
+    aggregator = utils.KVOutputAggregator.from_connector(
+        connector,
+        world_size=8,
+        elastic_participant_count=4,
+    )
+
+    assert aggregator._expected_finished_count == 8
+    assert aggregator._elastic_tp_completion_aggregator.expected_participant_count == 4
+
+
+@pytest.mark.parametrize("participant_count", [2, 4])
+def test_tp_completion_requires_complete_worker_output_list(
+    monkeypatch, participant_count
+):
     utils, _, _, kv_output_type, model_output_type = _load_completion_modules(
         monkeypatch
     )
-    aggregator = utils.KVOutputAggregator(4, expected_elastic_participant_count=4)
+    aggregator = utils.KVOutputAggregator(
+        participant_count,
+        expected_elastic_participant_count=participant_count,
+    )
     with pytest.raises(RuntimeError, match="unexpected worker output count"):
         _aggregate_step(
             aggregator,
             (kv_output_type, model_output_type),
-            participant_count=3,
+            participant_count=participant_count - 1,
         )
+
+
+@pytest.mark.parametrize("participant_count", [2, 4])
+def test_two_dp_replicas_have_independent_tp_quorums(monkeypatch, participant_count):
+    utils, backing, restore, _, _ = _load_completion_modules(monkeypatch)
+    replica_a = utils._ElasticTPCompletionAggregator(participant_count)
+    replica_b = utils._ElasticTPCompletionAggregator(participant_count)
+
+    def event(request_id: str):
+        return backing.ElasticKVBackupCompletedEvent(
+            request_id=request_id,
+            logical_block_id_in_req=0,
+            native_block_id=11,
+            cpu_block_id=101,
+            cpu_block_sub_index=0,
+            logical_content_hash=b"logical",
+            offloaded_block_hash=b"offloaded",
+            operation_id=10,
+        )
+
+    event_a = event("replica-a")
+    event_b = event("replica-b")
+    for participant_idx in range(participant_count - 1):
+        assert replica_a.add_backup_completion(participant_idx, event_a) is None
+        assert replica_b.add_backup_completion(participant_idx, event_b) is None
+
+    assert replica_a.add_backup_completion(participant_count - 1, event_a) == event_a
+    # A reaching quorum must not advance B, even though both replicas use the
+    # same replica-local operation ID.
+    assert replica_b.add_backup_completion(0, event_b) is None
+    assert replica_b.add_backup_completion(participant_count - 1, event_b) == event_b
+
+    restore_a = restore.ElasticKVRestoreCompletedEvent(
+        request_id="replica-a",
+        pair_id=7,
+        target_gpu_block_id1=201,
+        target_gpu_block_id2=202,
+        success=True,
+        operation_id=11,
+    )
+    restore_b = dataclasses.replace(restore_a, request_id="replica-b")
+    for participant_idx in range(participant_count - 1):
+        assert replica_a.add_restore_completion(participant_idx, restore_a) is None
+        assert replica_b.add_restore_completion(participant_idx, restore_b) is None
+    assert (
+        replica_a.add_restore_completion(participant_count - 1, restore_a) == restore_a
+    )
+    assert replica_b.add_restore_completion(0, restore_b) is None
+    assert (
+        replica_b.add_restore_completion(participant_count - 1, restore_b) == restore_b
+    )
