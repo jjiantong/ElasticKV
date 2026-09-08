@@ -129,9 +129,12 @@ class AsyncLLM(EngineClient):
         has_custom_loggers = bool(custom_stat_loggers)
         self.log_stats = log_stats or has_custom_loggers
         self._workload_telemetry_enabled = envs.ELASTICKV_WORKLOAD_TELEMETRY
+        # One entry per DP engine core (engine_index -> latest snapshot). DP replicas are
+        # independent serving replicas, so a single slot would silently report whichever
+        # engine answered last; aggregation is left to offline postprocessing.
         self._workload_telemetry_latest_snapshot: (
-            list[tuple[int, int, int, int, int] | None] | None
-        ) = [None] if self._workload_telemetry_enabled else None
+            dict[int, tuple[int, int, int, int, int]] | None
+        ) = {} if self._workload_telemetry_enabled else None
         if not log_stats and has_custom_loggers:
             logger.info(
                 "AsyncLLM created with log_stats=False, "
@@ -665,7 +668,9 @@ class AsyncLLM(EngineClient):
                         )
                         is not None
                     ):
-                        workload_telemetry_latest_snapshot[0] = workload_telemetry
+                        workload_telemetry_latest_snapshot[outputs.engine_index] = (
+                            workload_telemetry
+                        )
 
                     iteration_stats = (
                         IterationStats() if (log_stats and num_outputs) else None
@@ -893,27 +898,29 @@ class AsyncLLM(EngineClient):
 
     async def do_log_workload_telemetry(self) -> None:
         latest_snapshot = self._workload_telemetry_latest_snapshot
-        if latest_snapshot is None or (snapshot := latest_snapshot[0]) is None:
+        if not latest_snapshot:
             return
-        (
-            running_requests,
-            waiting_requests,
-            resident_base_pairs,
-            resident_full_pairs,
-            free_gpu_physical_blocks,
-        ) = snapshot
-        record = {
-            "sample_monotonic_ns": time.monotonic_ns(),
-            "running_requests": running_requests,
-            "waiting_requests": waiting_requests,
-            "resident_base_pairs": resident_base_pairs,
-            "resident_full_pairs": resident_full_pairs,
-            "free_gpu_physical_blocks": free_gpu_physical_blocks,
-        }
-        logger.info(
-            "ELASTICKV_WORKLOAD_TELEMETRY %s",
-            json.dumps(record, separators=(",", ":"), sort_keys=True),
-        )
+        for engine_index in sorted(latest_snapshot):
+            (
+                running_requests,
+                waiting_requests,
+                resident_base_pairs,
+                resident_full_pairs,
+                free_gpu_physical_blocks,
+            ) = latest_snapshot[engine_index]
+            record = {
+                "engine_index": engine_index,
+                "sample_monotonic_ns": time.monotonic_ns(),
+                "running_requests": running_requests,
+                "waiting_requests": waiting_requests,
+                "resident_base_pairs": resident_base_pairs,
+                "resident_full_pairs": resident_full_pairs,
+                "free_gpu_physical_blocks": free_gpu_physical_blocks,
+            }
+            logger.info(
+                "ELASTICKV_WORKLOAD_TELEMETRY %s",
+                json.dumps(record, separators=(",", ":"), sort_keys=True),
+            )
 
     async def check_health(self) -> None:
         logger.debug("Called check_health.")

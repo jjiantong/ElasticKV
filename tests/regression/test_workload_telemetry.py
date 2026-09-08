@@ -552,7 +552,7 @@ def test_engine_output_omits_disabled_snapshot_and_round_trips_enabled() -> None
 
 def test_lifecycle_record_has_only_raw_schema(monkeypatch) -> None:
     engine = object.__new__(AsyncLLM)
-    engine._workload_telemetry_latest_snapshot = [(2, 3, 5, 7, 11)]
+    engine._workload_telemetry_latest_snapshot = {0: (2, 3, 5, 7, 11)}
     logged: list[tuple[str, str]] = []
     monkeypatch.setattr(
         "vllm.v1.engine.async_llm.time.monotonic_ns", lambda: 123456
@@ -568,6 +568,7 @@ def test_lifecycle_record_has_only_raw_schema(monkeypatch) -> None:
     assert logged[0][0] == "ELASTICKV_WORKLOAD_TELEMETRY %s"
     record = json.loads(logged[0][1])
     assert record == {
+        "engine_index": 0,
         "sample_monotonic_ns": 123456,
         "running_requests": 2,
         "waiting_requests": 3,
@@ -576,6 +577,32 @@ def test_lifecycle_record_has_only_raw_schema(monkeypatch) -> None:
         "free_gpu_physical_blocks": 11,
     }
     assert not any("ratio" in field for field in record)
+
+
+def test_lifecycle_record_names_every_dp_engine(monkeypatch) -> None:
+    """DP replicas are independent: one record per engine, each naming its engine."""
+    engine = object.__new__(AsyncLLM)
+    engine._workload_telemetry_latest_snapshot = {
+        1: (13, 17, 19, 23, 29),
+        0: (2, 3, 5, 7, 11),
+    }
+    logged: list[str] = []
+    clock = iter([1000, 2000])
+    monkeypatch.setattr(
+        "vllm.v1.engine.async_llm.time.monotonic_ns", lambda: next(clock)
+    )
+    monkeypatch.setattr(
+        "vllm.v1.engine.async_llm.logger.info",
+        lambda prefix, payload: logged.append(payload),
+    )
+
+    asyncio.run(engine.do_log_workload_telemetry())
+
+    records = [json.loads(payload) for payload in logged]
+    assert [record["engine_index"] for record in records] == [0, 1]
+    assert [record["running_requests"] for record in records] == [2, 13]
+    assert [record["free_gpu_physical_blocks"] for record in records] == [11, 29]
+    assert [record["sample_monotonic_ns"] for record in records] == [1000, 2000]
 
 
 def test_lifecycle_record_off_does_no_clock_or_log(monkeypatch) -> None:
