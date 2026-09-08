@@ -185,6 +185,7 @@ class Scheduler(SchedulerInterface):
         self._run_summary_restore_pairs_submitted_sum = 0
         self._run_summary_restore_pairs_completed_sum = 0
         self._run_summary_restore_pairs_failed_sum = 0
+        self._run_summary_restore_pairs_missing_backing_sum = 0
         self._run_summary_exact_ready_steps = 0
         self._run_summary_base_ready_steps = 0
         self._run_summary_post_schedule_free_gpu_blocks_sum = 0
@@ -919,6 +920,7 @@ class Scheduler(SchedulerInterface):
         self._run_summary_restore_pairs_submitted_sum = 0
         self._run_summary_restore_pairs_completed_sum = 0
         self._run_summary_restore_pairs_failed_sum = 0
+        self._run_summary_restore_pairs_missing_backing_sum = 0
         self._run_summary_exact_ready_steps = 0
         self._run_summary_base_ready_steps = 0
         self._run_summary_post_schedule_free_gpu_blocks_sum = 0
@@ -973,6 +975,7 @@ class Scheduler(SchedulerInterface):
             "restore_pairs_submitted_sum=%d "
             "restore_pairs_completed_sum=%d "
             "restore_pairs_failed_sum=%d "
+            "restore_pairs_missing_backing_sum=%d "
             "exact_ready_steps=%d "
             "base_ready_steps=%d "
             "post_schedule_free_gpu_blocks_sum=%d "
@@ -993,6 +996,7 @@ class Scheduler(SchedulerInterface):
             self._run_summary_restore_pairs_submitted_sum,
             self._run_summary_restore_pairs_completed_sum,
             self._run_summary_restore_pairs_failed_sum,
+            self._run_summary_restore_pairs_missing_backing_sum,
             self._run_summary_exact_ready_steps,
             self._run_summary_base_ready_steps,
             self._run_summary_post_schedule_free_gpu_blocks_sum,
@@ -3312,6 +3316,9 @@ class Scheduler(SchedulerInterface):
                 self.kv_cache_manager.restore_success_pairs
             )
             restore_pairs_failed_before = self.kv_cache_manager.restore_failed_pairs
+            restore_pairs_missing_backing_before = (
+                self.kv_cache_manager.restore_missing_backing
+            )
             restore_pairs_dropped_invalid_before = (
                 self.kv_cache_manager.restore_events_dropped_invalid
             )
@@ -3345,6 +3352,11 @@ class Scheduler(SchedulerInterface):
                 0,
                 self.kv_cache_manager.restore_success_pairs
                 - restore_pairs_completed_before,
+            )
+            self._run_summary_restore_pairs_missing_backing_sum += max(
+                0,
+                self.kv_cache_manager.restore_missing_backing
+                - restore_pairs_missing_backing_before,
             )
             self._run_summary_restore_pairs_failed_sum += max(
                 0,

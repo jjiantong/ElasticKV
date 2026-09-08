@@ -523,6 +523,7 @@ def _init_run_summary_fields(scheduler) -> None:
     scheduler._run_summary_restore_pairs_submitted_sum = 0
     scheduler._run_summary_restore_pairs_completed_sum = 0
     scheduler._run_summary_restore_pairs_failed_sum = 0
+    scheduler._run_summary_restore_pairs_missing_backing_sum = 0
     scheduler._run_summary_exact_ready_steps = 0
     scheduler._run_summary_base_ready_steps = 0
     scheduler._run_summary_post_schedule_free_gpu_blocks_sum = 0
@@ -2495,6 +2496,7 @@ def test_closed_loop_debug_summary_string_and_env(monkeypatch):
         "restore_pairs_submitted_sum=0 "
         "restore_pairs_completed_sum=0 "
         "restore_pairs_failed_sum=0 "
+        "restore_pairs_missing_backing_sum=0 "
         "exact_ready_steps=3 "
         "base_ready_steps=4 "
         "post_schedule_free_gpu_blocks_sum=36 "
@@ -2580,6 +2582,7 @@ def test_run_summary_logs_once_on_busy_to_idle_and_resets(monkeypatch):
             "restore_pairs_submitted_sum",
             "restore_pairs_completed_sum",
             "restore_pairs_failed_sum",
+            "restore_pairs_missing_backing_sum",
             "exact_ready_steps",
             "base_ready_steps",
             "post_schedule_free_gpu_blocks_sum",

@@ -228,6 +228,7 @@ def _install_offloading_connector_stubs():
         target_gpu_block_id2: int
         operation_id: int | None = None
 
+    restore_mod.ELASTIC_RESTORE_MISSING_BACKING = "restore_missing_cpu_backing"
     restore_mod.ElasticKVRestoreCompletedEvent = ElasticKVRestoreCompletedEvent
     restore_mod.ElasticKVRestoreTarget = ElasticKVRestoreTarget
     sys.modules["vllm.v1.kv_offload.elastic_restore"] = restore_mod
@@ -523,6 +524,15 @@ class _RestoreLifetimeManager(_FakeManager):
         return mediums.CPULoadStoreSpec(
             [self.cpu_ids_by_hash[block_hash] for block_hash in block_hashes]
         )
+
+    def prepare_load_if_present(self, block_hashes):
+        block_hashes = tuple(block_hashes)
+        if any(
+            block_hash not in self.cpu_ids_by_hash for block_hash in block_hashes
+        ):
+            self.lifetime_calls.append(("prepare_load_missing", block_hashes))
+            return None
+        return self.prepare_load(block_hashes)
 
     def complete_load(self, block_hashes):
         block_hashes = tuple(block_hashes)

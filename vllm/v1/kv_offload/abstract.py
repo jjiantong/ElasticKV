@@ -101,6 +101,38 @@ class OffloadingManager(ABC):
         """
         pass
 
+    def prepare_load_if_present(
+        self, block_hashes: Iterable[BlockHash]
+    ) -> "LoadStoreSpec | None":
+        """
+        Transactional prepare_load: prepare the given blocks to be read, or return
+        None if any of them is missing or not ready, in which case NOTHING is
+        mutated (no reference is taken on the blocks that were present).
+
+        prepare_load itself assumes every block is offloaded and raises otherwise,
+        after having already taken references on the earlier blocks of the batch.
+        ElasticKV restores a pair of CPU blocks whose backing may have been evicted
+        by the native allocator since the pair was demoted, so it needs the
+        all-or-nothing form.
+
+        The default implementation costs one extra pass, and it treats lookup()'s
+        "retry later" answer (None) as a miss, which cancels the restore instead of
+        deferring it - safe (the pair stays in BASE) but pessimistic. Implementations
+        that can answer in a single pass, or whose lookup() can return None, should
+        override it; both managers in this repository do.
+
+        Args:
+            block_hashes: the hashes identifying the blocks.
+
+        Returns:
+            A LoadStoreSpec as returned by prepare_load, or None if any block is
+            missing or not ready.
+        """
+        block_hashes = list(block_hashes)
+        if (self.lookup(block_hashes) or 0) != len(block_hashes):
+            return None
+        return self.prepare_load(block_hashes)
+
     def touch(self, block_hashes: Iterable[BlockHash]):
         """
         Mark the given blocks as recently used.

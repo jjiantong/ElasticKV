@@ -35,6 +35,7 @@ from vllm.v1.kv_offload.elastic_cpu_backing import (
     ElasticKVReloadTarget,
 )
 from vllm.v1.kv_offload.elastic_restore import (
+    ELASTIC_RESTORE_MISSING_BACKING,
     ElasticKVRestoreCompletedEvent,
     ElasticKVRestoreTarget,
 )
@@ -77,6 +78,13 @@ class OffloadingConnectorMetadata(KVConnectorMetadata):
     elastic_backing_invalidations: list[
         ElasticKVCPUBackingInvalidatedEvent
     ] = field(default_factory=list)
+    # Restore intents whose CPU FULL backing was evicted before the source could be
+    # acquired. No H2D is submitted for them; the worker turns each into the standard
+    # failure completion event so the scheduler releases the COW targets and the pair
+    # stays in valid BASE.
+    elastic_restore_missing_backing: list[ElasticKVRestoreTarget] = field(
+        default_factory=list
+    )
 
 
 @dataclass
@@ -602,6 +610,23 @@ class OffloadingConnectorScheduler:
         )
 
     @staticmethod
+    def _restore_target_from_intent(
+        task: ElasticKVRestoreTaskIntent,
+    ) -> ElasticKVRestoreTarget:
+        return ElasticKVRestoreTarget(
+            request_id=task.request_id,
+            pair_id=task.pair_id,
+            pair_id_in_req=task.pair_id_in_req,
+            pair_cpu_block_id1=task.pair_cpu_block_id1,
+            pair_cpu_block_sub_index1=task.pair_cpu_block_sub_index1,
+            pair_cpu_block_id2=task.pair_cpu_block_id2,
+            pair_cpu_block_sub_index2=task.pair_cpu_block_sub_index2,
+            target_gpu_block_id1=task.target_gpu_block_id1,
+            target_gpu_block_id2=task.target_gpu_block_id2,
+            operation_id=task.operation_id,
+        )
+
+    @staticmethod
     def _elastic_restore_operation_key(
         request_id: ReqId, pair_id: int, operation_id: int | None
     ) -> tuple[ReqId, int, int | None]:
@@ -609,8 +634,22 @@ class OffloadingConnectorScheduler:
 
     def _prepare_elastic_restore_sources(
         self, tasks: list[ElasticKVRestoreTaskIntent]
-    ) -> list[ElasticKVRestoreTarget]:
+    ) -> tuple[
+        list[ElasticKVRestoreTarget],
+        list[ElasticKVRestoreTarget],
+        list[BlockHash],
+    ]:
+        """Acquire the CPU sources for the scheduler's restore intents.
+
+        Returns (restore_targets, missing_backing_targets, missing_backing_hashes).
+        A missing backing is a recoverable lifecycle condition: the native allocator
+        may evict a demoted pair's CPU FULL copy at any time, and the invalidation
+        feedback reaches the scheduler only after a round trip through the worker,
+        so an intent can legitimately name a hash that is already gone.
+        """
         restore_targets: list[ElasticKVRestoreTarget] = []
+        missing_backing_targets: list[ElasticKVRestoreTarget] = []
+        missing_backing_hashes: list[BlockHash] = []
         prepared_keys: list[tuple[ReqId, int, int | None]] = []
         try:
             for task in tasks:
@@ -665,7 +704,27 @@ class OffloadingConnectorScheduler:
                             completed_store_hashes
                         )
 
-                load_spec = self.manager.prepare_load(store_hashes)
+                load_spec = self.manager.prepare_load_if_present(store_hashes)
+                if load_spec is not None and isinstance(load_spec, CPULoadStoreSpec):
+                    # The hash can also have been evicted and re-stored into a
+                    # different CPU block since the pair was demoted. The recorded
+                    # binding is then stale in exactly the same way, so release the
+                    # reference we just took and treat it as a missing backing
+                    # instead of raising.
+                    if [int(block_id) for block_id in load_spec.block_ids] != [
+                        cpu_id_by_hash[store_hash] for store_hash in store_hashes
+                    ]:
+                        self.manager.complete_load(store_hashes)
+                        load_spec = None
+                if load_spec is None:
+                    # Evicted between demotion and restore. Nothing was pinned;
+                    # drop the intent, invalidate the stale binding, and let the
+                    # worker emit the normal failure completion event.
+                    missing_backing_targets.append(
+                        self._restore_target_from_intent(task)
+                    )
+                    missing_backing_hashes.extend(store_hashes)
+                    continue
                 try:
                     if not isinstance(load_spec, CPULoadStoreSpec):
                         raise TypeError(
@@ -708,13 +767,17 @@ class OffloadingConnectorScheduler:
             for key in reversed(prepared_keys):
                 self.manager.complete_load(self._elastic_restore_load_hashes.pop(key))
             raise
-        return restore_targets
+        return restore_targets, missing_backing_targets, missing_backing_hashes
 
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> KVConnectorMetadata:
         meta_t0 = time.perf_counter() if self._hotpath_timing_debug else None
-        elastic_restore_targets = self._prepare_elastic_restore_sources(
+        (
+            elastic_restore_targets,
+            elastic_restore_missing_backing,
+            elastic_missing_backing_hashes,
+        ) = self._prepare_elastic_restore_sources(
             scheduler_output.elastic_restore_tasks
         )
         (
@@ -729,7 +792,15 @@ class OffloadingConnectorScheduler:
             elastic_restore_tasks=elastic_restore_targets,
             elastic_reload_targets=self._elastic_reload_targets,
             elastic_backing_invalidations=elastic_backing_invalidations,
+            elastic_restore_missing_backing=elastic_restore_missing_backing,
         )
+        if elastic_missing_backing_hashes:
+            # Same channel the allocator's own evictions use, so the scheduler drops
+            # the stale pair->CPU binding instead of re-emitting the same intent.
+            meta.elastic_backing_invalidations.extend(
+                ElasticKVCPUBackingInvalidatedEvent(offloaded_block_hash=block_hash)
+                for block_hash in dict.fromkeys(elastic_missing_backing_hashes)
+            )
         self._reqs_to_load = {}
         self._elastic_reload_targets = {}
 
@@ -1044,6 +1115,12 @@ class OffloadingConnectorWorker:
         ):
             self._restore_prioritized_steps += 1
 
+        if metadata.elastic_restore_missing_backing:
+            self._emit_restore_completion_events(
+                tuple(metadata.elastic_restore_missing_backing),
+                success=False,
+                error_message=ELASTIC_RESTORE_MISSING_BACKING,
+            )
         restore_targets = list(metadata.elastic_restore_tasks)
         if self._backup_restore_debug_enabled:
             self._elastic_restore_tasks_total += len(restore_targets)

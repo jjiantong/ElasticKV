@@ -84,6 +84,27 @@ class ARCOffloadingManager(OffloadingManager):
 
         return self.backend.get_load_store_spec(block_hashes, blocks)
 
+    def prepare_load_if_present(
+        self, block_hashes: Iterable[BlockHash]
+    ) -> LoadStoreSpec | None:
+        # Single-pass counterpart of prepare_load: same number of hash probes, and
+        # references are taken only once every block has been found, so a missing or
+        # not-ready block leaves no partial state (see
+        # OffloadingManager.prepare_load_if_present).
+        if not isinstance(block_hashes, (list, tuple)):
+            block_hashes = list(block_hashes)
+        blocks = []
+        for block_hash in block_hashes:
+            block = self.t1.get(block_hash) or self.t2.get(block_hash)
+            if block is None or not block.is_ready:
+                return None
+            blocks.append(block)
+
+        for block in blocks:
+            block.ref_cnt += 1
+
+        return self.backend.get_load_store_spec(block_hashes, blocks)
+
     def touch(self, block_hashes: Iterable[BlockHash]):
         for block_hash in reversed(list(block_hashes)):
             if block_hash in self.t1:
