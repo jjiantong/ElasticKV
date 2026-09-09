@@ -215,6 +215,16 @@ class ModelRunnerOutput:
     # information related to cudagraph execution
     cudagraph_stats: CUDAGraphStat | None = None
 
+    # ElasticKV BASE-exposure deltas for THIS step, as
+    # (global_base_visible_pairs, global_total_visible_pairs).  Set only when
+    # the attention workers run in their own processes (world_size > 1), where
+    # the counters would otherwise accumulate in a process that never drains
+    # them.  None at world_size == 1 and whenever the telemetry is off, so an
+    # unaffected step carries one extra None.  Exactly one TP rank output
+    # survives KVOutputAggregator.aggregate()/collective_rpc, and every TP rank
+    # counts the same logical pairs, so this is never multiplied by TP.
+    elastic_base_exposure: tuple[int, int] | None = None
+
 
 # ModelRunnerOutput wrapper for async scheduling.
 class AsyncModelRunnerOutput(ABC):

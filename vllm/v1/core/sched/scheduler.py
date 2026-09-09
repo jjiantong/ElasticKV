@@ -39,6 +39,7 @@ from vllm.v1.attention.elastic_metadata import (
     drain_prefix_tail_exec_summary,
     drain_quality_exposure_summary,
     quality_exposure_stats_enabled,
+    record_quality_exposure_step,
 )
 from vllm.v1.core.encoder_cache_manager import (
     EncoderCacheManager,
@@ -2495,6 +2496,20 @@ class Scheduler(SchedulerInterface):
         num_nans_in_logits = model_runner_output.num_nans_in_logits
         kv_connector_output = model_runner_output.kv_connector_output
         cudagraph_stats = model_runner_output.cudagraph_stats
+
+        # ElasticKV BASE exposure.  At world_size > 1 the attention workers
+        # counted in their own processes and handed the step deltas to this
+        # output; record them here, in the process whose module-global
+        # _quality_exposure_cumulative_stats
+        # _observe_run_summary_queue_state drains and logs.  world_size == 1
+        # never sets the field, so this cannot double count, and each DP
+        # replica keeps its own counters because each has its own EngineCore.
+        elastic_base_exposure = model_runner_output.elastic_base_exposure
+        if elastic_base_exposure is not None:
+            record_quality_exposure_step(
+                global_base_visible_pairs_this_step=elastic_base_exposure[0],
+                global_total_visible_pairs_this_step=elastic_base_exposure[1],
+            )
 
         # execute_model() has returned on every worker, so any sparse restore
         # remaps carried by this output are now installed in worker execution

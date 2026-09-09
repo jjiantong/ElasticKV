@@ -492,6 +492,16 @@ class GPUModelRunner(
         self.kv_caches: list[torch.Tensor] = []
         self.elastic_kv_caches_dict: dict[str, torch.Tensor] = {}
         self.elastic_transition_registry: ElasticTransitionRegistry | None = None
+        # ElasticKV BASE-exposure transport (telemetry only).  At world_size ==
+        # 1 the model runs inside the EngineCore process, so
+        # record_quality_exposure_step() already writes the counters that
+        # Scheduler._observe_run_summary_queue_state drains, and nothing here
+        # changes.  At world_size > 1 those two processes differ, so the
+        # per-step deltas are held here and ride the ModelRunnerOutput that the
+        # executor already returns.
+        self._elastic_exposure_needs_transport = self.parallel_config.world_size > 1
+        self._elastic_exposure_pending_base = 0
+        self._elastic_exposure_pending_total = 0
         # Initialize in initialize_kv_cache_tensors
         self.cross_layers_kv_cache: torch.Tensor | None = None
         self.cross_layers_attn_backend: type[AttentionBackend] | None = None
@@ -2604,14 +2614,26 @@ class GPUModelRunner(
             and not for_cudagraph_capture
             and global_total_visible_pairs_this_step > 0
         ):
-            record_quality_exposure_step(
-                global_base_visible_pairs_this_step=(
+            if self._elastic_exposure_needs_transport:
+                # Two int adds.  Accumulating instead of overwriting means a
+                # step whose ModelRunnerOutput is never built folds into the
+                # next one rather than losing its pairs; the metric is a sum
+                # over steps, so the total is the same either way.
+                self._elastic_exposure_pending_base += (
                     global_base_visible_pairs_this_step
-                ),
-                global_total_visible_pairs_this_step=(
+                )
+                self._elastic_exposure_pending_total += (
                     global_total_visible_pairs_this_step
-                ),
-            )
+                )
+            else:
+                record_quality_exposure_step(
+                    global_base_visible_pairs_this_step=(
+                        global_base_visible_pairs_this_step
+                    ),
+                    global_total_visible_pairs_this_step=(
+                        global_total_visible_pairs_this_step
+                    ),
+                )
 
         if self.model_config.enable_return_routed_experts:
             self.slot_mapping = slot_mapping_gid_0[:num_tokens].cpu().numpy()
@@ -3521,6 +3543,23 @@ class GPUModelRunner(
                 for k, v in self.intermediate_tensors.items()
             }
         )
+
+    def _take_elastic_base_exposure(self) -> tuple[int, int] | None:
+        """Move the pending BASE-exposure deltas onto this step output.
+
+        Returns None at world_size == 1 (the counters already live in the
+        process that drains them) and whenever nothing was counted, so an
+        unaffected step pays one integer test.
+        """
+        if not self._elastic_exposure_pending_total:
+            return None
+        exposure = (
+            self._elastic_exposure_pending_base,
+            self._elastic_exposure_pending_total,
+        )
+        self._elastic_exposure_pending_base = 0
+        self._elastic_exposure_pending_total = 0
+        return exposure
 
     def eplb_step(self, is_dummy: bool = False, is_profile: bool = False) -> None:
         """
@@ -4690,6 +4729,7 @@ class GPUModelRunner(
                 else None,
                 num_nans_in_logits=num_nans_in_logits,
                 cudagraph_stats=cudagraph_stats,
+                elastic_base_exposure=self._take_elastic_base_exposure(),
             )
         if not self.use_async_scheduling:
             return output
