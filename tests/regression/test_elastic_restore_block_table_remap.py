@@ -16,7 +16,10 @@ from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.kv_offload.elastic_restore import ElasticKVRestoreCompletedEvent
+from vllm.v1.kv_offload.elastic_restore import (
+    ELASTIC_RESTORE_MISSING_BACKING,
+    ElasticKVRestoreCompletedEvent,
+)
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.worker.block_table import MultiGroupBlockTable
 from vllm.v1.worker.gpu_input_batch import CachedRequestState
@@ -190,6 +193,10 @@ def _prepare_restore(operation_id: int | None = None) -> _RestoreSetup:
     manager.restore_old_base_blocks_freed = 0
     manager.restore_skipped_cpu_not_native_full = 0
     manager.restore_skipped_no_gpu_blocks = 0
+    manager.restore_events_completed = 0
+    manager.restore_events_applied_success = 0
+    manager.restore_events_dropped_invalid = 0
+    manager.restore_missing_backing = 0
 
     restore_intent = manager.build_restore_intent(
         request_id, pair.pair_id, operation_id=operation_id
@@ -225,6 +232,7 @@ def _prepare_restore(operation_id: int | None = None) -> _RestoreSetup:
     scheduler._pending_elastic_block_table_remaps = []
     scheduler._run_summary_restore_pairs_completed_sum = 0
     scheduler._run_summary_restore_pairs_failed_sum = 0
+    scheduler._run_summary_restore_pairs_missing_backing_sum = 0
 
     return _RestoreSetup(
         manager=manager,
@@ -273,6 +281,52 @@ def _run_restore_through_worker_remap() -> _RestoreRemapHarness:
         new_block_ids=setup.new_block_ids,
         freed_before_worker_remap=freed_before_worker_remap,
     )
+
+
+def test_missing_cpu_backing_failure_releases_targets_and_counts_once() -> None:
+    """The scheduler-side landing of a restore cancelled because its CPU backing was gone.
+
+    The connector never submits H2D for such an intent; it reports the standard failure
+    completion event instead, and that event must free both COW target blocks, clear the
+    in-flight restore state so the pair can be restored again later, and be attributable
+    through the event-only restore_missing_backing counter.
+    """
+    setup = _prepare_restore()
+    pair = setup.manager.logical_block_state_table.pairs_by_id[setup.pair_id]
+    assert pair.restore_target_gpu_block_id1 == setup.new_block_ids[0]
+    freed_before = list(setup.manager.block_pool.freed_block_ids)
+
+    setup.scheduler._update_from_kv_xfer_finished(
+        KVConnectorOutput(
+            elastic_restore_completed_events=[
+                ElasticKVRestoreCompletedEvent(
+                    request_id=setup.request_id,
+                    pair_id=setup.pair_id,
+                    target_gpu_block_id1=setup.new_block_ids[0],
+                    target_gpu_block_id2=setup.new_block_ids[1],
+                    success=False,
+                    error_message=ELASTIC_RESTORE_MISSING_BACKING,
+                )
+            ]
+        )
+    )
+
+    # both COW targets returned to the pool, nothing else freed
+    assert sorted(
+        set(setup.manager.block_pool.freed_block_ids) - set(freed_before)
+    ) == sorted(setup.new_block_ids)
+    # the pair is BASE and restorable again, not stuck "in flight"
+    assert pair.representation == ElasticBlockRepresentation.BASE
+    assert pair.restore_target_gpu_block_id1 is None
+    assert pair.restore_target_gpu_block_id2 is None
+    assert (setup.request_id, setup.pair_id) not in setup.manager._pending_restore_targets
+    # counted once, as a subset of the generic failure counter
+    assert setup.manager.restore_missing_backing == 1
+    assert setup.manager.restore_failed_pairs == 1
+    assert setup.manager.restore_load_tasks_failed == 1
+    assert setup.manager.restore_success_pairs == 0
+    assert setup.scheduler._run_summary_restore_pairs_missing_backing_sum == 1
+    assert setup.scheduler._run_summary_restore_pairs_failed_sum == 1
 
 
 def test_restore_cow_propagates_sparse_remap_before_releasing_old_page() -> None:

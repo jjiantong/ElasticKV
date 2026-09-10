@@ -20,6 +20,11 @@ class ElasticKVRestoreTarget:
     operation_id: int | None = None
 
 
+# error_message of a restore that was never submitted because the native allocator had
+# already evicted the pair's CPU FULL backing. Recoverable: the pair stays in BASE.
+ELASTIC_RESTORE_MISSING_BACKING = "restore_missing_cpu_backing"
+
+
 @dataclass(frozen=True)
 class ElasticKVRestoreCompletedEvent:
     request_id: str

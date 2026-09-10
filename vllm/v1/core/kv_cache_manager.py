@@ -29,6 +29,7 @@ from vllm.v1.kv_offload.elastic_cpu_backing import (
     ElasticKVReloadTarget,
 )
 from vllm.v1.kv_offload.elastic_restore import (
+    ELASTIC_RESTORE_MISSING_BACKING,
     ElasticKVBlockTableRemap,
     ElasticKVRestoreCompletedEvent,
 )
@@ -295,6 +296,12 @@ class KVCacheManager:
         self.restore_events_completed = 0
         self.restore_events_applied_success = 0
         self.restore_events_dropped_invalid = 0
+        # Event-only SUBSET of restore_failed_pairs ("of which"), not a disjoint bucket:
+        # restores never submitted because the pair's CPU FULL backing had
+        # been evicted. Needed because restore_failed_pairs conflates the
+        # finished-request rewrite with dropped-invalid events and cannot single this
+        # condition out (scripts/evaluation/mi355x/STEP2_RESTORE_AUDIT_REPORT_zh.md).
+        self.restore_missing_backing = 0
         self.base_metadata_unsafe_base_pairs_detected = 0
         self._logical_block_canonical_group_index = next(
             (
@@ -383,6 +390,7 @@ class KVCacheManager:
         self.restore_events_completed = 0
         self.restore_events_applied_success = 0
         self.restore_events_dropped_invalid = 0
+        self.restore_missing_backing = 0
         if not hasattr(self, "restore_intents_emitted"):
             self.restore_intents_emitted = 0
         if not hasattr(self, "restore_skipped_cpu_not_native_full"):
@@ -1694,6 +1702,8 @@ class KVCacheManager:
             elif status == "failed":
                 self.restore_load_tasks_failed += 1
                 self.restore_failed_pairs += 1
+                if event.error_message == ELASTIC_RESTORE_MISSING_BACKING:
+                    self.restore_missing_backing += 1
         for request_id in dirty_request_ids:
             self.logical_block_state_table._refresh_request_entry(request_id)
         self._maybe_log_restore_debug_summary()
