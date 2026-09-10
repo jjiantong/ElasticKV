@@ -401,3 +401,74 @@ def _calls_body(body: list[ast.stmt]) -> set[str]:
 def test_exposure_field_is_attached_from_the_take_helper() -> None:
     source = RUNNER_SOURCE.read_text()
     assert "elastic_base_exposure=self._take_elastic_base_exposure()" in source
+
+
+def test_async_scheduling_returns_the_same_output_object() -> None:
+    """The one place the exposure field could be silently dropped.
+
+    With asynchronous scheduling the worker returns an AsyncGPUModelRunnerOutput
+    wrapper and the scheduler process later calls get_output().  If get_output
+    built a fresh ModelRunnerOutput instead of returning the wrapped one, every
+    field set at construction time - including elastic_base_exposure - would be
+    lost, and the metric would silently read 0/0 again on exactly the builds
+    that log "Asynchronous scheduling is enabled".
+    """
+    tree = ast.parse(RUNNER_SOURCE.read_text())
+
+    wrapper = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ClassDef) and node.name == "AsyncGPUModelRunnerOutput"
+    )
+    get_output = next(
+        node
+        for node in wrapper.body
+        if isinstance(node, ast.FunctionDef) and node.name == "get_output"
+    )
+
+    # It must not mint a new ModelRunnerOutput.
+    constructed = {
+        child.func.id
+        for child in ast.walk(get_output)
+        if isinstance(child, ast.Call) and isinstance(child.func, ast.Name)
+    }
+    assert "ModelRunnerOutput" not in constructed
+
+    # It must read the wrapped output and return that same local.
+    reads_wrapped = any(
+        isinstance(child, ast.Attribute) and child.attr == "_model_runner_output"
+        for child in ast.walk(get_output)
+    )
+    assert reads_wrapped
+
+    returns = [child for child in ast.walk(get_output) if isinstance(child, ast.Return)]
+    assert len(returns) == 1
+    returned = returns[0].value
+    assert isinstance(returned, ast.Name), ast.dump(returned)
+
+    assigned_from_wrapped = any(
+        isinstance(node, ast.Assign)
+        and any(
+            isinstance(target, ast.Name) and target.id == returned.id
+            for target in node.targets
+        )
+        and isinstance(node.value, ast.Attribute)
+        and node.value.attr == "_model_runner_output"
+        for node in ast.walk(get_output)
+    )
+    assert assigned_from_wrapped, "get_output must return the wrapped ModelRunnerOutput"
+
+
+def test_pooling_output_does_not_carry_the_field() -> None:
+    """Documents a known, unreachable-in-scope gap rather than hiding it.
+
+    Only the generation ModelRunnerOutput carries elastic_base_exposure.  The
+    pooling path builds its own ModelRunnerOutput without the field, so at
+    world_size > 1 a pooling run would buffer deltas that are never flushed -
+    an under-report, never a double count.  ElasticKV is a generation-time KV
+    mechanism and _validate_elastic_topology admits only the V1 generation
+    runner, so this path is not reachable in the supported scope; the test
+    exists so that changing it is a deliberate act.
+    """
+    source = RUNNER_SOURCE.read_text()
+    assert source.count("elastic_base_exposure=self._take_elastic_base_exposure()") == 1
