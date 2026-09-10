@@ -270,6 +270,9 @@ logs/
 # Keep historical LongBench scripts local only
 /scripts/quality/longbench/legacy/
 
+# Keep paper draft local only
+/paper/
+
 # Re-apply generated Python exclusions after directory allow rules.
 **/__pycache__/
 *.py[cod]
