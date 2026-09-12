@@ -7,14 +7,13 @@ from pathlib import Path
 import pytest
 from aiohttp import web
 
+from scripts.quality.longbench import run_suite
 from scripts.quality.longbench.prepare import (
     prepare_task,
-    task_paths,
     validate_prepared,
 )
 from scripts.quality.longbench.run import run_requests
 from scripts.quality.longbench.run_suite import _start_manifest
-from scripts.quality.longbench import run_suite
 from scripts.quality.longbench.score import score_run
 from scripts.quality.longbench.summarize import summarize
 from scripts.quality.longbench.utils import read_jsonl, write_json, write_jsonl
@@ -248,10 +247,13 @@ def test_empty_predictions_are_successful_and_score_zero(config, tmp_path):
         "model_id": config["model"]["model_id"],
         "mode": config["mode"]["id"],
         "status": "success",
+        "tasks": [task["id"]],
         "protocols": {task["id"]: "protocol-sha"},
         "run_id": "empty-predictions",
         "client_git_commit": "client-commit",
         "server_git_commit": "server-commit",
+        "server_worktree": "/fixture/server",
+        "server_model_revision": config["model"]["revision"],
         "server_provenance_verified": True,
     }
     metrics = score_run(
@@ -263,7 +265,11 @@ def test_empty_predictions_are_successful_and_score_zero(config, tmp_path):
         run_manifest,
     )
     assert metrics["tasks"][0]["score"] == 0
-    assert [row["score"] for row in read_jsonl(tmp_path / "per_example_metrics.jsonl")] == [
+    scores = [
+        row["score"]
+        for row in read_jsonl(tmp_path / "per_example_metrics.jsonl")
+    ]
+    assert scores == [
         0,
         0,
     ]
@@ -293,6 +299,7 @@ def test_classification_scoring_uses_prepared_all_classes(config, tmp_path):
         [
             {
                 "task": "trec",
+                "ordinal": 0,
                 "source_index": 0,
                 "raw_generated_text": "coarse label\nexplanation",
                 "error": None,
@@ -307,10 +314,13 @@ def test_classification_scoring_uses_prepared_all_classes(config, tmp_path):
         "model_id": config["model"]["model_id"],
         "mode": config["mode"]["id"],
         "status": "success",
+        "tasks": ["trec"],
         "protocols": {"trec": "protocol-sha"},
         "run_id": "classification",
         "client_git_commit": "client-commit",
         "server_git_commit": "server-commit",
+        "server_worktree": "/fixture/server",
+        "server_model_revision": config["model"]["revision"],
         "server_provenance_verified": True,
     }
     metrics = score_run(
@@ -420,7 +430,9 @@ def test_stage_all_marks_manifest_failed_when_score_fails(
         run_suite, "_run_stage", lambda *_: (run_dir, manifest)
     )
     monkeypatch.setattr(
-        run_suite, "score_run", lambda *_: (_ for _ in ()).throw(RuntimeError("score failed"))
+        run_suite,
+        "score_run",
+        lambda *_: (_ for _ in ()).throw(RuntimeError("score failed")),
     )
     with pytest.raises(RuntimeError, match="score failed"):
         run_suite.main(
@@ -434,4 +446,5 @@ def test_stage_all_marks_manifest_failed_when_score_fails(
     saved = __import__("json").loads((run_dir / "run_manifest.json").read_text())
     assert saved["status"] == "failure"
     assert saved["exception"] == "RuntimeError: score failed"
+    assert saved["failed_stage"] == "score"
     assert saved["end_time"]
