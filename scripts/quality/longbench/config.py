@@ -1,4 +1,4 @@
-"""Resolve the small, frozen LongBench Phase 1 configuration."""
+"""Resolve frozen standard LongBench v1 configurations."""
 
 from __future__ import annotations
 
@@ -18,16 +18,91 @@ TASKS = (
     "passage_count",
     "passage_retrieval_en",
 )
+
+# Standard LongBench v1 task order from THUDM/LongBench pred.py at
+# 2e00731f8d0bff23dc4325161044d0ed8af94c1e.  TASKS remains the historical
+# selected-8 suite so existing imports and resolved configurations stay stable.
+OFFICIAL_TASKS = (
+    "narrativeqa",
+    "qasper",
+    "multifieldqa_en",
+    "multifieldqa_zh",
+    "hotpotqa",
+    "2wikimqa",
+    "musique",
+    "dureader",
+    "gov_report",
+    "qmsum",
+    "multi_news",
+    "vcsum",
+    "trec",
+    "triviaqa",
+    "samsum",
+    "lsht",
+    "passage_count",
+    "passage_retrieval_en",
+    "passage_retrieval_zh",
+    "lcc",
+    "repobench-p",
+)
+
+# Counts in the standard data.zip test files.  They make the full-suite
+# no-subsampling invariant (4,750 examples) independently checkable.
+OFFICIAL_TASK_SAMPLE_COUNTS = {
+    "narrativeqa": 200,
+    "qasper": 200,
+    "multifieldqa_en": 150,
+    "multifieldqa_zh": 200,
+    "hotpotqa": 200,
+    "2wikimqa": 200,
+    "musique": 200,
+    "dureader": 200,
+    "gov_report": 200,
+    "qmsum": 200,
+    "multi_news": 200,
+    "vcsum": 200,
+    "trec": 200,
+    "triviaqa": 200,
+    "samsum": 200,
+    "lsht": 200,
+    "passage_count": 200,
+    "passage_retrieval_en": 200,
+    "passage_retrieval_zh": 200,
+    "lcc": 500,
+    "repobench-p": 500,
+}
+OFFICIAL_SAMPLE_COUNT = 4_750
+
 TASK_RULES = {
     "narrativeqa": ("qa_f1_score", "none"),
     "qasper": ("qa_f1_score", "none"),
     "multifieldqa_en": ("qa_f1_score", "none"),
+    "multifieldqa_zh": ("qa_f1_zh_score", "none"),
+    "hotpotqa": ("qa_f1_score", "none"),
     "2wikimqa": ("qa_f1_score", "none"),
+    "musique": ("qa_f1_score", "none"),
+    "dureader": ("rouge_zh_score", "none"),
+    "gov_report": ("rouge_score", "none"),
     "qmsum": ("rouge_score", "none"),
+    "multi_news": ("rouge_score", "none"),
+    "vcsum": ("rouge_zh_score", "none"),
+    "trec": ("classification_score", "first_line"),
     "triviaqa": ("qa_f1_score", "first_line"),
+    "samsum": ("rouge_score", "first_line"),
+    "lsht": ("classification_score", "first_line"),
     "passage_count": ("count_score", "none"),
     "passage_retrieval_en": ("retrieval_score", "none"),
+    "passage_retrieval_zh": ("retrieval_zh_score", "none"),
+    "lcc": ("code_sim_score", "none"),
+    "repobench-p": ("code_sim_score", "none"),
 }
+
+if tuple(TASK_RULES) != OFFICIAL_TASKS:
+    raise AssertionError("standard LongBench task rules/order must be exact")
+if tuple(OFFICIAL_TASK_SAMPLE_COUNTS) != OFFICIAL_TASKS:
+    raise AssertionError("standard LongBench sample-count tasks/order must be exact")
+if sum(OFFICIAL_TASK_SAMPLE_COUNTS.values()) != OFFICIAL_SAMPLE_COUNT:
+    raise AssertionError("standard LongBench task sample counts must total 4,750")
 
 
 class ConfigError(ValueError):
@@ -158,8 +233,24 @@ def _suite(
             raise ConfigError(f"{task_id}: invalid prompt token budget or missing prompt")
         task["prompt"] = prompts[task_id]
         tasks.append(task)
-    if tuple(task["id"] for task in tasks) != TASKS:
-        raise ConfigError(f"suite tasks must be the frozen selected-8 order: {TASKS}")
+    task_ids = tuple(task["id"] for task in tasks)
+    if not task_ids:
+        raise ConfigError("suite.tasks must not be empty")
+    if len(task_ids) != len(set(task_ids)):
+        raise ConfigError("suite.tasks contains duplicate task IDs")
+    official_subset_order = tuple(
+        task_id for task_id in OFFICIAL_TASKS if task_id in task_ids
+    )
+    if task_ids != official_subset_order:
+        raise ConfigError(
+            "suite tasks must be unique standard LongBench tasks in official order"
+        )
+    if task_ids == OFFICIAL_TASKS and sampling["max_examples_per_task"] < max(
+        OFFICIAL_TASK_SAMPLE_COUNTS.values()
+    ):
+        raise ConfigError(
+            "the full standard suite must allow all 500 examples in code tasks"
+        )
     suite.update(dataset=dataset, sampling=sampling, tasks=tasks)
     return suite
 

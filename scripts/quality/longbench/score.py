@@ -1,4 +1,4 @@
-"""Score complete predictions with the frozen official selected-8 metrics."""
+"""Score complete predictions with frozen official LongBench v1 metrics."""
 
 from __future__ import annotations
 
@@ -69,7 +69,12 @@ def score_run(
             if prediction.get("protocol_sha256") != prepared_manifest["protocol_sha256"]:
                 raise ValueError(f"{task_id}: prediction protocol hash mismatch")
             raw = prediction["raw_generated_text"]
-            score = score_example(task_id, raw, row["answers"])
+            score = score_example(
+                task_id,
+                raw,
+                row["answers"],
+                all_classes=row.get("all_classes"),
+            )
             scores.append(score)
             per_example.append(
                 {

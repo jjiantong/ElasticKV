@@ -1,0 +1,126 @@
+schema_version: 1
+
+# Standard LongBench v1 only: all 21 tasks, not LongBench-E and not v2.
+suite:
+  id: longbench_full21_standard
+  display_name: LongBench Standard Full 21 Tasks
+  dataset:
+    repo_id: THUDM/LongBench
+    revision: 5e628be450b7e67fb7ae6e201bd6d8f7056f7672
+    archive_filename: data.zip
+    cache_root: ../../../data/quality/longbench/cache
+
+  # The largest official task has 500 examples. This therefore keeps every
+  # standard data.zip row, in source order, for a total of 4,750 examples.
+  sampling:
+    max_examples_per_task: 500
+    use_all_if_fewer: true
+    seed: 0
+
+  max_model_len: 32768
+
+  tasks:
+    - id: narrativeqa
+      max_new_tokens: 128
+      metric: qa_f1_score
+      postprocess: none
+
+    - id: qasper
+      max_new_tokens: 128
+      metric: qa_f1_score
+      postprocess: none
+
+    - id: multifieldqa_en
+      max_new_tokens: 64
+      metric: qa_f1_score
+      postprocess: none
+
+    - id: multifieldqa_zh
+      max_new_tokens: 64
+      metric: qa_f1_zh_score
+      postprocess: none
+
+    - id: hotpotqa
+      max_new_tokens: 32
+      metric: qa_f1_score
+      postprocess: none
+
+    - id: 2wikimqa
+      max_new_tokens: 32
+      metric: qa_f1_score
+      postprocess: none
+
+    - id: musique
+      max_new_tokens: 32
+      metric: qa_f1_score
+      postprocess: none
+
+    - id: dureader
+      max_new_tokens: 128
+      metric: rouge_zh_score
+      postprocess: none
+
+    - id: gov_report
+      max_new_tokens: 512
+      metric: rouge_score
+      postprocess: none
+
+    - id: qmsum
+      max_new_tokens: 512
+      metric: rouge_score
+      postprocess: none
+
+    - id: multi_news
+      max_new_tokens: 512
+      metric: rouge_score
+      postprocess: none
+
+    - id: vcsum
+      max_new_tokens: 512
+      metric: rouge_zh_score
+      postprocess: none
+
+    - id: trec
+      max_new_tokens: 64
+      metric: classification_score
+      postprocess: first_line
+
+    - id: triviaqa
+      max_new_tokens: 32
+      metric: qa_f1_score
+      postprocess: first_line
+
+    - id: samsum
+      max_new_tokens: 128
+      metric: rouge_score
+      postprocess: first_line
+
+    - id: lsht
+      max_new_tokens: 64
+      metric: classification_score
+      postprocess: first_line
+
+    - id: passage_count
+      max_new_tokens: 32
+      metric: count_score
+      postprocess: none
+
+    - id: passage_retrieval_en
+      max_new_tokens: 32
+      metric: retrieval_score
+      postprocess: none
+
+    - id: passage_retrieval_zh
+      max_new_tokens: 32
+      metric: retrieval_zh_score
+      postprocess: none
+
+    - id: lcc
+      max_new_tokens: 64
+      metric: code_sim_score
+      postprocess: none
+
+    - id: repobench-p
+      max_new_tokens: 64
+      metric: code_sim_score
+      postprocess: none

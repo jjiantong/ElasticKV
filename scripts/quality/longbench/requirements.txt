@@ -1,0 +1,4 @@
+# Metric dependencies used by THUDM/LongBench's frozen metrics.py behavior.
+fuzzywuzzy==0.18.0
+jieba==0.42.1
+rouge==1.0.1

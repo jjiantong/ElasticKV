@@ -5,17 +5,23 @@ import copy
 import pytest
 from rouge import Rouge
 
+from scripts.quality.longbench.config import resolve_config
 from scripts.quality.longbench.official_metrics import (
     SCORE_SCALE,
+    classification_score,
+    code_sim_score,
     count_score,
     process_prediction,
     qa_f1_score,
+    qa_f1_zh_score,
     retrieval_score,
+    retrieval_zh_score,
     rouge_score,
+    rouge_zh_score,
     score_example,
 )
-from scripts.quality.longbench.config import resolve_config
 from scripts.quality.longbench.prepare import (
+    NO_CHAT_TASKS,
     build_rows,
     middle_truncate,
     prepare_task,
@@ -24,6 +30,7 @@ from scripts.quality.longbench.prepare import (
     uses_chat_wrapper,
     validate_prepared,
 )
+from scripts.quality.longbench.run import build_request_payload
 
 from .conftest import CONFIG, FakeTokenizer
 
@@ -63,6 +70,16 @@ class BudgetTokenizer:
         assert tokenize is True and add_generation_prompt is True
         content = self.encode(messages[0]["content"], add_special_tokens=False)
         return [100, *content, 200]
+
+
+class SamsumTokenizer(BudgetTokenizer):
+    eos_token_id = 128001
+
+    def encode(self, prompt, *, add_special_tokens):
+        if prompt == "\n":
+            assert add_special_tokens is False
+            return [198]
+        return super().encode(prompt, add_special_tokens=add_special_tokens)
 
 
 def _examples(count):
@@ -138,6 +155,63 @@ def test_triviaqa_uses_official_no_chat_path(config):
     assert rows[0]["prompt_token_ids"] == [99, 1]
 
 
+def test_official_no_chat_task_set():
+    assert {
+        "trec",
+        "triviaqa",
+        "samsum",
+        "lsht",
+        "lcc",
+        "repobench-p",
+    } == NO_CHAT_TASKS
+
+
+def test_samsum_uses_official_generation_controls(config):
+    config["experiment"]["prompt_policy"] = "model_chat_template"
+    task = {
+        "id": "samsum",
+        "prompt": "{dialogue}",
+        "metric": "rouge_score",
+        "max_prompt_tokens": 64,
+        "max_new_tokens": 128,
+    }
+    rows = build_rows(
+        [{"dialogue": "1 2", "answers": ["summary"]}],
+        SamsumTokenizer(),
+        task,
+        config,
+    )
+    assert uses_chat_wrapper(config, task) is False
+    assert rows[0]["min_tokens"] == 1
+    assert rows[0]["stop_token_ids"] == [128001, 198]
+    payload = build_request_payload(config, task, rows[0])
+    assert payload["min_tokens"] == 1
+    assert payload["stop_token_ids"] == [128001, 198]
+
+
+def test_classification_rows_preserve_official_classes(config):
+    task = {
+        "id": "trec",
+        "prompt": "{input}",
+        "metric": "classification_score",
+        "max_prompt_tokens": 64,
+        "max_new_tokens": 64,
+    }
+    rows = build_rows(
+        [
+            {
+                "input": "question",
+                "answers": ["description"],
+                "all_classes": ["description", "entity"],
+            }
+        ],
+        FakeTokenizer(),
+        task,
+        config,
+    )
+    assert rows[0]["all_classes"] == ["description", "entity"]
+
+
 def test_sampling_uses_all_150_multifield_examples(config):
     task = next(x for x in config["suite"]["tasks"] if x["id"] == "multifieldqa_en")
     rows = build_rows(_examples(150), FakeTokenizer(), task, config)
@@ -185,13 +259,29 @@ def test_prepared_hashes_are_stable(config):
 
 def test_frozen_official_metrics_and_scale():
     assert process_prediction("triviaqa", "\nright\nwrong") == "right"
+    assert process_prediction("trec", "label\nexplanation") == "label"
+    assert process_prediction("samsum", "summary\nmore") == "summary"
+    assert process_prediction("lsht", "类别\n解释") == "类别"
     assert process_prediction("2wikimqa", "first\nsecond") == "first\nsecond"
     assert qa_f1_score("The blue, whale", "blue whale") == 1
     expected = Rouge().get_scores(["a a b"], ["a b"], avg=True)["rouge-l"]["f"]
     assert rouge_score("a a b", "a b") == expected
     assert count_score("3 or 4", "3") == 0.5
     assert retrieval_score("Paragraph 7 or 8", "Paragraph 7") == 0.5
+    assert retrieval_zh_score("段落7或段落8", "段落7") == 0.5
+    assert qa_f1_zh_score("北京大学。", "北京大学") == 1
+    assert rouge_zh_score("北京大学", "北京大学") == pytest.approx(1)
+    assert classification_score(
+        "coarse label", "coarse label", all_classes=["coarse", "coarse label"]
+    ) == 1
+    assert code_sim_score("```\n# comment\nreturn value\n```", "return value") == 1
     assert score_example("qasper", "right answer", ["wrong", "right answer"]) == 100
+    assert score_example(
+        "trec",
+        "coarse label\nexplanation",
+        ["coarse label"],
+        all_classes=["coarse", "coarse label"],
+    ) == 100
     assert SCORE_SCALE == "0-100"
 
 

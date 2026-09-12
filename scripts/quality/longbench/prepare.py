@@ -7,10 +7,13 @@ import zipfile
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from .config import OFFICIAL_TASK_SAMPLE_COUNTS, OFFICIAL_TASKS
 from .utils import hash_file, hash_json, read_json, read_jsonl, write_json, write_jsonl
 
 PREPARED_SCHEMA = 1
-NO_CHAT_TASKS = frozenset({"triviaqa"})
+NO_CHAT_TASKS = frozenset(
+    {"trec", "triviaqa", "samsum", "lsht", "lcc", "repobench-p"}
+)
 TRUNCATION_POLICY = "longbench_raw_prompt_middle_before_model_adaptation"
 
 
@@ -100,6 +103,21 @@ def _no_chat_prompt_ids(
             "no-chat prompt exceeds the token budget after re-tokenization"
         )
     return token_ids, original, True
+
+
+def _task_generation_fields(tokenizer: Any, task_id: str) -> dict[str, Any]:
+    if task_id != "samsum":
+        return {}
+    newline_ids = tokenizer.encode("\n", add_special_tokens=False)
+    eos_token_id = tokenizer.eos_token_id
+    if not newline_ids or not isinstance(eos_token_id, int):
+        raise ValueError("samsum requires tokenizer newline and EOS token IDs")
+    return {
+        # Official pred.py uses min_length=context_length+1 and treats both
+        # EOS and the tokenizer's final newline token as generation EOS.
+        "min_tokens": 1,
+        "stop_token_ids": [eos_token_id, int(newline_ids[-1])],
+    }
 
 
 def task_paths(config: Mapping[str, Any], task: str) -> tuple[Path, Path]:
@@ -205,6 +223,7 @@ def build_rows(
     indices = sample_indices(
         len(examples), sampling["max_examples_per_task"], sampling["seed"]
     )
+    generation_fields = _task_generation_fields(tokenizer, task["id"])
     rows = []
     for ordinal, source_index in enumerate(indices):
         example = examples[source_index]
@@ -241,19 +260,30 @@ def build_rows(
         answers = example.get("answers")
         if not isinstance(answers, list) or not answers:
             raise ValueError(f"{task['id']} row {source_index} has no answers")
-        rows.append(
-            {
-                "schema_version": PREPARED_SCHEMA,
-                "ordinal": ordinal,
-                "source_index": source_index,
-                "task": task["id"],
-                "prompt_token_ids": token_ids,
-                "prompt_length": len(token_ids),
-                "original_prompt_length": len(original),
-                "truncated": truncated,
-                "answers": answers,
-            }
-        )
+        row = {
+            "schema_version": PREPARED_SCHEMA,
+            "ordinal": ordinal,
+            "source_index": source_index,
+            "task": task["id"],
+            "prompt_token_ids": token_ids,
+            "prompt_length": len(token_ids),
+            "original_prompt_length": len(original),
+            "truncated": truncated,
+            "answers": answers,
+            **generation_fields,
+        }
+        if task["metric"] == "classification_score":
+            all_classes = example.get("all_classes")
+            if (
+                not isinstance(all_classes, list)
+                or not all_classes
+                or not all(isinstance(value, str) for value in all_classes)
+            ):
+                raise ValueError(
+                    f"{task['id']} row {source_index} has invalid all_classes"
+                )
+            row["all_classes"] = list(all_classes)
+        rows.append(row)
     return rows
 
 
@@ -298,6 +328,8 @@ def _protocol(
                 "truncation_policy": TRUNCATION_POLICY,
             }
         )
+    if task["id"] == "samsum":
+        protocol["task_generation"] = "official_samsum_min_one_newline_stop"
     return hash_json(protocol)
 
 
@@ -339,6 +371,14 @@ def prepare_task(
 def prepare(config: Mapping[str, Any], tasks: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     names = [task["id"] for task in tasks]
     examples, dataset_meta = load_archive_tasks(config, names)
+    if tuple(task["id"] for task in config["suite"]["tasks"]) == OFFICIAL_TASKS:
+        for name in names:
+            expected = OFFICIAL_TASK_SAMPLE_COUNTS[name]
+            if len(examples[name]) != expected:
+                raise ValueError(
+                    f"{name}: standard data.zip has {len(examples[name])} examples; "
+                    f"expected {expected}"
+                )
     tokenizer, revisions = load_tokenizer(config)
     manifests = []
     for task in tasks:
@@ -378,6 +418,13 @@ def validate_prepared(
             raise ValueError(f"{task['id']} prepared manifest mismatch: {key}")
     if len(rows) > config["suite"]["sampling"]["max_examples_per_task"]:
         raise ValueError(f"{task['id']} sample count exceeds configured maximum")
+    if tuple(item["id"] for item in config["suite"]["tasks"]) == OFFICIAL_TASKS:
+        expected_count = OFFICIAL_TASK_SAMPLE_COUNTS[task["id"]]
+        if len(rows) != expected_count:
+            raise ValueError(
+                f"{task['id']} full-suite sample count is {len(rows)}; "
+                f"expected {expected_count}"
+            )
     if [row["ordinal"] for row in rows] != list(range(len(rows))):
         raise ValueError(f"{task['id']} ordinals are not continuous")
     indices = [row["source_index"] for row in rows]
@@ -390,6 +437,25 @@ def validate_prepared(
             raise ValueError(f"{task['id']} prompt_length mismatch")
         if row["prompt_length"] > task["max_prompt_tokens"]:
             raise ValueError(f"{task['id']} prompt exceeds token budget")
+        if task["id"] == "samsum":
+            stop_token_ids = row.get("stop_token_ids")
+            if (
+                row.get("min_tokens") != 1
+                or not isinstance(stop_token_ids, list)
+                or len(stop_token_ids) != 2
+                or not all(isinstance(value, int) for value in stop_token_ids)
+            ):
+                raise ValueError("samsum official generation controls are missing")
+        elif "min_tokens" in row or "stop_token_ids" in row:
+            raise ValueError(f"{task['id']} has unexpected generation controls")
+        if task["metric"] == "classification_score":
+            all_classes = row.get("all_classes")
+            if (
+                not isinstance(all_classes, list)
+                or not all_classes
+                or not all(isinstance(value, str) for value in all_classes)
+            ):
+                raise ValueError(f"{task['id']} all_classes is missing or invalid")
     for key, value in _hashes(rows).items():
         if manifest.get(key) != value:
             raise ValueError(f"{task['id']} hash mismatch: {key}")

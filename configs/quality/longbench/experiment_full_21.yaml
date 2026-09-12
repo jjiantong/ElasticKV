@@ -1,0 +1,28 @@
+schema_version: 1
+
+# Generic standard LongBench v1 full-suite entry point. Additional system
+# matrices remain an explicit choice for later experiments.
+experiment:
+  id: longbench_full21_standard_quality
+  display_name: LongBench Standard Full-21 Quality Evaluation
+  prompt_policy: model_chat_template
+  suite: suites/full_21_tasks.yaml
+  models:
+    llama31_8b_instruct: models/llama31_8b_instruct.yaml
+  modes:
+    native_fp16: modes/native_fp16.yaml
+
+generation:
+  temperature: 0.0
+  top_p: 1.0
+  seed: 0
+  concurrency: 1
+
+client:
+  external_server: http://127.0.0.1:8000
+  request_timeout_seconds: 7200
+  max_retries: 0
+
+output:
+  prepared_data_root: ../../../data/quality/longbench/prepared
+  results_root: ../../../results/quality/longbench/full21_standard
