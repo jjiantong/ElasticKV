@@ -44,11 +44,14 @@ def _config(*, tp: int = 1, dp: int = 1, **overrides):
         world_size_across_dp=tp * dp,
         data_parallel_index=0,
     )
-    model = SimpleNamespace(is_moe=False)
+    model = SimpleNamespace(is_moe=False, use_mla=False)
     cache = SimpleNamespace(
         kv_offloading_size=20.0,
         kv_offloading_backend="native",
+        cache_dtype="auto",
+        block_size=16,
     )
+    scheduler = SimpleNamespace(disable_hybrid_kv_cache_manager=True)
     transfer = SimpleNamespace(
         kv_connector="OffloadingConnector",
         kv_role="kv_both",
@@ -62,6 +65,7 @@ def _config(*, tp: int = 1, dp: int = 1, **overrides):
             "model": model,
             "cache": cache,
             "transfer": transfer,
+            "scheduler": scheduler,
         }[owner_name]
         setattr(owner, field, value)
     return SimpleNamespace(
@@ -69,6 +73,7 @@ def _config(*, tp: int = 1, dp: int = 1, **overrides):
         model_config=model,
         cache_config=cache,
         kv_transfer_config=transfer,
+        scheduler_config=scheduler,
     )
 
 
@@ -90,8 +95,25 @@ def test_supported_dense_internal_dp_topologies_return_local_tp_count(tp, dp):
     "overrides,use_v2,error",
     [
         ({}, True, "V2 model runner"),
-        ({"model__is_moe": True}, False, "MoE"),
         ({"parallel__enable_expert_parallel": True}, False, "expert parallelism"),
+        ({"parallel__enable_eplb": True}, False, "EPLB"),
+        (
+            {"model__is_moe": True, "parallel__enable_expert_parallel": True},
+            False,
+            "expert parallelism disabled",
+        ),
+        ({"model__is_moe": True, "parallel__enable_eplb": True}, False, "EPLB"),
+        ({"model__use_mla": True}, False, "MLA"),
+        ({"model__is_moe": True, "model__use_mla": True}, False, "MLA"),
+        ({"cache__cache_dtype": "fp8"}, False, "fp8 KV"),
+        ({"cache__cache_dtype": "fp8_e4m3"}, False, "fp8 KV"),
+        ({"model__is_moe": True, "cache__cache_dtype": "fp8_e5m2"}, False, "fp8 KV"),
+        ({"cache__block_size": 8}, False, "multiple of 16"),
+        (
+            {"scheduler__disable_hybrid_kv_cache_manager": False},
+            False,
+            "disable-hybrid-kv-cache-manager",
+        ),
         ({"parallel__pipeline_parallel_size": 2}, False, "pipeline_parallel"),
         (
             {"parallel__prefill_context_parallel_size": 2},
@@ -134,6 +156,42 @@ def test_unsupported_topologies_fail_fast(overrides, use_v2, error):
             config,
             use_v2_model_runner=use_v2,
         )
+
+
+@pytest.mark.parametrize("tp,dp", [(1, 1), (2, 1), (4, 1), (1, 2), (2, 2), (4, 2)])
+def test_standard_kv_moe_with_ep_disabled_is_accepted_with_local_tp_quorum(tp, dp):
+    """MI355X_09: standard-KV MoE + EP disabled is accepted on every dense
+    topology, and acceptance does not widen the Elastic quorum to TP x DP."""
+    module = _load_topology_module()
+    config = _config(tp=tp, dp=dp, model__is_moe=True)
+
+    assert module._validate_elastic_topology(config, use_v2_model_runner=False) == tp
+
+
+def test_moe_acceptance_keeps_world_size_replica_local():
+    module = _load_topology_module()
+    # A MoE replica whose world_size claims TP x DP is still rejected: the
+    # quorum stays the local TP group, never the DP-wide worker set.
+    config = _config(tp=4, dp=2, model__is_moe=True, parallel__world_size=8)
+    with pytest.raises(RuntimeError, match="replica-local TP"):
+        module._validate_elastic_topology(config, use_v2_model_runner=False)
+    # ...and the same MoE replica with the correct replica-local world_size
+    # returns exactly TP.
+    config = _config(tp=4, dp=2, model__is_moe=True)
+    assert module._validate_elastic_topology(config, use_v2_model_runner=False) == 4
+
+
+def test_missing_optional_config_fields_keep_dense_acceptance():
+    """The new checks read optional fields defensively: a config object that
+    predates them (no use_mla / cache_dtype / block_size / scheduler_config)
+    is still accepted exactly as before."""
+    module = _load_topology_module()
+    config = _config(tp=2, dp=1)
+    del config.model_config.use_mla
+    del config.cache_config.cache_dtype
+    del config.cache_config.block_size
+    del config.scheduler_config
+    assert module._validate_elastic_topology(config, use_v2_model_runner=False) == 2
 
 
 def test_tp1_internal_dp_uses_local_single_worker_semantics():
