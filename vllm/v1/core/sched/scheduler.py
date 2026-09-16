@@ -104,6 +104,38 @@ def _elastic_hotpath_timing_debug_enabled_from_env() -> bool:
     return os.getenv("ELASTICKV_HOTPATH_TIMING_DEBUG", "") == "1"
 
 
+def _async_kv_reload_fits(
+    *,
+    num_local_computed_tokens: int,
+    num_external_tokens: int,
+    num_request_tokens: int,
+    block_size: int,
+    chunk_tokens: int,
+    num_free_blocks: int,
+) -> bool:
+    """Liveness guard for asynchronous external KV reloads.
+
+    A request admitted for an asynchronous connector reload (for example the
+    native CPU offloading reload of a preempted request) parks in
+    WAITING_FOR_REMOTE_KVS while it already owns the GPU blocks of the whole
+    reloaded prefix.  Once the reload lands it still needs the blocks of its
+    next prefill chunk.  If reload + one chunk cannot fit in the blocks that are
+    free right now, and nothing is running to free more, the request holds its
+    prefix forever and the scheduler spins; two such holders deadlock the pool.
+    The reload is only an optimisation over recomputation, so it is admitted
+    only when it can make progress on its own; a reload that would fit an empty
+    pool waits (holding nothing) until enough blocks are free, one that never
+    fits recomputes.
+    """
+    if num_external_tokens <= 0:
+        return True
+    computed = num_local_computed_tokens + num_external_tokens
+    remaining = max(num_request_tokens - computed, 1)
+    chunk = min(remaining, max(chunk_tokens, 1))
+    needed = -(-computed // block_size) + -(-chunk // block_size)
+    return needed <= num_free_blocks
+
+
 class Scheduler(SchedulerInterface):
     def __init__(
         self,
@@ -219,6 +251,10 @@ class Scheduler(SchedulerInterface):
         # Scheduling constraints.
         self.max_num_running_reqs = self.scheduler_config.max_num_seqs
         self.max_num_scheduled_tokens = self.scheduler_config.max_num_batched_tokens
+        # Liveness guard bookkeeping (see _async_kv_reload_fits).
+        self.async_kv_reload_declined_total = 0
+        self.async_kv_reload_deferred_total = 0
+        self._waiting_head_starved_failures = 0
         self.max_model_len = vllm_config.model_config.max_model_len
         self.enable_kv_cache_events = (
             self.kv_events_config is not None
@@ -977,6 +1013,8 @@ class Scheduler(SchedulerInterface):
             "restore_pairs_completed_sum=%d "
             "restore_pairs_failed_sum=%d "
             "restore_pairs_missing_backing_sum=%d "
+            "async_kv_reload_declined_total=%d "
+            "async_kv_reload_deferred_total=%d "
             "exact_ready_steps=%d "
             "base_ready_steps=%d "
             "post_schedule_free_gpu_blocks_sum=%d "
@@ -998,6 +1036,8 @@ class Scheduler(SchedulerInterface):
             self._run_summary_restore_pairs_completed_sum,
             self._run_summary_restore_pairs_failed_sum,
             self._run_summary_restore_pairs_missing_backing_sum,
+            self.async_kv_reload_declined_total,
+            self.async_kv_reload_deferred_total,
             self._run_summary_exact_ready_steps,
             self._run_summary_base_ready_steps,
             self._run_summary_post_schedule_free_gpu_blocks_sum,
@@ -1691,6 +1731,39 @@ class Scheduler(SchedulerInterface):
                             skipped_waiting_requests.prepend_request(request)
                             continue
 
+                        if load_kv_async and not _async_kv_reload_fits(
+                            num_local_computed_tokens=num_new_local_computed_tokens,
+                            num_external_tokens=ext_tokens,
+                            num_request_tokens=request.num_tokens,
+                            block_size=self.block_size,
+                            chunk_tokens=self.max_num_scheduled_tokens,
+                            num_free_blocks=self.kv_cache_manager.get_num_free_blocks(),
+                        ):
+                            if _async_kv_reload_fits(
+                                num_local_computed_tokens=num_new_local_computed_tokens,
+                                num_external_tokens=ext_tokens,
+                                num_request_tokens=request.num_tokens,
+                                block_size=self.block_size,
+                                chunk_tokens=self.max_num_scheduled_tokens,
+                                num_free_blocks=self.kv_cache_manager.block_pool.num_gpu_blocks - 1,
+                            ):
+                                # The reload plus one chunk fits an empty pool but
+                                # not the blocks free right now: wait without
+                                # holding anything.  Every holder was admitted
+                                # under the same rule, so one of them can always
+                                # take its next chunk and eventually free blocks;
+                                # parking this request now could leave no such
+                                # holder (the observed deadlock).
+                                self.async_kv_reload_deferred_total += 1
+                                self.waiting.pop_request()
+                                skipped_waiting_requests.prepend_request(request)
+                                continue
+                            # The reload can never coexist with a prefill chunk:
+                            # recompute chunk by chunk like any preempted request.
+                            self.async_kv_reload_declined_total += 1
+                            ext_tokens = 0
+                            load_kv_async = False
+
                         request.num_external_computed_tokens = ext_tokens
                         num_external_computed_tokens = ext_tokens
 
@@ -1804,6 +1877,10 @@ class Scheduler(SchedulerInterface):
 
                 if new_blocks is None:
                     self.kv_cache_manager.allocate_slots_failures_total += 1
+                    if not self.running:
+                        self._maybe_warn_waiting_head_starved(request)
+                    else:
+                        self._waiting_head_starved_failures = 0
                     # The request cannot be scheduled.
                     # NOTE: we need to untouch the request from the encode
                     # cache manager.
@@ -1811,6 +1888,7 @@ class Scheduler(SchedulerInterface):
                         self.encoder_cache_manager.free(request)
                     break
 
+                self._waiting_head_starved_failures = 0
                 # KVTransfer: the connector uses this info to determine
                 # if a load is needed. Note that
                 # This information is used to determine if a load is
@@ -2146,6 +2224,27 @@ class Scheduler(SchedulerInterface):
                 "scheduler_schedule", time.perf_counter() - schedule_t0
             )
         return scheduler_output
+
+    def _maybe_warn_waiting_head_starved(self, request: Request) -> None:
+        """Rate-limited warning: the head of the waiting queue has not been able
+        to get its blocks for a sustained streak of scheduling steps while
+        nothing is running.  Short streaks are normal (a finished request whose
+        blocks are freed once its asynchronous CPU store completes); a long one
+        means the pool is held by requests that cannot progress."""
+        self._waiting_head_starved_failures += 1
+        n = self._waiting_head_starved_failures
+        if n == 2000 or (n > 2000 and n % 100000 == 0):
+            logger.warning(
+                "Waiting request %s cannot be allocated while no request is "
+                "running (status=%s computed=%d free_blocks=%d waiting=%d "
+                "consecutive_failures=%d): GPU blocks are held by non-running requests",
+                request.request_id,
+                request.status,
+                request.num_computed_tokens,
+                self.kv_cache_manager.get_num_free_blocks(),
+                len(self.waiting),
+                n,
+            )
 
     def _preempt_request(self, request: Request, timestamp: float) -> None:
         """Preempt a request and put it back to the waiting queue.
