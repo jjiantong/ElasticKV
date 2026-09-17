@@ -11,9 +11,16 @@ from typing import Any
 def _validate_elastic_topology(vllm_config: Any, *, use_v2_model_runner: bool) -> int:
     """Validate the deliberately narrow ElasticKV distributed support scope.
 
-    Returns the number of TP participants in this EngineCore replica.  Dense
-    internal DP creates one EngineCore per replica, so DP is intentionally not
-    part of this count.
+    Returns the number of TP participants in this EngineCore replica.  Internal
+    DP creates one EngineCore per replica (dense replicas are fully independent;
+    MoE replicas additionally synchronize their forward passes through the DP
+    group), so DP is intentionally not part of this count: the Elastic
+    transition quorum is always the replica-local TP group.
+
+    Model contract: dense models, or standard-KV MoE models with expert
+    parallelism and EPLB disabled.  MLA / latent KV and fp8 KV caches are
+    rejected here because the BASE representation stores the high byte of a
+    16-bit K/V element in the normal paged layout.
     """
     parallel_config = vllm_config.parallel_config
     model_config = vllm_config.model_config
@@ -21,11 +28,20 @@ def _validate_elastic_topology(vllm_config: Any, *, use_v2_model_runner: bool) -
 
     if use_v2_model_runner:
         raise RuntimeError("ELASTIC_TRITON_ATTN does not support the V2 model runner")
-    if model_config.is_moe:
-        raise RuntimeError("ELASTIC_TRITON_ATTN does not support MoE models")
+    # Standard-KV MoE is supported only with expert parallelism disabled: every
+    # rank holds all experts, MoE FFN collectives stay on the TP group (and,
+    # for DP>1, the DP-group dispatch/combine of the naive MoE path), and the
+    # attention/KV path is unchanged.  EP>1 and EPLB remain unsupported.
     if parallel_config.enable_expert_parallel or parallel_config.enable_eplb:
         raise RuntimeError(
             "ELASTIC_TRITON_ATTN does not support expert parallelism or EPLB"
+            + (" (MoE models are supported only with expert parallelism disabled)"
+               if model_config.is_moe else "")
+        )
+    if getattr(model_config, "use_mla", False):
+        raise RuntimeError(
+            "ELASTIC_TRITON_ATTN does not support MLA / latent KV models; a "
+            "standard paged K/V cache is required"
         )
     if parallel_config.pipeline_parallel_size != 1:
         raise RuntimeError("ELASTIC_TRITON_ATTN requires pipeline_parallel_size=1")
@@ -71,6 +87,29 @@ def _validate_elastic_topology(vllm_config: Any, *, use_v2_model_runner: bool) -
         raise RuntimeError(
             "ELASTIC_TRITON_ATTN worker topology is not replica-local TP: "
             f"world_size={parallel_config.world_size} TP={tp_size}"
+        )
+    cache_dtype = str(getattr(cache_config, "cache_dtype", "auto"))
+    if cache_dtype.startswith("fp8"):
+        raise RuntimeError(
+            "ELASTIC_TRITON_ATTN does not support fp8 KV caches (BASE keeps the "
+            f"high byte of a 16-bit K/V element); got kv_cache_dtype={cache_dtype!r}"
+        )
+    block_size = getattr(cache_config, "block_size", None)
+    if block_size is not None and block_size % 16 != 0:
+        raise RuntimeError(
+            "ELASTIC_TRITON_ATTN requires a block_size that is a multiple of 16; "
+            f"got {block_size}"
+        )
+    scheduler_config = getattr(vllm_config, "scheduler_config", None)
+    if (
+        scheduler_config is not None
+        and getattr(scheduler_config, "disable_hybrid_kv_cache_manager", True)
+        is False
+    ):
+        raise RuntimeError(
+            "ELASTIC_TRITON_ATTN requires --disable-hybrid-kv-cache-manager "
+            "(the native OffloadingConnector does not support the hybrid KV "
+            "cache manager)"
         )
     if cache_config.kv_offloading_size is None:
         raise RuntimeError(
