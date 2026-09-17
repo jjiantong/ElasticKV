@@ -34,6 +34,8 @@ from scripts.quality.longbench.run import build_request_payload
 
 from .conftest import CONFIG, FakeTokenizer
 
+FULL_CONFIG = CONFIG.parent / "experiment_full_21.yaml"
+
 
 class PolicyTokenizer:
     def __init__(self, chat_ids=(101, 102, 103), error=None):
@@ -48,6 +50,23 @@ class PolicyTokenizer:
 
     def apply_chat_template(self, messages, *, tokenize, add_generation_prompt):
         self.chat_calls.append((messages, tokenize, add_generation_prompt))
+        if self.error:
+            raise self.error
+        return self.chat_ids
+
+
+class QwenPolicyTokenizer(PolicyTokenizer):
+    def apply_chat_template(
+        self,
+        messages,
+        *,
+        tokenize,
+        add_generation_prompt,
+        enable_thinking,
+    ):
+        self.chat_calls.append(
+            (messages, tokenize, add_generation_prompt, enable_thinking)
+        )
         if self.error:
             raise self.error
         return self.chat_ids
@@ -119,6 +138,47 @@ def test_chat_policy_uses_template_and_separate_path(config):
     chat_path = task_paths(config, "qasper")[0]
     assert chat_path != raw_path
     assert chat_path.parent.name == "model_chat_template"
+
+
+def test_qwen_full21_chat_template_disables_thinking():
+    config = resolve_config(FULL_CONFIG, "qwen3_8b", "native_fp16")
+    tokenizer = QwenPolicyTokenizer(chat_ids=(9, 8, 7))
+    task = copy.deepcopy(
+        next(t for t in config["suite"]["tasks"] if t["id"] == "qasper")
+    )
+    task["prompt"] = "{context} {input}"
+    rows = build_rows(_examples(1), tokenizer, task, config)
+    assert rows[0]["prompt_token_ids"] == [9, 8, 7]
+    assert tokenizer.chat_calls == [
+        (
+            [{"role": "user", "content": "context 0 question"}],
+            True,
+            True,
+            False,
+        )
+    ]
+    assert "/no_think" not in tokenizer.chat_calls[0][0][0]["content"]
+
+
+def test_qwen_full21_no_chat_task_stays_raw():
+    config = resolve_config(FULL_CONFIG, "qwen3_8b", "native_fp16")
+    tokenizer = QwenPolicyTokenizer(error=AssertionError("chat template called"))
+    task = copy.deepcopy(next(t for t in config["suite"]["tasks"] if t["id"] == "trec"))
+    task["prompt"] = "{input}"
+    rows = build_rows(
+        [
+            {
+                "input": "classify this",
+                "answers": ["description"],
+                "all_classes": ["description", "entity"],
+            }
+        ],
+        tokenizer,
+        task,
+        config,
+    )
+    assert rows[0]["prompt_token_ids"] == [1, 2]
+    assert tokenizer.chat_calls == []
 
 
 def test_chat_policy_reports_missing_template(config):
