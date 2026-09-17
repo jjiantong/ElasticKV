@@ -12,15 +12,10 @@ import aiohttp
 from .utils import write_jsonl
 
 
-async def _one(
-    session: aiohttp.ClientSession,
-    semaphore: asyncio.Semaphore,
-    endpoint: str,
+def build_request_payload(
     config: Mapping[str, Any],
     task: Mapping[str, Any],
     row: Mapping[str, Any],
-    input_hash: str,
-    protocol_hash: str,
 ) -> dict[str, Any]:
     payload = {
         "model": config["model"]["model_id"],
@@ -32,6 +27,23 @@ async def _one(
         "seed": config["generation"]["seed"],
         "stream": False,
     }
+    for field in ("min_tokens", "stop_token_ids"):
+        if field in row:
+            payload[field] = row[field]
+    return payload
+
+
+async def _one(
+    session: aiohttp.ClientSession,
+    semaphore: asyncio.Semaphore,
+    endpoint: str,
+    config: Mapping[str, Any],
+    task: Mapping[str, Any],
+    row: Mapping[str, Any],
+    input_hash: str,
+    protocol_hash: str,
+) -> dict[str, Any]:
+    payload = build_request_payload(config, task, row)
     status, error, body, finish_reason = None, None, None, None
     started = time.perf_counter()
     async with semaphore:

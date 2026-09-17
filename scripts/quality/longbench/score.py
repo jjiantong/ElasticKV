@@ -1,9 +1,10 @@
-"""Score complete predictions with the frozen official selected-8 metrics."""
+"""Score complete predictions with frozen official LongBench v1 metrics."""
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 from .official_metrics import (
     RULES,
@@ -11,7 +12,8 @@ from .official_metrics import (
     process_prediction,
     score_example,
 )
-from .utils import read_jsonl, write_json, write_jsonl
+from .recovery import validate_scoring_artifacts
+from .utils import write_json, write_jsonl
 
 METRIC_SCHEMA = 1
 
@@ -25,51 +27,33 @@ def score_run(
     predictions_path: str | Path,
     run_dir: str | Path,
     run_manifest: Mapping[str, Any],
+    *,
+    allowed_statuses: frozenset[str] = frozenset({"success"}),
 ) -> dict[str, Any]:
-    expected_run = {
-        "experiment_id": config["experiment"]["id"],
-        "suite_id": config["suite"]["id"],
-        "model_id": config["model"]["model_id"],
-        "mode": config["mode"]["id"],
-        "status": "success",
-    }
-    for key, value in expected_run.items():
-        if run_manifest.get(key) != value:
-            raise ValueError(f"run manifest mismatch: {key}")
-    predictions = read_jsonl(predictions_path)
-    indexed = {}
-    for prediction in predictions:
-        key = (prediction.get("task"), prediction.get("source_index"))
-        if key in indexed:
-            raise ValueError(f"duplicate prediction: {key}")
-        indexed[key] = prediction
+    validation = validate_scoring_artifacts(
+        config,
+        tasks,
+        prepared,
+        predictions_path,
+        run_dir,
+        run_manifest,
+        allowed_statuses=allowed_statuses,
+    )
+    indexed = validation["indexed"]
     per_example, summaries = [], []
     for task in tasks:
         task_id = task["id"]
         rows, prepared_manifest = prepared[task_id]
-        if run_manifest.get("protocols", {}).get(task_id) != prepared_manifest[
-            "protocol_sha256"
-        ]:
-            raise ValueError(f"{task_id}: run manifest protocol mismatch")
-        expected_indices = [row["source_index"] for row in rows]
-        actual = [
-            key[1] for key in indexed if key[0] == task_id
-        ]
-        if len(actual) != len(expected_indices) or set(actual) != set(expected_indices):
-            raise ValueError(f"{task_id}: prediction count/source indices mismatch")
         scores = []
         for row in rows:
             prediction = indexed[(task_id, row["source_index"])]
-            if prediction.get("error"):
-                raise ValueError(f"{task_id}: failed prediction cannot be scored")
-            if prediction.get("prepared_input_sha256") != prepared_manifest[
-                "prepared_input_sha256"
-            ]:
-                raise ValueError(f"{task_id}: prediction input hash mismatch")
-            if prediction.get("protocol_sha256") != prepared_manifest["protocol_sha256"]:
-                raise ValueError(f"{task_id}: prediction protocol hash mismatch")
             raw = prediction["raw_generated_text"]
-            score = score_example(task_id, raw, row["answers"])
+            score = score_example(
+                task_id,
+                raw,
+                row["answers"],
+                all_classes=row.get("all_classes"),
+            )
             scores.append(score)
             per_example.append(
                 {
