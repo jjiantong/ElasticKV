@@ -19,6 +19,7 @@ from scripts.quality.longbench.official_metrics import RULES
 from .conftest import CONFIG
 
 FULL_CONFIG = CONFIG.parent / "experiment_full_21.yaml"
+ELASTIC_FULL_CONFIG = CONFIG.parent / "experiment_full21_elastickv.yaml"
 
 
 def test_config_resolves_frozen_tasks_and_prompt_budgets():
@@ -55,3 +56,31 @@ def test_full_standard_suite_resolves_all_4750_examples():
         task["id"]: (task["metric"], task["postprocess"] == "first_line")
         for task in tasks
     } == RULES
+
+
+@pytest.mark.parametrize(
+    "model",
+    ("llama31_8b_instruct", "qwen3_8b"),
+)
+@pytest.mark.parametrize(
+    "mode",
+    ("native_fp16", "native_fp8_e5m2", "native_fp8_e4m3", "all_base"),
+)
+def test_full_standard_static_matrix_resolves(model, mode):
+    config = resolve_config(FULL_CONFIG, model, mode)
+    assert config["model"]["id"] == model
+    assert config["mode"]["id"] == mode
+
+
+@pytest.mark.parametrize("model", ("llama31_8b_instruct", "qwen3_8b"))
+def test_full_standard_elastickv_models_resolve(model):
+    config = resolve_config(ELASTIC_FULL_CONFIG, model, "elastickv")
+    assert config["model"]["id"] == model
+    assert config["mode"]["id"] == "elastickv"
+
+
+def test_qwen_chat_kwargs_are_scoped_to_full21():
+    full = resolve_config(FULL_CONFIG, "qwen3_8b", "native_fp16")
+    selected8 = resolve_config(CONFIG, "qwen3_8b", "native_fp16")
+    assert full["model"]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert "chat_template_kwargs" not in selected8["model"]
