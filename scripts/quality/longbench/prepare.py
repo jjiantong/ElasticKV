@@ -40,13 +40,18 @@ def uses_chat_wrapper(config: Mapping[str, Any], task: Mapping[str, Any]) -> boo
     )
 
 
-def _apply_chat_template(tokenizer: Any, prompt: str) -> list[int]:
+def _apply_chat_template(
+    tokenizer: Any,
+    prompt: str,
+    chat_template_kwargs: Mapping[str, Any] | None = None,
+) -> list[int]:
     return [
         int(value)
         for value in tokenizer.apply_chat_template(
             [{"role": "user", "content": prompt}],
             tokenize=True,
             add_generation_prompt=True,
+            **(chat_template_kwargs or {}),
         )
     ]
 
@@ -56,8 +61,9 @@ def _chat_prompt_ids(
     prompt: str,
     raw_ids: Sequence[int],
     maximum: int,
+    chat_template_kwargs: Mapping[str, Any] | None = None,
 ) -> tuple[list[int], list[int], bool]:
-    original = _apply_chat_template(tokenizer, prompt)
+    original = _apply_chat_template(tokenizer, prompt, chat_template_kwargs)
     if len(original) <= maximum:
         return original, original, False
 
@@ -68,7 +74,9 @@ def _chat_prompt_ids(
     while raw_budget > 0:
         candidate_ids, _ = middle_truncate(raw_ids, raw_budget)
         candidate_prompt = tokenizer.decode(candidate_ids, skip_special_tokens=True)
-        candidate = _apply_chat_template(tokenizer, candidate_prompt)
+        candidate = _apply_chat_template(
+            tokenizer, candidate_prompt, chat_template_kwargs
+        )
         excess = len(candidate) - maximum
         if excess <= 0:
             # Recover any token unnecessarily reserved by decode/re-tokenize
@@ -76,7 +84,9 @@ def _chat_prompt_ids(
             while raw_budget < min(len(raw_ids), maximum):
                 next_ids, _ = middle_truncate(raw_ids, raw_budget + 1)
                 next_prompt = tokenizer.decode(next_ids, skip_special_tokens=True)
-                next_candidate = _apply_chat_template(tokenizer, next_prompt)
+                next_candidate = _apply_chat_template(
+                    tokenizer, next_prompt, chat_template_kwargs
+                )
                 if len(next_candidate) > maximum:
                     break
                 raw_budget += 1
@@ -243,6 +253,7 @@ def build_rows(
                         prompt,
                         raw_ids,
                         task["max_prompt_tokens"],
+                        config["model"].get("chat_template_kwargs"),
                     )
                 else:
                     token_ids, original, truncated = _no_chat_prompt_ids(
@@ -328,6 +339,11 @@ def _protocol(
                 "truncation_policy": TRUNCATION_POLICY,
             }
         )
+        if (
+            uses_chat_wrapper(config, task)
+            and config["model"].get("chat_template_kwargs") is not None
+        ):
+            protocol["chat_template_kwargs"] = config["model"]["chat_template_kwargs"]
     if task["id"] == "samsum":
         protocol["task_generation"] = "official_samsum_min_one_newline_stop"
     return hash_json(protocol)
@@ -363,6 +379,8 @@ def prepare_task(
         **revisions,
         **_hashes(rows),
     }
+    if "chat_template_kwargs" in config["model"]:
+        manifest["chat_template_kwargs"] = config["model"]["chat_template_kwargs"]
     manifest["protocol_sha256"] = _protocol(config, task, manifest)
     write_json(manifest_path, manifest)
     return manifest
@@ -413,6 +431,8 @@ def validate_prepared(
         "max_new_tokens": task["max_new_tokens"],
         "max_prompt_tokens": task["max_prompt_tokens"],
     }
+    if "chat_template_kwargs" in config["model"]:
+        expected["chat_template_kwargs"] = config["model"]["chat_template_kwargs"]
     for key, value in expected.items():
         if manifest.get(key) != value:
             raise ValueError(f"{task['id']} prepared manifest mismatch: {key}")

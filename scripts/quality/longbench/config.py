@@ -166,6 +166,17 @@ def _model(path: Path) -> dict[str, Any]:
     return model
 
 
+def _chat_template_kwargs(value: Any, context: str) -> dict[str, Any]:
+    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
+        raise ConfigError(f"{context} must be a mapping")
+    reserved = {"messages", "tokenize", "add_generation_prompt"} & value.keys()
+    if reserved:
+        raise ConfigError(
+            f"{context} contains reserved fields: {', '.join(sorted(reserved))}"
+        )
+    return copy.deepcopy(value)
+
+
 def _mode(path: Path) -> dict[str, Any]:
     return _fields(
         _document(path, "mode"), {"id", "display_name"}, f"{path}:mode"
@@ -269,13 +280,30 @@ def resolve_config(path: str | Path, model_name: str, mode_name: str) -> dict[st
         root["experiment"],
         {"id", "display_name", "suite", "models", "modes"},
         "experiment",
-        {"prompt_policy"},
+        {"prompt_policy", "model_chat_template_kwargs"},
     )
     prompt_policy = experiment.get("prompt_policy", "official_raw")
     if prompt_policy not in {"official_raw", "model_chat_template"}:
         raise ConfigError(f"unknown prompt policy: {prompt_policy}")
     model_paths = _fields(experiment["models"], set(), "experiment.models", set(experiment["models"]))
     mode_paths = _fields(experiment["modes"], set(), "experiment.modes", set(experiment["modes"]))
+    model_chat_template_kwargs = experiment.get("model_chat_template_kwargs", {})
+    if not isinstance(model_chat_template_kwargs, dict) or not all(
+        isinstance(key, str) for key in model_chat_template_kwargs
+    ):
+        raise ConfigError("experiment.model_chat_template_kwargs must be a mapping")
+    unknown_chat_models = model_chat_template_kwargs.keys() - model_paths.keys()
+    if unknown_chat_models:
+        raise ConfigError(
+            "experiment.model_chat_template_kwargs has unknown models: "
+            f"{', '.join(sorted(unknown_chat_models))}"
+        )
+    model_chat_template_kwargs = {
+        name: _chat_template_kwargs(
+            kwargs, f"experiment.model_chat_template_kwargs.{name}"
+        )
+        for name, kwargs in model_chat_template_kwargs.items()
+    }
     if model_name not in model_paths or mode_name not in mode_paths:
         raise ConfigError(f"unknown model/mode: {model_name}/{mode_name}")
     generation = _fields(
@@ -297,6 +325,8 @@ def resolve_config(path: str | Path, model_name: str, mode_name: str) -> dict[st
     maxlens = _load(base / "upstream/dataset2maxlen.json")
     suite = _suite(_path(base, experiment["suite"], "suite"), base, prompts, maxlens)
     model = _model(_path(base, model_paths[model_name], "model"))
+    if model_name in model_chat_template_kwargs:
+        model["chat_template_kwargs"] = model_chat_template_kwargs[model_name]
     mode = _mode(_path(base, mode_paths[mode_name], "mode"))
     if model["id"] != model_name or mode["id"] != mode_name:
         raise ConfigError("selected model/mode ID differs from referenced file")

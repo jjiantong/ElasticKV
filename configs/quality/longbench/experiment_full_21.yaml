@@ -9,8 +9,15 @@ experiment:
   suite: suites/full_21_tasks.yaml
   models:
     llama31_8b_instruct: models/llama31_8b_instruct.yaml
+    qwen3_8b: models/qwen3_8b.yaml
+  model_chat_template_kwargs:
+    qwen3_8b:
+      enable_thinking: false
   modes:
     native_fp16: modes/native_fp16.yaml
+    native_fp8_e5m2: modes/native_fp8_e5m2.yaml
+    native_fp8_e4m3: modes/native_fp8_e4m3.yaml
+    all_base: modes/all_base.yaml
 
 generation:
   temperature: 0.0
