@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """High-Performance Triton-only Attention layer."""
 
+import time
 from dataclasses import dataclass
 from typing import ClassVar
 
@@ -42,6 +43,7 @@ from vllm.v1.attention.ops.triton_unified_attention import (
     unified_attention as native_unified_attention,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.runtime_overhead_profile import get_runtime_overhead_profile
 
 logger = init_logger(__name__)
 
@@ -202,6 +204,7 @@ class ElasticTritonAttentionMetadataBuilder(
         device: torch.device,
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        self._runtime_overhead_profile = get_runtime_overhead_profile()
 
         self.block_size = kv_cache_spec.block_size
 
@@ -310,12 +313,21 @@ class ElasticTritonAttentionMetadataBuilder(
         max_seq_len = common_attn_metadata.max_seq_len
         query_start_loc = common_attn_metadata.query_start_loc
         seq_lens = common_attn_metadata.seq_lens
+        slot_mapping = common_attn_metadata.slot_mapping
+        runtime_profile = getattr(self, "_runtime_overhead_profile", None)
+        backend_lowering_t0_ns: int | None = None
+        if (
+            runtime_profile is not None
+            and runtime_profile.armed
+            and runtime_profile.metadata_measurement_active
+        ):
+            runtime_profile.backend_elastic_lowering_calls += 1
+            backend_lowering_t0_ns = time.monotonic_ns()
         block_table_tensor = (
             common_attn_metadata.elastic_block_table_tensor
             if common_attn_metadata.elastic_block_table_tensor is not None
             else common_attn_metadata.block_table_tensor
         )
-        slot_mapping = common_attn_metadata.slot_mapping
         pair_mode_table = common_attn_metadata.pair_mode_table
         has_base_seq = common_attn_metadata.has_base_seq
         elastic_layout_kind = common_attn_metadata.elastic_layout_kind
@@ -331,6 +343,13 @@ class ElasticTritonAttentionMetadataBuilder(
             common_attn_metadata.elastic_single_interval_structured
         )
         batch_has_base = common_attn_metadata.batch_has_base
+        if backend_lowering_t0_ns is not None:
+            backend_lowering_elapsed_ns = (
+                time.monotonic_ns() - backend_lowering_t0_ns
+            )
+            runtime_profile.backend_elastic_lowering_time_ns += (
+                backend_lowering_elapsed_ns
+            )
 
         use_cascade = common_prefix_len > 0
         prefix_scheduler_metadata = None

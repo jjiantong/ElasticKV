@@ -70,6 +70,10 @@ def _install_offloading_connector_stubs():
         _ensure_package(name)
 
     _install_logger_stub()
+    _load_module(
+        "vllm.v1.runtime_overhead_profile",
+        ROOT / "vllm/v1/runtime_overhead_profile.py",
+    )
 
     attention_layer_mod = types.ModuleType("vllm.attention.layer")
     attention_layer_mod.Attention = object
@@ -1204,6 +1208,57 @@ def test_restore_debug_counters_are_disabled_by_default(monkeypatch):
     assert worker._elastic_restore_completion_events_total == 0
     assert worker._elastic_restore_batched_jobs_completed == 0
     assert worker._elastic_restore_batched_jobs_failed == 0
+
+
+def test_runtime_profile_counts_only_successful_async_restore_issue(monkeypatch):
+    monkeypatch.delenv("ELASTICKV_RUNTIME_OVERHEAD_PROFILE", raising=False)
+    module = _install_offloading_connector_stubs()
+    profile_cls = sys.modules[
+        "vllm.v1.runtime_overhead_profile"
+    ].RuntimeOverheadProfile
+
+    restore_target = module.ElasticKVRestoreTarget(
+        request_id="req-a",
+        pair_id=1,
+        pair_id_in_req=0,
+        pair_cpu_block_id1=10,
+        pair_cpu_block_sub_index1=0,
+        pair_cpu_block_id2=11,
+        pair_cpu_block_sub_index2=1,
+        target_gpu_block_id1=100,
+        target_gpu_block_id2=101,
+        operation_id=300,
+    )
+    metadata = module.OffloadingConnectorMetadata(
+        reqs_to_load={},
+        reqs_to_store={},
+        elastic_backup_targets={},
+        elastic_restore_tasks=[restore_target],
+    )
+
+    success_profile = profile_cls()
+    success_profile.arm()
+    success_worker = module.OffloadingConnectorWorker(_make_spec(manager=None))
+    success_worker._runtime_overhead_profile = success_profile
+    # Constructing the scheduler intent/worker metadata is not an async issue.
+    assert success_profile.successful_promotion_issue_count == 0
+    assert success_profile.promoted_pairs == 0
+    success_worker.start_kv_transfers(metadata)
+    assert success_profile.async_issue_calls == 1
+    assert success_profile.async_issue_time_ns > 0
+    assert success_profile.successful_promotion_issue_count == 1
+    assert success_profile.promoted_pairs == 1
+
+    failure_profile = profile_cls()
+    failure_profile.arm()
+    failure_worker = module.OffloadingConnectorWorker(_make_spec(manager=None))
+    failure_worker._runtime_overhead_profile = failure_profile
+    failure_worker.worker.transfer_async = lambda job_id, spec: False
+    failure_worker.start_kv_transfers(metadata)
+    assert failure_profile.async_issue_calls == 1
+    assert failure_profile.async_issue_time_ns > 0
+    assert failure_profile.successful_promotion_issue_count == 0
+    assert failure_profile.promoted_pairs == 0
 
 
 def test_restore_debug_counters_track_submit_failures_when_enabled(monkeypatch):

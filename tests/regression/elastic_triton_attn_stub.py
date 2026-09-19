@@ -83,6 +83,10 @@ def _install_backend_stubs() -> None:
     _ensure_package("vllm.v1.kv_cache_interface")
     _ensure_package("vllm.v1.metrics")
     _install_logger_stub()
+    _load_module(
+        "vllm.v1.runtime_overhead_profile",
+        ROOT / "vllm/v1/runtime_overhead_profile.py",
+    )
 
     config_mod = sys.modules["vllm.config"]
 
@@ -555,6 +559,56 @@ def test_structured_builder_alignment_and_dispatch_contract():
     assert not builder.supports_single_interval_structured(
         num_seqs=9, max_query_len=1
     )
+
+
+def test_runtime_profile_backend_lowering_excludes_unarmed_startup_calls():
+    _install_backend_stubs()
+    module = _load_module(
+        "vllm.v1.attention.backends.elastic_triton_attn_runtime_profile",
+        ROOT / "vllm/v1/attention/backends/elastic_triton_attn.py",
+    )
+    profile = sys.modules[
+        "vllm.v1.runtime_overhead_profile"
+    ].RuntimeOverheadProfile()
+    builder = object.__new__(module.ElasticTritonAttentionMetadataBuilder)
+    builder._runtime_overhead_profile = profile
+    builder.device = torch.device("cpu")
+    builder.seq_threshold_3D = 8
+    builder.num_par_softmax_segments = 2
+    builder.softmax_segm_output = torch.empty(1)
+    builder.softmax_segm_max = torch.empty(1)
+    builder.softmax_segm_expsum = torch.empty(1)
+
+    common = types.SimpleNamespace(
+        num_actual_tokens=1,
+        max_query_len=1,
+        max_seq_len=1,
+        query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
+        seq_lens=torch.tensor([1], dtype=torch.int32),
+        block_table_tensor=torch.tensor([[1]], dtype=torch.int32),
+        elastic_block_table_tensor=None,
+        slot_mapping=torch.tensor([0], dtype=torch.int64),
+        pair_mode_table=None,
+        has_base_seq=None,
+        elastic_layout_kind=None,
+        elastic_base_prefix_pair_count=None,
+        prefix_tail_seq=None,
+        elastic_base_interval_begin=None,
+        elastic_base_interval_end=None,
+        elastic_single_interval_structured=False,
+        batch_has_base=False,
+    )
+
+    # Startup/dummy construction before the first real schedule is not counted.
+    builder.build(common_prefix_len=0, common_attn_metadata=common)
+    assert profile.backend_elastic_lowering_calls == 0
+
+    profile.arm()
+    profile.metadata_measurement_active = True
+    builder.build(common_prefix_len=0, common_attn_metadata=common)
+    profile.metadata_measurement_active = False
+    assert profile.backend_elastic_lowering_calls == 1
+    assert profile.backend_elastic_lowering_time_ns > 0
 
 
 def test_build_prefix_tail_exec_metadata_single_full_tail():

@@ -70,6 +70,7 @@ from vllm.v1.metrics.perf import ModelMetrics, PerfStats
 from vllm.v1.metrics.stats import PrefixCacheStats, SchedulerStats
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
+from vllm.v1.runtime_overhead_profile import get_runtime_overhead_profile
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
 from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.utils import record_function_or_nullcontext
@@ -205,6 +206,7 @@ class Scheduler(SchedulerInterface):
             _elastic_hotpath_timing_debug_enabled_from_env()
         )
         self._hotpath_timing_stats = {} if self._hotpath_timing_debug else None
+        self._runtime_overhead_profile = get_runtime_overhead_profile()
         self._last_closed_loop_debug_log_at: float | None = None
         self._run_summary_prev_busy = False
         self._run_summary_seen_activity = False
@@ -583,6 +585,11 @@ class Scheduler(SchedulerInterface):
         )
 
         if not guard_skipped:
+            runtime_profile = getattr(self, "_runtime_overhead_profile", None)
+            probe_t0_ns: int | None = None
+            if runtime_profile is not None and runtime_profile.armed:
+                runtime_profile.shortage_probe_calls += 1
+                probe_t0_ns = time.monotonic_ns()
             token_budget = self.max_num_scheduled_tokens
             for request in self.running:
                 if token_budget <= 0:
@@ -602,6 +609,9 @@ class Scheduler(SchedulerInterface):
                     )
                 )
             shortage_blocks = max(0, required_new_blocks - free_blocks_before_schedule)
+            if probe_t0_ns is not None:
+                probe_elapsed_ns = time.monotonic_ns() - probe_t0_ns
+                runtime_profile.shortage_probe_time_ns += probe_elapsed_ns
 
         if getattr(self, "_hotpath_timing_debug", False):
             stats = self._hotpath_timing_stats
@@ -641,6 +651,11 @@ class Scheduler(SchedulerInterface):
         if shortage_blocks <= 0:
             return False, 0
 
+        runtime_profile = getattr(self, "_runtime_overhead_profile", None)
+        planning_t0_ns: int | None = None
+        if runtime_profile is not None and runtime_profile.armed:
+            runtime_profile.demotion_planning_calls += 1
+            planning_t0_ns = time.monotonic_ns()
         target_pairs = max(
             shortage_blocks,
             HOTPATH_DEMOTION_MIN_BATCH_PAIRS,
@@ -662,6 +677,9 @@ class Scheduler(SchedulerInterface):
                     "hotpath_demotion_collect_filter",
                     time.perf_counter() - collect_filter_t0,
                 )
+                if planning_t0_ns is not None:
+                    planning_elapsed_ns = time.monotonic_ns() - planning_t0_ns
+                    runtime_profile.demotion_planning_time_ns += planning_elapsed_ns
                 return True, 0
 
             valid_candidates = self.kv_cache_manager.filter_hotpath_demotion_candidates(
@@ -679,6 +697,9 @@ class Scheduler(SchedulerInterface):
                 request_historical_frontiers=request_historical_frontiers,
             )
             if not candidates:
+                if planning_t0_ns is not None:
+                    planning_elapsed_ns = time.monotonic_ns() - planning_t0_ns
+                    runtime_profile.demotion_planning_time_ns += planning_elapsed_ns
                 return True, 0
 
             valid_candidates = self.kv_cache_manager.filter_hotpath_demotion_candidates(
@@ -686,19 +707,39 @@ class Scheduler(SchedulerInterface):
                 request_historical_frontiers=request_historical_frontiers,
             )
         if not valid_candidates:
+            if planning_t0_ns is not None:
+                planning_elapsed_ns = time.monotonic_ns() - planning_t0_ns
+                runtime_profile.demotion_planning_time_ns += planning_elapsed_ns
             return True, 0
 
         if self._hotpath_native_full_demoter is None:
+            if planning_t0_ns is not None:
+                planning_elapsed_ns = time.monotonic_ns() - planning_t0_ns
+                runtime_profile.demotion_planning_time_ns += planning_elapsed_ns
             if self._closed_loop_debug_enabled:
                 self._hotpath_demotion_failed_steps += 1
             return True, 0
 
+        pair_gpu_block_id1 = [
+            candidate.pair_gpu_block_id1 for candidate in valid_candidates
+        ]
+        pair_gpu_block_id2 = [
+            candidate.pair_gpu_block_id2 for candidate in valid_candidates
+        ]
+        if planning_t0_ns is not None:
+            planning_elapsed_ns = time.monotonic_ns() - planning_t0_ns
+            runtime_profile.demotion_planning_time_ns += planning_elapsed_ns
+
+        transition_t0_ns: int | None = None
+        if runtime_profile is not None and runtime_profile.armed:
+            runtime_profile.demotion_transition_invocations += 1
+            transition_t0_ns = time.monotonic_ns()
         try:
             if self._hotpath_timing_debug:
                 demoter_t0 = time.perf_counter()
                 metrics = self._hotpath_native_full_demoter(
-                    [candidate.pair_gpu_block_id1 for candidate in valid_candidates],
-                    [candidate.pair_gpu_block_id2 for candidate in valid_candidates],
+                    pair_gpu_block_id1,
+                    pair_gpu_block_id2,
                 )
                 self._record_hotpath_total_time(
                     "hotpath_demotion_demoter_wall_time",
@@ -723,15 +764,21 @@ class Scheduler(SchedulerInterface):
                         )
             else:
                 metrics = self._hotpath_native_full_demoter(
-                    [candidate.pair_gpu_block_id1 for candidate in valid_candidates],
-                    [candidate.pair_gpu_block_id2 for candidate in valid_candidates],
+                    pair_gpu_block_id1,
+                    pair_gpu_block_id2,
                 )
-        except Exception as exc:
+        except Exception:
+            if transition_t0_ns is not None:
+                transition_elapsed_ns = time.monotonic_ns() - transition_t0_ns
+                runtime_profile.demotion_transition_time_ns += transition_elapsed_ns
             if self._closed_loop_debug_enabled:
                 self._hotpath_demotion_failed_steps += 1
             raise
 
         if not bool(metrics.get("success", True)):
+            if transition_t0_ns is not None:
+                transition_elapsed_ns = time.monotonic_ns() - transition_t0_ns
+                runtime_profile.demotion_transition_time_ns += transition_elapsed_ns
             if self._closed_loop_debug_enabled:
                 self._ensure_run_summary_fields_initialized()
                 self._hotpath_demotion_failed_steps += 1
@@ -755,6 +802,13 @@ class Scheduler(SchedulerInterface):
                     request_historical_frontiers=request_historical_frontiers,
                 )
             )
+
+        if transition_t0_ns is not None:
+            transition_elapsed_ns = time.monotonic_ns() - transition_t0_ns
+            runtime_profile.demotion_transition_time_ns += transition_elapsed_ns
+            if demoted_pairs > 0:
+                runtime_profile.successful_demotion_batches += 1
+                runtime_profile.demoted_pairs += demoted_pairs
 
         if self._closed_loop_debug_enabled:
             self._ensure_run_summary_fields_initialized()
@@ -1336,6 +1390,10 @@ class Scheduler(SchedulerInterface):
             time.perf_counter() if self._hotpath_timing_debug else None
         )
         self._scheduler_steps += 1
+        runtime_profile = self._runtime_overhead_profile
+        if runtime_profile is not None:
+            runtime_profile.arm()
+            runtime_profile.scheduler_steps += 1
         if (
             self._closed_loop_debug_enabled or self._hotpath_timing_debug
         ) and (
@@ -2032,39 +2090,42 @@ class Scheduler(SchedulerInterface):
         scheduled_req_ids_in_order = list(num_scheduled_tokens)
         scheduled_req_ids = set(scheduled_req_ids_in_order)
 
-        if self._hotpath_timing_debug:
-            elastic_metadata_t0 = time.perf_counter()
-            elastic_attention_request_metadata = {
-                req_id: metadata
-                for req_id in num_scheduled_tokens
-                if (
-                    metadata := self.kv_cache_manager.get_elastic_attention_request_metadata(
+        legacy_elastic_metadata_t0 = (
+            time.perf_counter() if self._hotpath_timing_debug else None
+        )
+        runtime_elastic_metadata_t0_ns: int | None = None
+        if runtime_profile is not None:
+            runtime_profile.scheduler_elastic_metadata_calls += 1
+            runtime_elastic_metadata_t0_ns = time.monotonic_ns()
+        elastic_attention_request_metadata = {
+            req_id: metadata
+            for req_id in num_scheduled_tokens
+            if (
+                metadata := (
+                    self.kv_cache_manager.get_elastic_attention_request_metadata(
                         req_id,
                         historical_computed_frontier=historical_computed_frontiers.get(
                             req_id, 0
                         ),
                     )
                 )
-                is not None
-            }
+            )
+            is not None
+        }
+        runtime_elastic_metadata_elapsed_ns: int | None = None
+        if runtime_elastic_metadata_t0_ns is not None:
+            runtime_elastic_metadata_elapsed_ns = (
+                time.monotonic_ns() - runtime_elastic_metadata_t0_ns
+            )
+        if legacy_elastic_metadata_t0 is not None:
             self._record_hotpath_time(
                 "running_elastic_attention_metadata",
-                time.perf_counter() - elastic_metadata_t0,
+                time.perf_counter() - legacy_elastic_metadata_t0,
             )
-        else:
-            elastic_attention_request_metadata = {
-                req_id: metadata
-                for req_id in num_scheduled_tokens
-                if (
-                    metadata := self.kv_cache_manager.get_elastic_attention_request_metadata(
-                        req_id,
-                        historical_computed_frontier=historical_computed_frontiers.get(
-                            req_id, 0
-                        ),
-                    )
-                )
-                is not None
-            }
+        if runtime_elastic_metadata_elapsed_ns is not None:
+            runtime_profile.scheduler_elastic_metadata_time_ns += (
+                runtime_elastic_metadata_elapsed_ns
+            )
 
         scheduled_base_ready_req_ids_in_order: list[str] = []
         for req_id, readiness in scheduled_req_readiness.items():
@@ -2083,6 +2144,10 @@ class Scheduler(SchedulerInterface):
                 self._base_ready_pairs_executed += num_base_pairs_executed
                 self._base_ready_blocks_executed += num_base_pairs_executed * 2
 
+        promotion_planning_t0_ns: int | None = None
+        if runtime_profile is not None:
+            runtime_profile.promotion_planning_calls += 1
+            promotion_planning_t0_ns = time.monotonic_ns()
         if shortage_blocks > 0:
             extra_blocks = max(0, demoted_pairs_this_step - shortage_blocks)
             self.demotion_reserve_blocks = max(
@@ -2138,6 +2203,13 @@ class Scheduler(SchedulerInterface):
                         self._run_summary_restore_pairs_submitted_sum += (
                             restore_pairs_submitted
                         )
+        if promotion_planning_t0_ns is not None:
+            promotion_planning_elapsed_ns = (
+                time.monotonic_ns() - promotion_planning_t0_ns
+            )
+            runtime_profile.promotion_planning_time_ns += (
+                promotion_planning_elapsed_ns
+            )
         self.kv_cache_manager.maybe_log_backup_debug_summary()
         step_exact_ready_requests = sum(
             readiness == ElasticRequestReadiness.EXACT_READY
@@ -3285,6 +3357,15 @@ class Scheduler(SchedulerInterface):
         return spec_decoding_stats
 
     def shutdown(self) -> None:
+        runtime_profile = getattr(self, "_runtime_overhead_profile", None)
+        if runtime_profile is not None:
+            runtime_profile.native_preemptions = self._native_preempt_count
+            summary = runtime_profile.claim_summary(
+                source="engine_core",
+                tensor_parallel_size=self.parallel_config.tensor_parallel_size,
+            )
+            if summary is not None:
+                logger.info("%s", summary)
         if self.kv_event_publisher:
             self.kv_event_publisher.shutdown()
         if self.connector is not None:

@@ -49,6 +49,7 @@ from vllm.v1.kv_offload.spec import OffloadingSpec
 from vllm.v1.kv_offload.worker.worker import OffloadingWorker, TransferSpec
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
+from vllm.v1.runtime_overhead_profile import get_runtime_overhead_profile
 
 ReqId = str
 
@@ -260,6 +261,7 @@ class OffloadingConnectorScheduler:
             os.environ.get("ELASTICKV_HOTPATH_TIMING_DEBUG", "") == "1"
         )
         self._hotpath_timing_stats = {} if self._hotpath_timing_debug else None
+        self._runtime_overhead_profile = get_runtime_overhead_profile()
         self._elastic_backup_enabled = True
         # Dense internal DP owns one scheduler connector per replica. Only TP
         # workers participate in a logical Elastic backup/reload operation.
@@ -773,6 +775,11 @@ class OffloadingConnectorScheduler:
         self, scheduler_output: SchedulerOutput
     ) -> KVConnectorMetadata:
         meta_t0 = time.perf_counter() if self._hotpath_timing_debug else None
+        runtime_profile = getattr(self, "_runtime_overhead_profile", None)
+        restore_source_prep_t0_ns: int | None = None
+        if runtime_profile is not None and runtime_profile.armed:
+            runtime_profile.restore_source_prep_calls += 1
+            restore_source_prep_t0_ns = time.monotonic_ns()
         (
             elastic_restore_targets,
             elastic_restore_missing_backing,
@@ -780,6 +787,13 @@ class OffloadingConnectorScheduler:
         ) = self._prepare_elastic_restore_sources(
             scheduler_output.elastic_restore_tasks
         )
+        if restore_source_prep_t0_ns is not None:
+            restore_source_prep_elapsed_ns = (
+                time.monotonic_ns() - restore_source_prep_t0_ns
+            )
+            runtime_profile.restore_source_prep_time_ns += (
+                restore_source_prep_elapsed_ns
+            )
         (
             reqs_to_store,
             elastic_backup_targets,
@@ -899,6 +913,7 @@ class OffloadingConnectorWorker:
         self.spec = spec
         self.worker = OffloadingWorker()
         self._backup_restore_debug_enabled = _backup_restore_debug_enabled_from_env()
+        self._runtime_overhead_profile = get_runtime_overhead_profile()
         self._elastic_backup_enabled = True
 
         self._job_counter = 0
@@ -1080,7 +1095,15 @@ class OffloadingConnectorWorker:
             store=False,
             elastic_restore_targets=restore_targets,
         )
+        runtime_profile = getattr(self, "_runtime_overhead_profile", None)
+        async_issue_t0_ns: int | None = None
+        if runtime_profile is not None and runtime_profile.armed:
+            runtime_profile.async_issue_calls += 1
+            async_issue_t0_ns = time.monotonic_ns()
         success = self.worker.transfer_async(job_id, (src_spec, dst_spec))
+        if async_issue_t0_ns is not None:
+            async_issue_elapsed_ns = time.monotonic_ns() - async_issue_t0_ns
+            runtime_profile.async_issue_time_ns += async_issue_elapsed_ns
         if not success:
             if self._backup_restore_debug_enabled:
                 self._elastic_restore_batched_jobs_failed += 1
@@ -1092,6 +1115,9 @@ class OffloadingConnectorWorker:
             return
 
         self._jobs[job_id] = job
+        if runtime_profile is not None and runtime_profile.armed:
+            runtime_profile.successful_promotion_issue_count += 1
+            runtime_profile.promoted_pairs += len(restore_targets)
         if self._backup_restore_debug_enabled:
             block_count = len(target_gpu_block_ids)
             self._elastic_restore_jobs_submitted += 1

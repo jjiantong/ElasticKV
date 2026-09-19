@@ -165,6 +165,7 @@ from vllm.v1.outputs import (
     make_empty_encoder_model_runner_output,
 )
 from vllm.v1.pool.metadata import PoolingMetadata, PoolingStates
+from vllm.v1.runtime_overhead_profile import get_runtime_overhead_profile
 from vllm.v1.sample.logits_processor import LogitsProcessors, build_logitsprocs
 from vllm.v1.sample.logits_processor.interface import LogitsProcessor
 from vllm.v1.sample.metadata import SamplingMetadata
@@ -386,6 +387,25 @@ def _collect_base_req_rows_and_global_visible_pair_total(
             continue
         base_req_rows.append((req_idx, req_id, elastic_metadata))
     return base_req_rows, global_total_visible_pairs
+
+
+def _count_global_visible_pairs(
+    *,
+    scheduled_req_ids: Sequence[str | None],
+    seq_lens_cpu: torch.Tensor,
+    kernel_block_size: int,
+) -> int:
+    """Count visible logical pairs without constructing profiling-only data."""
+    total_visible_pairs = 0
+    for req_idx, req_id in enumerate(scheduled_req_ids):
+        if req_id is None:
+            continue
+        num_logical_blocks = cdiv(
+            int(seq_lens_cpu[req_idx].item()), kernel_block_size
+        )
+        if num_logical_blocks > 0:
+            total_visible_pairs += (num_logical_blocks + 1) // 2
+    return total_visible_pairs
 
 
 class GPUModelRunner(
@@ -804,6 +824,7 @@ class GPUModelRunner(
             os.environ.get("ELASTICKV_HOTPATH_TIMING_DEBUG", "") == "1"
         )
         self._hotpath_timing_stats = {} if self._hotpath_timing_debug else None
+        self._runtime_overhead_profile = get_runtime_overhead_profile()
         self._hotpath_timing_last_log_at: float | None = None
         self._hotpath_timing_interval_sec = 20.0
 
@@ -2097,6 +2118,20 @@ class GPUModelRunner(
         should_record_quality_exposure = (
             not for_cudagraph_capture and quality_exposure_stats_enabled()
         )
+        runtime_profile = getattr(self, "_runtime_overhead_profile", None)
+        should_record_runtime_profile_exposure = (
+            runtime_profile is not None
+            and runtime_profile.armed
+            and runtime_profile.metadata_measurement_active
+            and not for_cudagraph_capture
+        )
+        record_quality_exposure_inline = (
+            should_record_quality_exposure
+            and not should_record_runtime_profile_exposure
+        )
+        worker_elastic_metadata_t0_ns: int | None = None
+        if should_record_runtime_profile_exposure:
+            worker_elastic_metadata_t0_ns = time.monotonic_ns()
         global_base_visible_pairs_this_step = 0
         (
             base_req_rows,
@@ -2106,7 +2141,7 @@ class GPUModelRunner(
             requests=self.requests,
             seq_lens_cpu=self.seq_lens.cpu,
             kernel_block_size=kernel_block_size,
-            record_quality_exposure=should_record_quality_exposure,
+            record_quality_exposure=record_quality_exposure_inline,
         )
         base_reqs = [req_id for _, req_id, _ in base_req_rows]
         if base_reqs:
@@ -2216,7 +2251,7 @@ class GPUModelRunner(
                 if not has_base:
                     continue
                 batch_has_base = True
-                if should_record_quality_exposure:
+                if record_quality_exposure_inline:
                     global_base_visible_pairs_this_step += len(
                         visible_base_pair_ids
                     )
@@ -2570,6 +2605,26 @@ class GPUModelRunner(
                         self.device, non_blocking=True
                     )
 
+        if worker_elastic_metadata_t0_ns is not None:
+            worker_elastic_metadata_elapsed_ns = (
+                time.monotonic_ns() - worker_elastic_metadata_t0_ns
+            )
+            runtime_profile.worker_elastic_metadata_time_ns += (
+                worker_elastic_metadata_elapsed_ns
+            )
+
+        if should_record_runtime_profile_exposure:
+            global_total_visible_pairs_this_step = _count_global_visible_pairs(
+                scheduled_req_ids=scheduled_req_ids,
+                seq_lens_cpu=self.seq_lens.cpu,
+                kernel_block_size=kernel_block_size,
+            )
+            if base_reqs:
+                for row in prepared_base_rows:
+                    global_base_visible_pairs_this_step += len(
+                        row.visible_base_pair_ids
+                    )
+
         if should_record_base_exec_debug and base_reqs:
             assert base_interval_row_stats is not None
             pair_mode_table_built_batches = (
@@ -2634,6 +2689,12 @@ class GPUModelRunner(
                         global_total_visible_pairs_this_step
                     ),
                 )
+        if (
+            should_record_runtime_profile_exposure
+            and global_total_visible_pairs_this_step > 0
+        ):
+            runtime_profile.base_visible_pairs += global_base_visible_pairs_this_step
+            runtime_profile.total_visible_pairs += global_total_visible_pairs_this_step
 
         if self.model_config.enable_return_routed_experts:
             self.slot_mapping = slot_mapping_gid_0[:num_tokens].cpu().numpy()
@@ -4236,6 +4297,9 @@ class GPUModelRunner(
         scheduler_output: "SchedulerOutput",
         intermediate_tensors: IntermediateTensors | None = None,
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | IntermediateTensors | None:
+        runtime_profile = getattr(self, "_runtime_overhead_profile", None)
+        if runtime_profile is not None and runtime_profile.armed:
+            runtime_profile.worker_execute_calls += 1
         if self.execute_model_state is not None:
             raise RuntimeError(
                 "State error: sample_tokens() must be called "
@@ -4255,6 +4319,12 @@ class GPUModelRunner(
             )
 
         num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
+        if (
+            runtime_profile is not None
+            and runtime_profile.armed
+            and num_scheduled_tokens > 0
+        ):
+            runtime_profile.nonempty_model_steps += 1
         with (
             record_function_or_nullcontext("gpu_model_runner: preprocess"),
             self.synchronize_input_prep(),
@@ -4421,21 +4491,31 @@ class GPUModelRunner(
                 ubatch_slices=ubatch_slices_padded,
             )
 
-            attn_metadata, spec_decode_common_attn_metadata = (
-                self._build_attention_metadata(
-                    num_tokens=num_tokens_unpadded,
-                    num_tokens_padded=num_tokens_padded if pad_attn else None,
-                    num_reqs=num_reqs,
-                    num_reqs_padded=num_reqs_padded if pad_attn else None,
-                    max_query_len=max_num_scheduled_tokens,
-                    ubatch_slices=ubatch_slices_attn,
-                    logits_indices=logits_indices,
-                    use_spec_decode=use_spec_decode,
-                    num_scheduled_tokens=scheduler_output.num_scheduled_tokens,
-                    cascade_attn_prefix_lens=cascade_attn_prefix_lens,
-                    slot_mappings=slot_mappings_by_group,
-                )
+            measure_runtime_metadata = (
+                runtime_profile is not None and runtime_profile.armed
             )
+            if measure_runtime_metadata:
+                runtime_profile.worker_elastic_metadata_calls += 1
+                runtime_profile.metadata_measurement_active = True
+            try:
+                attn_metadata, spec_decode_common_attn_metadata = (
+                    self._build_attention_metadata(
+                        num_tokens=num_tokens_unpadded,
+                        num_tokens_padded=num_tokens_padded if pad_attn else None,
+                        num_reqs=num_reqs,
+                        num_reqs_padded=num_reqs_padded if pad_attn else None,
+                        max_query_len=max_num_scheduled_tokens,
+                        ubatch_slices=ubatch_slices_attn,
+                        logits_indices=logits_indices,
+                        use_spec_decode=use_spec_decode,
+                        num_scheduled_tokens=scheduler_output.num_scheduled_tokens,
+                        cascade_attn_prefix_lens=cascade_attn_prefix_lens,
+                        slot_mappings=slot_mappings_by_group,
+                    )
+                )
+            finally:
+                if measure_runtime_metadata:
+                    runtime_profile.metadata_measurement_active = False
 
             (
                 input_ids,

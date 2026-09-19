@@ -233,6 +233,10 @@ def _load_kv_cache_manager_module():
 
 def _install_scheduler_stubs():
     kv_manager_mod, _ = _load_kv_cache_manager_module()
+    _load_module(
+        "vllm.v1.runtime_overhead_profile",
+        ROOT / "vllm/v1/runtime_overhead_profile.py",
+    )
 
     envs_mod = types.ModuleType("vllm.envs")
     sys.modules["vllm.envs"] = envs_mod
@@ -1996,6 +2000,11 @@ def test_hotpath_native_full_demotion_helper_controls_flow():
     scheduler = object.__new__(scheduler_mod.Scheduler)
     scheduler._closed_loop_debug_enabled = True
     _init_hotpath_demotion_debug_fields(scheduler)
+    profile = sys.modules[
+        "vllm.v1.runtime_overhead_profile"
+    ].RuntimeOverheadProfile()
+    profile.arm()
+    scheduler._runtime_overhead_profile = profile
 
     callback_calls: list[tuple[list[int], list[int]]] = []
 
@@ -2080,6 +2089,10 @@ def test_hotpath_native_full_demotion_helper_controls_flow():
     assert scheduler._hotpath_demotion_demoted_pairs_sum == 2
     assert scheduler._hotpath_demotion_freed_blocks_sum == 2
     assert scheduler._hotpath_demotion_failed_steps == 0
+    assert profile.demotion_transition_invocations == 1
+    assert profile.successful_demotion_batches == 1
+    assert profile.demoted_pairs == 2
+    assert profile.demotion_transition_time_ns > 0
 
 
 def test_hotpath_native_full_demotion_helper_zero_candidates_and_waiting_skip_gate():
@@ -2087,6 +2100,11 @@ def test_hotpath_native_full_demotion_helper_zero_candidates_and_waiting_skip_ga
     scheduler = object.__new__(scheduler_mod.Scheduler)
     scheduler._closed_loop_debug_enabled = True
     _init_hotpath_demotion_debug_fields(scheduler)
+    profile = sys.modules[
+        "vllm.v1.runtime_overhead_profile"
+    ].RuntimeOverheadProfile()
+    profile.arm()
+    scheduler._runtime_overhead_profile = profile
     scheduler.kv_cache_manager = SimpleNamespace(
         collect_hotpath_demotion_candidate_pairs=lambda request_ids_in_victim_order, *, target_pairs, request_historical_frontiers=None: (),
         filter_hotpath_demotion_candidates=lambda candidates, *, request_historical_frontiers=None: (),
@@ -2104,6 +2122,10 @@ def test_hotpath_native_full_demotion_helper_zero_candidates_and_waiting_skip_ga
     assert scheduler._hotpath_demotion_attempt_steps == 1
     assert scheduler._hotpath_demotion_demoted_pairs_sum == 0
     assert scheduler._hotpath_demotion_failed_steps == 0
+    assert profile.demotion_planning_calls == 1
+    assert profile.demotion_transition_invocations == 0
+    assert profile.successful_demotion_batches == 0
+    assert profile.demoted_pairs == 0
 
     scheduler_source = (
         ROOT / "vllm/v1/core/sched/scheduler.py"
@@ -2117,6 +2139,11 @@ def test_hotpath_native_full_demotion_helper_gracefully_handles_layout_failure()
     scheduler = object.__new__(scheduler_mod.Scheduler)
     scheduler._closed_loop_debug_enabled = True
     _init_hotpath_demotion_debug_fields(scheduler)
+    profile = sys.modules[
+        "vllm.v1.runtime_overhead_profile"
+    ].RuntimeOverheadProfile()
+    profile.arm()
+    scheduler._runtime_overhead_profile = profile
 
     committed: list[list[int]] = []
 
@@ -2165,6 +2192,9 @@ def test_hotpath_native_full_demotion_helper_gracefully_handles_layout_failure()
     assert committed == []
     assert scheduler._hotpath_demotion_failed_steps == 1
     assert scheduler._hotpath_demotion_demoted_pairs_sum == 0
+    assert profile.demotion_transition_invocations == 1
+    assert profile.successful_demotion_batches == 0
+    assert profile.demoted_pairs == 0
 
 
 def test_hotpath_native_full_demotion_prefilters_stale_candidates_and_keeps_valid_ones():
