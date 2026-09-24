@@ -276,3 +276,10 @@ logs/
 # Re-apply generated Python exclusions after directory allow rules.
 **/__pycache__/
 *.py[cod]
+
+# MI355X canonical evaluation archive (mi355x_eval/): the archived research artifacts
+# are .csv / .log files that the global "Results" rules above would hide.  The archive
+# is data, not a run output directory, and its manifest.json lists every file, so the
+# whole directory is exempted here (narrow, path-scoped).
+!/mi355x_eval/
+!/mi355x_eval/**
