@@ -12,6 +12,10 @@ import torch
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.v1.attention.ops.static_fp8 import (
+    decode_e4m3fn,
+    scale_static_fp8_output,
+)
 
 logger = init_logger(__name__)
 float8_info = torch.finfo(current_platform.fp8_dtype())
@@ -105,7 +109,11 @@ def kernel_unified_attention_2d(
     USE_FP8: tl.constexpr,  # bool
     FP8_MIN: tl.constexpr = float8_info.min,
     FP8_MAX: tl.constexpr = float8_info.max,
+    STATIC_FP8_KV: tl.constexpr = False,
 ):
+    if STATIC_FP8_KV:
+        # Match FlashInfer: scale the FP32 QK result, not decoded FP16 K.
+        scale = scale * tl.load(k_scale)
     q_block_global_idx = tl.program_id(0)
     kv_head_idx = tl.program_id(1)
 
@@ -232,9 +240,17 @@ def kernel_unified_attention_2d(
         seq_offset = j * TILE_SIZE + offs_t
         tile_mask = seq_offset < max_seq_prefix_len
 
-        physical_block_idx = tl.load(
-            block_tables_ptr + block_table_offset + seq_offset // BLOCK_SIZE
-        ).to(tl.int64)
+        if STATIC_FP8_KV:
+            # A final partial tile can extend beyond the block-table row.
+            physical_block_idx = tl.load(
+                block_tables_ptr + block_table_offset + seq_offset // BLOCK_SIZE,
+                mask=tile_mask,
+                other=0,
+            ).to(tl.int64)
+        else:
+            physical_block_idx = tl.load(
+                block_tables_ptr + block_table_offset + seq_offset // BLOCK_SIZE
+            ).to(tl.int64)
 
         v_offset = (
             physical_block_idx[:, None] * stride_v_cache_0
@@ -257,7 +273,9 @@ def kernel_unified_attention_2d(
             other=0.0,
         )
 
-        if K_load.dtype.is_fp8():
+        if STATIC_FP8_KV:
+            K = decode_e4m3fn(K_load)
+        elif K_load.dtype.is_fp8():
             if Q.dtype.is_fp8():
                 K = K_load
             else:
@@ -272,7 +290,9 @@ def kernel_unified_attention_2d(
             other=0.0,
         )
 
-        if V_load.dtype.is_fp8():
+        if STATIC_FP8_KV:
+            V = decode_e4m3fn(V_load)
+        elif V_load.dtype.is_fp8():
             if Q.dtype.is_fp8():
                 V = V_load
             else:
@@ -384,6 +404,8 @@ def kernel_unified_attention_2d(
 
     # epilogue
     acc = acc / L[:, None]
+    if STATIC_FP8_KV:
+        acc = scale_static_fp8_output(acc, v_scale)
     if USE_FP8:
         acc = acc * tl.load(out_scale)
         acc = tl.clamp(acc, FP8_MIN, FP8_MAX)
@@ -451,7 +473,10 @@ def kernel_unified_attention_3d(
     USE_MM_PREFIX: tl.constexpr,  # bool
     MAX_MM_RANGES: tl.constexpr,  # int
     mm_prefix_range_ptr,  # [num_seqs] - prefix length for each sequence
+    STATIC_FP8_KV: tl.constexpr = False,
 ):
+    if STATIC_FP8_KV:
+        scale = scale * tl.load(k_scale)
     q_block_global_idx = tl.program_id(0)
     kv_head_idx = tl.program_id(1)
     segm_idx = tl.program_id(2)
@@ -587,9 +612,16 @@ def kernel_unified_attention_3d(
         seq_offset = j * TILE_SIZE + offs_t
         tile_mask = seq_offset < max_seq_prefix_len
 
-        physical_block_idx = tl.load(
-            block_tables_ptr + block_table_offset + seq_offset // BLOCK_SIZE
-        ).to(tl.int64)
+        if STATIC_FP8_KV:
+            physical_block_idx = tl.load(
+                block_tables_ptr + block_table_offset + seq_offset // BLOCK_SIZE,
+                mask=tile_mask,
+                other=0,
+            ).to(tl.int64)
+        else:
+            physical_block_idx = tl.load(
+                block_tables_ptr + block_table_offset + seq_offset // BLOCK_SIZE
+            ).to(tl.int64)
 
         v_offset = (
             physical_block_idx[:, None] * stride_v_cache_0
@@ -612,7 +644,9 @@ def kernel_unified_attention_3d(
             other=0.0,
         )
 
-        if K_load.dtype.is_fp8():
+        if STATIC_FP8_KV:
+            K = decode_e4m3fn(K_load)
+        elif K_load.dtype.is_fp8():
             if Q.dtype.is_fp8():
                 K = K_load
             else:
@@ -627,7 +661,9 @@ def kernel_unified_attention_3d(
             other=0.0,
         )
 
-        if V_load.dtype.is_fp8():
+        if STATIC_FP8_KV:
+            V = decode_e4m3fn(V_load)
+        elif V_load.dtype.is_fp8():
             if Q.dtype.is_fp8():
                 V = V_load
             else:
@@ -780,9 +816,27 @@ def reduce_segments(
     USE_FP8: tl.constexpr,  # bool
     FP8_MIN: tl.constexpr = float8_info.min,
     FP8_MAX: tl.constexpr = float8_info.max,
+    STATIC_FP8_KV: tl.constexpr = False,
+    v_scale=None,
 ):
     query_token_idx = tl.program_id(0)
     query_head_idx = tl.program_id(1)
+
+    if STATIC_FP8_KV:  # noqa: SIM102 - keep compile-time and runtime branches separate
+        # Full CUDA graphs pad Q beyond query_start_loc[-1]. Those tokens
+        # have no sequence or segment buffers; do not divide by a zero length
+        # or read uninitialized segments belonging to a padded request.
+        if query_token_idx >= tl.load(query_start_len_ptr + num_seqs):
+            padding_dim = tl.arange(0, HEAD_SIZE_PADDED)
+            tl.store(
+                output_ptr
+                + query_token_idx * output_stride_0
+                + query_head_idx * output_stride_1
+                + padding_dim,
+                0.0,
+                mask=padding_dim < HEAD_SIZE,
+            )
+            return
 
     seq_idx = find_seq_idx(
         query_start_len_ptr, query_token_idx, num_seqs, BLOCK_Q, False
@@ -833,6 +887,10 @@ def reduce_segments(
     acc_sum = tl.sum(segm_output, axis=0)
     # safely divide by overall_expsum, returning 0.0 if overall_expsum is 0
     acc = tl.where(overall_expsum == 0.0, 0.0, acc_sum / overall_expsum)
+
+    if STATIC_FP8_KV:
+        # Apply V scale once, after all decode segments have been reduced.
+        acc = scale_static_fp8_output(acc, v_scale)
 
     if USE_FP8:
         acc = acc * tl.load(out_scale_inv)
@@ -909,9 +967,18 @@ def unified_attention(
     # Optional tensor for prefix lengths (PrefixLM support)
     mm_prefix_range=None,
     use_alibi_sqrt=False,
+    static_fp8_kv=False,
 ):
     assert causal, "Only causal attention is supported"
     assert q_descale is None, "Q scales not supported"
+
+    if static_fp8_kv:
+        if q.dtype != torch.float16 or out.dtype != torch.float16:
+            raise ValueError("Static FP8 Triton requires FP16 Q and output")
+        if k.dtype != torch.uint8 or v.dtype != torch.uint8:
+            raise ValueError("Static FP8 Triton requires raw uint8 E4M3FN KV")
+        if output_scale is not None:
+            raise NotImplementedError("Static FP8 Triton has no output quantization")
 
     if sinks is not None:
         assert sinks.shape[0] == q.shape[1], "Sinks must be num_query_heads size"
@@ -1036,6 +1103,7 @@ def unified_attention(
             num_seqs=num_seqs,
             BLOCK_M=BLOCK_M,
             USE_FP8=output_scale is not None,
+            STATIC_FP8_KV=static_fp8_kv,
         )
     else:
         kernel_unified_attention_3d[
@@ -1088,6 +1156,7 @@ def unified_attention(
             num_seqs=num_seqs,
             BLOCK_M=BLOCK_M,
             NUM_SEGMENTS_PER_SEQ=num_par_softmax_segments,
+            STATIC_FP8_KV=static_fp8_kv,
         )
         reduce_segments[(q.shape[0], num_query_heads)](
             output_ptr=out,
@@ -1108,4 +1177,6 @@ def unified_attention(
             BLOCK_Q=BLOCK_Q,
             NUM_SEGMENTS_PER_SEQ=num_par_softmax_segments,
             USE_FP8=output_scale is not None,
+            STATIC_FP8_KV=static_fp8_kv,
+            v_scale=v_descale,
         )
