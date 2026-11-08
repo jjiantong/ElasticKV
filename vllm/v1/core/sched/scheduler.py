@@ -38,6 +38,7 @@ from vllm.v1.attention.elastic_metadata import (
     drain_base_exec_summary,
     drain_prefix_tail_exec_summary,
     drain_quality_exposure_summary,
+    get_per_request_exposure_recorder,
     quality_exposure_stats_enabled,
     record_quality_exposure_step,
 )
@@ -156,6 +157,7 @@ class Scheduler(SchedulerInterface):
         self.kv_events_config = vllm_config.kv_events_config
         self.parallel_config = vllm_config.parallel_config
         self.log_stats = log_stats
+        self._per_request_exposure = get_per_request_exposure_recorder()
         self._workload_telemetry_enabled = envs.ELASTICKV_WORKLOAD_TELEMETRY
         self._workload_telemetry_output_cls = None
         if self._workload_telemetry_enabled:
@@ -958,6 +960,14 @@ class Scheduler(SchedulerInterface):
             self._run_summary_pressure_post_schedule_free_gpu_blocks_steps += 1
 
     def _observe_run_summary_queue_state(self) -> None:
+        if (
+            self._per_request_exposure is not None
+            # Async batches may remain in flight when these queues are empty.
+            and not self.scheduler_config.async_scheduling
+            and not self.running
+            and not self.waiting
+        ):
+            self._per_request_exposure.flush()
         hotpath_debug = getattr(self, "_hotpath_timing_debug", False)
         base_exec_debug = base_exec_debug_enabled()
         quality_exposure_debug = quality_exposure_stats_enabled()
@@ -3124,6 +3134,8 @@ class Scheduler(SchedulerInterface):
                 request.streaming_queue = deque()
             self.waiting.add_request(request)
             self.requests[request.request_id] = request
+            if self._per_request_exposure is not None:
+                self._per_request_exposure.start(request.request_id)
             self._mark_run_summary_busy()
             if self.log_stats:
                 request.record_event(EngineCoreEventType.QUEUED)
@@ -3186,6 +3198,8 @@ class Scheduler(SchedulerInterface):
         if not delay_free_blocks:
             self._free_blocks(request)
 
+        if self._per_request_exposure is not None:
+            self._per_request_exposure.finish(request_id, request.status.name)
         return kv_xfer_params
 
     def _free_blocks(self, request: Request):
@@ -3357,6 +3371,8 @@ class Scheduler(SchedulerInterface):
         return spec_decoding_stats
 
     def shutdown(self) -> None:
+        if self._per_request_exposure is not None:
+            self._per_request_exposure.close()
         runtime_profile = getattr(self, "_runtime_overhead_profile", None)
         if runtime_profile is not None:
             runtime_profile.native_preemptions = self._native_preempt_count

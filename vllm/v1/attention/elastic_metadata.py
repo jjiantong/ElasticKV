@@ -38,6 +38,7 @@ def _env_flag(name: str, default: bool = False) -> bool:
 
 _BASE_EXEC_DEBUG_ENABLED = _env_flag("BASE_EXEC_DEBUG")
 _QUALITY_EXPOSURE_STATS_ENABLED = _env_flag("ELASTICKV_BASE_EXPOSURE_STATS")
+_PER_REQUEST_EXPOSURE_ENABLED = _env_flag("ELASTICKV_PER_REQUEST_EXPOSURE")
 _SINGLE_INTERVAL_FASTPATH_2D_ENABLED = _env_flag(
     "ELASTICKV_SINGLE_INTERVAL_FASTPATH_2D", default=True
 )
@@ -52,6 +53,126 @@ def base_exec_debug_enabled() -> bool:
 
 def quality_exposure_stats_enabled() -> bool:
     return _QUALITY_EXPOSURE_STATS_ENABLED
+
+
+class PerRequestExposureRecorder:
+    """TP=DP=1 counters shared by the in-process runner and scheduler.
+
+    Active state is two integers per request. Completed records stay in memory
+    until scheduler idle (sync only) or normal shutdown. Async serving never
+    formats or writes completed records before shutdown.
+    Memory grows with completions since the last flush. Abrupt process death
+    loses active counters and any unflushed completed records.
+    """
+
+    def __init__(self, path: str) -> None:
+        # Exclusive creation: never truncate or append to an earlier run.
+        self._output = open(path, "x", encoding="utf-8")  # noqa: SIM115
+        self._active: dict[str, list[int]] = {}
+        self._pending: list[tuple[str, int, int, str]] = []
+        self._closed = False
+
+    def start(self, request_id: str) -> None:
+        if request_id in self._active:
+            raise RuntimeError(f"duplicate exposure request: {request_id}")
+        self._active[request_id] = [0, 0]
+
+    def add_total(self, request_id: str, pairs: int) -> None:
+        self._active[request_id][1] += pairs
+
+    def add_base(self, request_id: str, pairs: int) -> None:
+        self._active[request_id][0] += pairs
+
+    def finish(self, request_id: str, status: str) -> None:
+        counts = self._active.pop(request_id, None)
+        if counts is None:
+            return  # Repeated finish notifications do not duplicate a record.
+        if status in ("FINISHED_STOPPED", "FINISHED_LENGTH_CAPPED"):
+            status = "completed"
+        elif status == "FINISHED_ABORTED":
+            status = "cancelled"
+        elif status == "FINISHED_ERROR":
+            status = "failed"
+        elif status == "FINISHED_IGNORED":
+            status = "ignored"
+        self._pending.append((request_id, counts[0], counts[1], status))
+
+    def flush(self) -> None:
+        if not self._pending:
+            return
+        import json
+
+        self._output.write(
+            "".join(
+                json.dumps({
+                    "request_id": request_id,
+                    "base_visible_pairs": base,
+                    "total_visible_pairs": total,
+                    "status": status,
+                }) + "\n"
+                for request_id, base, total, status in self._pending
+            )
+        )
+        self._output.flush()
+        self._pending.clear()
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        for request_id in list(self._active):
+            self.finish(request_id, "interrupted")
+        self.flush()
+        self._output.close()
+        self._closed = True
+
+
+# No recorder, dictionary, buffer, or file is allocated when the flag is off.
+_per_request_exposure_recorder: PerRequestExposureRecorder | None = None
+
+
+def init_per_request_exposure_recorder(
+    vllm_config,
+) -> PerRequestExposureRecorder | None:
+    """Opt in with ELASTICKV_PER_REQUEST_EXPOSURE and an exclusive output PATH.
+
+    ELASTICKV_BASE_EXPOSURE_STATS remains independent; enable it as well to
+    validate the emitted request integers against all global drain intervals.
+    """
+    if not _PER_REQUEST_EXPOSURE_ENABLED:
+        return None
+    parallel = vllm_config.parallel_config
+    if (
+        parallel.world_size != 1
+        or parallel.data_parallel_size != 1
+        or parallel.distributed_executor_backend != "uni"
+    ):
+        raise ValueError(
+            "ELASTICKV_PER_REQUEST_EXPOSURE requires TP=DP=1 and the uni executor"
+        )
+    if (
+        vllm_config.scheduler_config.async_scheduling
+        and vllm_config.speculative_config is not None
+    ):
+        raise ValueError(
+            "ELASTICKV_PER_REQUEST_EXPOSURE does not support async speculative decoding"
+        )
+    path = os.getenv("ELASTICKV_PER_REQUEST_EXPOSURE_PATH", "")
+    if not path or not os.path.isabs(path):
+        raise ValueError(
+            "ELASTICKV_PER_REQUEST_EXPOSURE_PATH must name a new absolute file"
+        )
+    global _per_request_exposure_recorder
+    if (
+        _per_request_exposure_recorder is not None
+        and not _per_request_exposure_recorder._closed
+    ):
+        raise RuntimeError("only one per-request exposure recorder per process")
+    _per_request_exposure_recorder = PerRequestExposureRecorder(path)
+    return _per_request_exposure_recorder
+
+
+def get_per_request_exposure_recorder() -> PerRequestExposureRecorder | None:
+    return _per_request_exposure_recorder
 
 
 def single_interval_fastpath_2d_enabled() -> bool:

@@ -105,6 +105,7 @@ from vllm.v1.attention.elastic_metadata import (
     LAYOUT_NATIVE_ONLY,
     LAYOUT_PREFIX_BASE_TAIL_FULL,
     PrefixTailExecRowStats,
+    PerRequestExposureRecorder,
     base_exec_debug_enabled,
     build_dense_block_table_for_prefix_base_request,
     compute_base_interval_coverage_row_stats,
@@ -113,6 +114,7 @@ from vllm.v1.attention.elastic_metadata import (
     compute_prefix_tail_exec_candidate_stats,
     compute_base_exec_debug_row_stats,
     get_single_base_interval,
+    init_per_request_exposure_recorder,
     quality_exposure_stats_enabled,
     record_base_interval_coverage_batch,
     record_base_exec_debug_step,
@@ -368,6 +370,7 @@ def _collect_base_req_rows_and_global_visible_pair_total(
     seq_lens_cpu: torch.Tensor,
     kernel_block_size: int,
     record_quality_exposure: bool,
+    per_request_exposure: PerRequestExposureRecorder | None = None,
 ) -> tuple[list[tuple[int, str, ElasticAttentionRequestMetadata]], int]:
     base_req_rows: list[
         tuple[int, str, ElasticAttentionRequestMetadata]
@@ -376,12 +379,15 @@ def _collect_base_req_rows_and_global_visible_pair_total(
     for req_idx, req_id in enumerate(scheduled_req_ids):
         if req_id is None:
             continue
-        if record_quality_exposure:
+        if record_quality_exposure or per_request_exposure is not None:
             num_logical_blocks = cdiv(
                 int(seq_lens_cpu[req_idx].item()), kernel_block_size
             )
             if num_logical_blocks > 0:
-                global_total_visible_pairs += (num_logical_blocks + 1) // 2
+                total_pairs = (num_logical_blocks + 1) // 2
+                global_total_visible_pairs += total_pairs
+                if per_request_exposure is not None:
+                    per_request_exposure.add_total(req_id, total_pairs)
         elastic_metadata = requests[req_id].elastic_attention_metadata
         if elastic_metadata is None or not elastic_metadata.has_base:
             continue
@@ -426,6 +432,7 @@ class GPUModelRunner(
         self.scheduler_config = vllm_config.scheduler_config
         self.speculative_config = vllm_config.speculative_config
         self.observability_config = vllm_config.observability_config
+        self._per_request_exposure = init_per_request_exposure_recorder(vllm_config)
 
         from vllm.model_executor.models.utils import set_cpu_offload_max_bytes
 
@@ -2118,6 +2125,9 @@ class GPUModelRunner(
         should_record_quality_exposure = (
             not for_cudagraph_capture and quality_exposure_stats_enabled()
         )
+        per_request_exposure = (
+            None if for_cudagraph_capture else self._per_request_exposure
+        )
         runtime_profile = getattr(self, "_runtime_overhead_profile", None)
         should_record_runtime_profile_exposure = (
             runtime_profile is not None
@@ -2126,7 +2136,7 @@ class GPUModelRunner(
             and not for_cudagraph_capture
         )
         record_quality_exposure_inline = (
-            should_record_quality_exposure
+            (should_record_quality_exposure or per_request_exposure is not None)
             and not should_record_runtime_profile_exposure
         )
         worker_elastic_metadata_t0_ns: int | None = None
@@ -2142,6 +2152,7 @@ class GPUModelRunner(
             seq_lens_cpu=self.seq_lens.cpu,
             kernel_block_size=kernel_block_size,
             record_quality_exposure=record_quality_exposure_inline,
+            per_request_exposure=per_request_exposure,
         )
         base_reqs = [req_id for _, req_id, _ in base_req_rows]
         if base_reqs:
@@ -2252,9 +2263,10 @@ class GPUModelRunner(
                     continue
                 batch_has_base = True
                 if record_quality_exposure_inline:
-                    global_base_visible_pairs_this_step += len(
-                        visible_base_pair_ids
-                    )
+                    base_pairs = len(visible_base_pair_ids)
+                    global_base_visible_pairs_this_step += base_pairs
+                    if per_request_exposure is not None:
+                        per_request_exposure.add_base(req_id, base_pairs)
                 base_interval = get_single_base_interval(visible_base_pair_ids)
                 all_base_rows_single_interval &= base_interval is not None
                 if elastic_metadata.layout_kind == LAYOUT_GENERAL_MIXED:
@@ -2614,16 +2626,20 @@ class GPUModelRunner(
             )
 
         if should_record_runtime_profile_exposure:
-            global_total_visible_pairs_this_step = _count_global_visible_pairs(
-                scheduled_req_ids=scheduled_req_ids,
-                seq_lens_cpu=self.seq_lens.cpu,
-                kernel_block_size=kernel_block_size,
-            )
+            if per_request_exposure is None:
+                global_total_visible_pairs_this_step = _count_global_visible_pairs(
+                    scheduled_req_ids=scheduled_req_ids,
+                    seq_lens_cpu=self.seq_lens.cpu,
+                    kernel_block_size=kernel_block_size,
+                )
             if base_reqs:
                 for row in prepared_base_rows:
-                    global_base_visible_pairs_this_step += len(
-                        row.visible_base_pair_ids
-                    )
+                    base_pairs = len(row.visible_base_pair_ids)
+                    global_base_visible_pairs_this_step += base_pairs
+                    if per_request_exposure is not None:
+                        per_request_exposure.add_base(
+                            scheduled_req_ids[row.req_idx], base_pairs
+                        )
 
         if should_record_base_exec_debug and base_reqs:
             assert base_interval_row_stats is not None
