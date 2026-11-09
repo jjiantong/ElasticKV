@@ -25,6 +25,7 @@ summary CSVs are immutable snapshots. Never automatically submits or requeues.
 import argparse
 import csv
 import datetime as dt
+import errno
 import fcntl
 import hashlib
 import importlib.metadata
@@ -99,7 +100,28 @@ def check_time():
 
 def port_free():
     with socket.socket() as sock:
+        # Match vLLM create_server_socket: TIME_WAIT after an owned server's
+        # graceful shutdown must not be mistaken for a live listener.
+        # Deliberately omit SO_REUSEPORT: never share an active server's port.
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind(("127.0.0.1", args.port))
+        sock.listen(1)
+
+
+def wait_port_free(timeout=30):
+    until = time.monotonic() + timeout
+    while True:
+        try:
+            port_free()
+            return
+        except OSError as error:
+            if error.errno != errno.EADDRINUSE:
+                raise
+            if time.monotonic() >= until:
+                raise OSError(errno.EADDRINUSE,
+                    f"127.0.0.1:{args.port} still unavailable after {timeout}s; "
+                    "no unrelated process was terminated") from error
+            time.sleep(min(0.2, max(0, until - time.monotonic())))
 
 
 def own_inner(wrapper, directory):
@@ -236,7 +258,7 @@ def next_attempt(group):
 
 def group_run(group, config, backend, require_graph):
     check_time()
-    port_free()
+    wait_port_free()
     directory = next_attempt(group)
     save(directory / "config.json", config)
     save(directory / "started.json", {"contract_id": CONTRACT_ID, "time": time.time(),
@@ -284,6 +306,12 @@ def group_run(group, config, backend, require_graph):
                 stop_child(child, emergency=STOP)
         if serving is not None:
             teardown = stop_child(serving, directory, emergency=STOP)
+            try:
+                wait_port_free()
+            except OSError as error:
+                teardown = False
+                status = "FAILED"
+                reason = "; ".join(filter(None, (reason, f"serving port not released: {error}")))
         if status == "SUCCESS" and (not teardown or not (directory / "serve_status.json").is_file()):
             status, reason = "FAILED", "serving teardown incomplete or forced"
         hashes = {rel: digest((directory / rel).read_bytes()) for rel in RUN_ARTIFACTS
@@ -406,12 +434,49 @@ def check_model():
     return metadata
 
 
+def numerical_command():
+    return [sys.executable, "-B", str(ROOT / "tools/run_static_fp8_triton.py"),
+            "--allow-gpu-execution", "--", "--python-script",
+            str(ROOT / "tools/validate_static_fp8_triton.py"), "--run-on-a100", "--device", "cuda:0"]
+
+
+def validation_checkpoint(kind, toolchain):
+    """Reuse only verified gates from a prior session of this exact contract."""
+    if kind not in ("numerical", "eager", "graph"):
+        raise ValueError(f"Unknown checkpoint: {kind}")
+    for session in sorted((args.result_dir / "sessions").glob("*")):
+        if session == SESSION:
+            continue
+        try:
+            invocation = read_json(session / "invocation.json")
+            if (invocation["contract_id"] != CONTRACT_ID
+                    or invocation.get("jit_toolchain") != toolchain):
+                continue
+            if kind == "numerical":
+                directory = session / "numerical"
+                status = read_json(directory / "status.json")
+                if (status["status"] != "SUCCESS" or status["exit_code"] != 0
+                        or status["log_sha256"] != digest((directory / "validation.log").read_bytes())
+                        or read_json(directory / "command.json") != numerical_command()):
+                    continue
+            else:
+                directory = successful(session / "smoke" / kind,
+                                       config_for(2, kind), "STATIC_FP8_TRITON")
+                if directory is None:
+                    continue
+                if kind == "graph" and "Graph capturing finished" not in (directory / "serve.log").read_text(errors="replace"):
+                    continue
+            print(f"Reuse verified {kind} checkpoint: {directory}", flush=True)
+            return directory
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return None
+
+
 def numerical():
     directory = SESSION / "numerical"
     directory.mkdir()
-    command = [sys.executable, "-B", str(ROOT / "tools/run_static_fp8_triton.py"),
-               "--allow-gpu-execution", "--", "--python-script",
-               str(ROOT / "tools/validate_static_fp8_triton.py"), "--run-on-a100", "--device", "cuda:0"]
+    command = numerical_command()
     save(directory / "command.json", command)
     start = time.monotonic()
     process = spawn(command, directory / "validation.log")
@@ -483,7 +548,7 @@ def run():
     # required: the actual A100/SM80/VRAM preflight remains mandatory.
     DEADLINE = allocation_deadline()
     check_time()
-    port_free()
+    wait_port_free()
     versions = {name: importlib.metadata.version(name) for name in
                 ("torch", "triton", "flashinfer-python", "transformers", "tokenizers", "safetensors", "aiohttp")}
     # Only semantic sources belong in the resume contract. Changing the
@@ -527,11 +592,15 @@ def run():
         outcome = "FAILED"
         try:
             if args.mode != "sweep-only":
-                numeric = numerical()
+                numeric = validation_checkpoint("numerical", toolchain) or numerical()
                 gates = []
                 for mode in ("eager", "graph"):
-                    directory, good = group_run(SESSION / "smoke" / mode,
-                        config_for(2, mode), "STATIC_FP8_TRITON", mode == "graph")
+                    directory = validation_checkpoint(mode, toolchain)
+                    if directory is not None:
+                        good = True
+                    else:
+                        directory, good = group_run(SESSION / "smoke" / mode,
+                            config_for(2, mode), "STATIC_FP8_TRITON", mode == "graph")
                     if not good:
                         raise RuntimeError(f"{mode} smoke failed; formal benchmark stopped")
                     gates.append(str(directory))
