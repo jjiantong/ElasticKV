@@ -441,9 +441,8 @@ assert total>=75*2**30, "Requires A100 80GB, not a 40GB/MIG slice"
 assert free>=48*2**30, "Need >=48 GiB initially free for weights+20GiB KV+workspace; not an OOM guarantee"
 ninja=shutil.which("ninja")
 nvcc=shutil.which("nvcc") or os.path.join(os.environ.get("CUDA_HOME",""),"bin/nvcc")
-# JIT and installed wheel paths have different compiler requirements: report
-# available tools, then let the real numerical test diagnose any missing one.
 nvcc=nvcc if os.path.isfile(nvcc) else None
+assert ninja and nvcc, "Missing JIT tools; run launcher --check before submitting"
 print(json.dumps({"gpu":p.name,"sm":[8,0],"total_bytes":total,"free_bytes":free,
  "uuid":str(getattr(p,"uuid","unavailable")),"torch":torch.__version__,
  "ninja":ninja,"nvcc":nvcc,
@@ -464,8 +463,10 @@ def run():
     model_metadata = check_model()
     # CPU metadata only; device calls and port probes occur below execute gate.
     binding = launch.inspect_binding(WHEEL)
+    toolchain = launch.inspect_toolchain(launch.runtime_environment(WHEEL))
     print(json.dumps({"mode": args.mode, "dry_run": not args.execute,
         "model": str(args.model), "results": str(args.result_dir), "binding": binding,
+        "jit_toolchain": toolchain,
         "concurrencies": args.concurrencies, "backends": BACKENDS, "repetitions": REPETITIONS,
         "pair_admission_seconds": 2 * args.run_budget_seconds,
         "reserve_seconds": args.reserve_seconds, "formal_config": config_for(40)}, indent=2), flush=True)
@@ -512,6 +513,7 @@ def run():
         save(SESSION / "invocation.json", {"arguments": vars(args) | {"model": str(args.model),
              "result_dir": str(args.result_dir)}, "deadline_epoch": DEADLINE, "contract_id": CONTRACT_ID,
              "git_status": git("status", "--porcelain=v1"), "binding": binding,
+             "jit_toolchain": toolchain,
              "supervisor_sha256": digest((ROOT / "tools/run_static_fp8_e1b_sweep.sh").read_bytes()),
              "slurm_wrapper_sha256": digest((ROOT / "tools/static_fp8_e1b.sbatch").read_bytes()),
              "CUDA_VISIBLE_DEVICES": os.environ.get("CUDA_VISIBLE_DEVICES")})

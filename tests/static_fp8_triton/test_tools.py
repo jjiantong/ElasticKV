@@ -1,6 +1,8 @@
 """CPU-only entry-point checks. No vLLM engine, driver or network is started."""
 
+import ast
 import contextlib
+import functools
 import importlib
 import io
 import json
@@ -153,6 +155,24 @@ class EntryPointTests(unittest.TestCase):
         ):
             launcher.main()
 
+    def test_check_executes_runtime_validation_not_just_metadata(self):
+        argv = ["launcher", "--check", "--wheel-package", str(self.args.wheel_package)]
+        output = io.StringIO()
+        with (
+            patch.object(sys, "argv", argv),
+            contextlib.redirect_stdout(output),
+            patch.object(launcher, "inspect_binding", return_value={}),
+            patch.object(launcher, "inspect_toolchain", return_value={}),
+            patch.object(
+                launcher, "check_runtime_binding", return_value={"exit_code": 0}
+            ) as check,
+        ):
+            launcher.main()
+        check.assert_called_once_with(self.args.wheel_package)
+        self.assertEqual(
+            json.loads(output.getvalue())["runtime_binding"]["exit_code"], 0
+        )
+
     def test_incomplete_or_nonfinite_results_are_not_valid_measurements(self):
         metrics = {
             name: 1.0
@@ -177,10 +197,114 @@ class EntryPointTests(unittest.TestCase):
             self.assertFalse(runner.valid_result({**valid, **change}, 600))
 
 
+class ToolchainTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.home = Path(temporary.name)
+        for relative in (
+            "bin/nvcc",
+            "bin/ninja",
+            "bin/c++",
+            "include/cuda.h",
+            "include/cuda_runtime.h",
+            "lib64/libcudart.so",
+            "lib64/stubs/libcuda.so",
+        ):
+            path = self.home / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+            path.chmod(0o755)
+        self.env = {"CUDA_HOME": str(self.home), "PATH": str(self.home / "bin")}
+
+    def versions(self, command, **kwargs):
+        self.assertEqual(command[-1], "--version")  # never compile even a dummy source
+        return (
+            "Cuda compilation tools, release 12.8, V12.8.61"
+            if command[0].endswith("nvcc")
+            else "CPU build tool 1.0"
+        )
+
+    def test_existing_toolkit_and_minor_difference_are_reported_without_compiling(self):
+        before = self.env.copy()
+        with (
+            patch.object(
+                launcher.subprocess, "check_output", side_effect=self.versions
+            ),
+            patch.object(
+                launcher.importlib.metadata, "version", return_value="2.9.1+cu129"
+            ),
+        ):
+            report = launcher.inspect_toolchain(self.env)
+        self.assertEqual(report["cuda_home"], str(self.home))
+        self.assertEqual(report["cuda_version"], "12.8")
+        self.assertTrue(report["minor_version_mismatch"])
+        self.assertEqual(self.env, before)
+
+    def test_missing_toolkit_rejected_before_running_commands(self):
+        with (
+            patch.object(launcher.subprocess, "check_output") as command,
+            self.assertRaisesRegex(ValueError, "Missing CUDA toolkit"),
+        ):
+            launcher.inspect_toolchain({"CUDA_HOME": str(self.home / "absent")})
+        command.assert_not_called()
+
+    def test_incomplete_toolkit_rejected(self):
+        (self.home / "include/cuda_runtime.h").unlink()
+        with self.assertRaisesRegex(ValueError, "Incomplete CUDA toolkit"):
+            launcher.inspect_toolchain(self.env)
+
+    def test_cuda_major_mismatch_rejected(self):
+        with (
+            patch.object(
+                launcher.subprocess, "check_output", return_value="release 13.0,"
+            ),
+            patch.object(
+                launcher.importlib.metadata, "version", return_value="2.9.1+cu129"
+            ),
+            self.assertRaisesRegex(ValueError, "major differs"),
+        ):
+            launcher.inspect_toolchain(self.env)
+
+    def test_actual_flashinfer_cuda_lookup_reproduces_job_error_on_cpu(self):
+        # Execute only the installed get_cuda_path function, not FlashInfer's
+        # package initializer, compilation context, driver or JIT builder.
+        source = (
+            Path(sys.prefix)
+            / "lib"
+            / f"python{sys.version_info.major}.{sys.version_info.minor}"
+            / "site-packages/flashinfer/jit/cpp_ext.py"
+        )
+        if not source.is_file():
+            self.skipTest("requires the existing FlashInfer source")
+        function = next(
+            n
+            for n in ast.parse(source.read_text()).body
+            if isinstance(n, ast.FunctionDef) and n.name == "get_cuda_path"
+        )
+        namespace = {"functools": functools, "os": os, "subprocess": subprocess}
+        exec(
+            compile(ast.Module(body=[function], type_ignores=[]), str(source), "exec"),
+            namespace,
+        )
+        lookup = namespace["get_cuda_path"]
+        with (
+            patch.dict(os.environ, {"PATH": ""}, clear=True),
+            patch.object(
+                subprocess, "run", return_value=subprocess.CompletedProcess([], 1)
+            ),
+            patch.object(os.path, "exists", return_value=False),
+            self.assertRaisesRegex(RuntimeError, "Could not find nvcc"),
+        ):
+            lookup()
+        with patch.dict(os.environ, self.env, clear=True):
+            self.assertEqual(lookup(), str(self.home))
+
+
 class RegistryImportTests(unittest.TestCase):
     def test_actual_registry_import_with_package_initializer_excluded(self):
-        # Normal vllm.__init__ enters torch._inductor/Triton; backend import
-        # enters platform/driver detection. Those remain static-only here.
+        # Isolate the registry here. RuntimeBindingTests separately exercises
+        # the normal package initializer; full backend import remains gated.
         # Import the real registry/logger/import_utils under a bounded package
         # namespace, with real CPU torch and all device operations forbidden.
         script = r"""
@@ -256,6 +380,83 @@ with ExitStack() as stack:
             Path(data["backend_spec"]),
             ROOT / "vllm/v1/attention/backends/static_fp8_triton.py",
         )
+
+
+class RuntimeBindingTests(unittest.TestCase):
+    def setUp(self):
+        self.wheel = (
+            Path(sys.prefix)
+            / "lib"
+            / f"python{sys.version_info.major}.{sys.version_info.minor}"
+            / "site-packages/vllm"
+        )
+        if not (self.wheel / "_C.abi3.so").is_file():
+            self.skipTest("requires the existing vllm-env wheel (no GPU needed)")
+        spec = importlib.util.spec_from_file_location(
+            "static_fp8_hook_test", ROOT / "tools/static_fp8_runtime/sitecustomize.py"
+        )
+        self.hook = importlib.util.module_from_spec(spec)
+        with patch.dict(os.environ, {"STATIC_FP8_TRITON_RUNTIME": "0"}):
+            spec.loader.exec_module(self.hook)
+
+    def test_audited_scm_marker_and_release_are_distinct_from_wheel_version(self):
+        for source_version in ("0.1.dev12+gaf124bcd3", "0.15.0"):
+            self.assertEqual(
+                self.hook.validate_versions(ROOT, self.wheel, source_version), "0.15.0"
+            )
+
+    def test_unknown_source_version_requires_review(self):
+        with self.assertRaisesRegex(RuntimeError, "Unreviewed vLLM source"):
+            self.hook.validate_versions(ROOT, self.wheel, "0.99.0")
+
+    def test_wrong_installed_release_is_still_rejected(self):
+        wrong = SimpleNamespace(version="0.16.0", metadata={"Name": "vllm"})
+        with (
+            patch.object(
+                self.hook.importlib.metadata, "PathDistribution", return_value=wrong
+            ),
+            self.assertRaisesRegex(RuntimeError, "0.15.0 wheel"),
+        ):
+            self.hook.validate_versions(ROOT, self.wheel, "0.1.dev12+gaf124bcd3")
+
+    def test_native_wrapper_mismatch_is_still_rejected(self):
+        original = Path.read_bytes
+
+        def changed(path):
+            return (
+                b"unaudited interface"
+                if path == ROOT / "vllm/_custom_ops.py"
+                else original(path)
+            )
+
+        with (
+            patch.object(Path, "read_bytes", changed),
+            self.assertRaisesRegex(RuntimeError, "native-call wrapper differs"),
+        ):
+            self.hook.validate_versions(ROOT, self.wheel, "0.1.dev12+gaf124bcd3")
+
+    def test_actual_formal_hook_and_initializer_with_device_access_forbidden(self):
+        report = launcher.check_runtime_binding(self.wheel)
+        self.assertEqual(report["exit_code"], 0)
+        self.assertEqual(Path(report["source_module"]), ROOT / "vllm/__init__.py")
+        self.assertEqual(Path(report["version_module"]), ROOT / "vllm/version.py")
+        generated = ROOT / "vllm/_version.py"
+        if not generated.exists():
+            generated = self.wheel / "_version.py"
+        self.assertEqual(Path(report["generated_version_module"]), generated)
+        self.assertEqual(Path(report["native_extension"]), self.wheel / "_C.abi3.so")
+        self.assertTrue(report["device_apis_guarded"])
+        self.assertFalse(report["cuda_initialized"])
+        self.assertFalse(report["nvml_initialized"])
+        self.assertFalse(report["native_extension_loaded"])
+
+    def test_formal_hook_exit_78_fails_the_cpu_check(self):
+        failed = subprocess.CompletedProcess([], 78, "", "[StaticFP8Runtime][FATAL]")
+        with (
+            patch.object(launcher.subprocess, "run", return_value=failed),
+            self.assertRaisesRegex(ValueError, "exit 78"),
+        ):
+            launcher.check_runtime_binding(self.wheel)
 
 
 if __name__ == "__main__":
