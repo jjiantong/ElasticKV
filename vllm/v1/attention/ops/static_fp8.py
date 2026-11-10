@@ -17,14 +17,18 @@ def decode_e4m3fn(encoded):
     bits = tl.cast(encoded, tl.uint16)
     sign = (bits & 0x80) << 8
     magnitude = bits & 0x7F
-    exponent = magnitude >> 3
-    mantissa = magnitude & 7
-    normal = ((exponent + 8) << 10) | (mantissa << 7)
-    subnormal = tl.cast(tl.cast(mantissa, tl.float32) * 0.001953125, tl.float16)
-    subnormal_bits = tl.cast(subnormal, tl.uint16, bitcast=True)
-    half_bits = tl.where(exponent == 0, subnormal_bits, normal) | sign
-    half_bits = tl.where(magnitude == 0x7F, 0x7E00 | sign, half_bits)
-    return tl.cast(tl.cast(half_bits, tl.uint16), tl.float16, bitcast=True)
+    # Keep the exponent unchanged while embedding it into FP16 (bias 15).
+    # The resulting value is 2**-8 times the E4M3FN value (bias 7), including
+    # exponent-zero values: m * 2**-17 becomes m * 2**-9. The intermediate
+    # FP16 subnormals MUST be preserved, without flush-to-zero. Multiplication
+    # by an FP16 power of two is exact here; all finite results fit in FP16.
+    half_bits = tl.cast((magnitude << 7) | sign, tl.uint16)
+    embedded = tl.cast(half_bits, tl.float16, bitcast=True)
+    decoded = embedded * tl.cast(256.0, tl.float16)
+    # E4M3FN's two NaNs would otherwise map to finite +/-480. Preserve the
+    # original signed quiet-NaN bit patterns, as well as both signed zeros.
+    nan = tl.cast(tl.cast(0x7E00 | sign, tl.uint16), tl.float16, bitcast=True)
+    return tl.where(magnitude == 0x7F, nan, decoded)
 
 
 @triton.jit

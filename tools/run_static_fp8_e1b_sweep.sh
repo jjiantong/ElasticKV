@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Llama-only A100 controller; one run per concurrency/backend.
+# Llama-only A100 controller; one STATIC_FP8_TRITON run per concurrency.
 # Works within an interactive allocation or as the payload of an sbatch job.
 # Default is CPU-only dry-run; never requests GPU resources or submits jobs.
 # bash tools/run_static_fp8_e1b_sweep.sh --help
@@ -49,7 +49,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 import run_static_fp8_e1b as e1b
 import run_static_fp8_triton as launch
 
-BACKENDS = ("FLASHINFER", "STATIC_FP8_TRITON")
+BACKENDS = ("STATIC_FP8_TRITON",)
 CONCURRENCIES = (28, 30, 32, 34, 36, 38, 40)
 REPETITIONS = (1,)
 LLAMA_MODEL_ID = "meta-llama/Llama-3.1-8B-Instruct"
@@ -242,6 +242,12 @@ def complete(directory, config, backend):
 
 def successful(group, config, backend):
     return next((d for d in sorted(group.glob("attempt-*")) if complete(d, config, backend)), None)
+
+
+def formal_complete():
+    return all(successful(args.result_dir / "runs" / f"c{c}" / f"rep{rep}" / backend,
+                          config_for(c), backend)
+               for c in CONCURRENCIES for rep in REPETITIONS for backend in BACKENDS)
 
 
 def next_attempt(group):
@@ -533,11 +539,12 @@ def run():
         "model": str(args.model), "results": str(args.result_dir), "binding": binding,
         "jit_toolchain": toolchain,
         "concurrencies": args.concurrencies, "backends": BACKENDS, "repetitions": REPETITIONS,
-        "pair_admission_seconds": 2 * args.run_budget_seconds,
+        "formal_runs": len(CONCURRENCIES) * len(REPETITIONS) * len(BACKENDS),
+        "run_admission_seconds": args.run_budget_seconds,
         "reserve_seconds": args.reserve_seconds, "formal_config": config_for(40)}, indent=2), flush=True)
     if not args.execute:
         print("DRY RUN: verified offline model files; no GPU imports/probes, port/network probes, output writes, serving or benchmark.")
-        print("Gates: GPU/model -> native numerical tool -> eager smoke -> Graph smoke -> paired matrix.")
+        print("Gates: GPU/model -> native numerical tool (FlashInfer reference retained) -> eager smoke -> Graph smoke -> 7-run Triton matrix.")
         for c in args.concurrencies:
             for rep in REPETITIONS:
                 for backend in BACKENDS:
@@ -634,7 +641,7 @@ def run():
                                 pending.append((backend, group))
                         check_time()
                         if pending and time.time() + len(pending) * args.run_budget_seconds >= DEADLINE - args.reserve_seconds:
-                            raise Interrupted("insufficient time to start/complete the pending backend pair")
+                            raise Interrupted("insufficient time to start/complete the pending backend run")
                         for backend, group in pending:
                             check_time()
                             if time.time() + args.run_budget_seconds >= DEADLINE - args.reserve_seconds:
@@ -643,6 +650,8 @@ def run():
                             summary()
                             if not good:
                                 raise RuntimeError("formal run failed; stop allocation and inspect logs before retry")
+                if not formal_complete():
+                    raise RuntimeError("all 7 STATIC_FP8_TRITON formal runs must have complete SUCCESS artifacts")
             outcome = "COMPLETE"
             return 0
         except Interrupted as error:
@@ -662,38 +671,58 @@ def self_test():
     global CONTRACT_ID
     CONTRACT_ID = "self-test"
     assert REPETITIONS == (1,)
-    assert len(CONCURRENCIES) * len(REPETITIONS) * len(BACKENDS) == 14
+    assert BACKENDS == ("STATIC_FP8_TRITON",)
+    assert len(CONCURRENCIES) * len(REPETITIONS) * len(BACKENDS) == 7
     contract_shape = {"concurrencies": list(CONCURRENCIES),
                       "repetitions": list(REPETITIONS), "backends": list(BACKENDS)}
     assert json.loads(json.dumps(contract_shape)) == contract_shape
     with tempfile.TemporaryDirectory(prefix="static-fp8-resume-") as tmp:
+        def fixture(group, concurrency):
+            d = next_attempt(group)
+            cfg = config_for(concurrency)
+            save(d / "config.json", cfg)
+            save(d / "bench_status.json", {"exit_code": 0, "result_valid": True})
+            save(d / "serve_status.json", {"exit_code": 130})
+            save(d / "serve.json", {"backend": "STATIC_FP8_TRITON", "config": cfg})
+            (d / "serve.log").write_text("CPU fixture: serving log\n")
+            (d / "bench.log").write_text("CPU fixture: benchmark log\n")
+            save(d / "bench.json", {"backend": "STATIC_FP8_TRITON", "config": cfg})
+            result = {name: 1 for name in ("duration", "output_throughput", "mean_ttft_ms", "p90_ttft_ms",
+                      "mean_tpot_ms", "p90_tpot_ms", "native_preempt_count")}
+            result.update(completed=600, failed=0, total_output_tokens=600*1024)
+            save(d / "result.json", result)
+            hashes = {p.name: digest(p.read_bytes()) for p in d.iterdir()}
+            save(d / "status.json", {"status": "SUCCESS", "contract_id": CONTRACT_ID, "files": hashes})
+            return d
+
         group = Path(tmp) / "run"
-        d = next_attempt(group)
+        d = fixture(group, 28)
         cfg = config_for(28)
-        save(d / "config.json", cfg)
-        save(d / "bench_status.json", {"exit_code": 0, "result_valid": True})
-        save(d / "serve_status.json", {"exit_code": 130})
-        save(d / "serve.json", {"backend": "FLASHINFER", "config": cfg})
-        (d / "serve.log").write_text("CPU fixture: serving log\n")
-        (d / "bench.log").write_text("CPU fixture: benchmark log\n")
-        save(d / "bench.json", {"backend": "FLASHINFER", "config": cfg})
-        result = {name: 1 for name in ("duration", "output_throughput", "mean_ttft_ms", "p90_ttft_ms",
-                  "mean_tpot_ms", "p90_tpot_ms", "native_preempt_count")}
-        result.update(completed=600, failed=0, total_output_tokens=600*1024)
-        save(d / "result.json", result)
-        hashes = {p.name: digest(p.read_bytes()) for p in d.iterdir()}
-        save(d / "status.json", {"status": "SUCCESS", "contract_id": CONTRACT_ID, "files": hashes})
-        assert complete(d, cfg, "FLASHINFER")
-        assert successful(group, cfg, "FLASHINFER") == d
-        assert not complete(d, cfg, "STATIC_FP8_TRITON")
+        assert complete(d, cfg, "STATIC_FP8_TRITON")
+        assert successful(group, cfg, "STATIC_FP8_TRITON") == d
+        assert not complete(d, cfg, "FLASHINFER")
         d2 = next_attempt(group)
-        assert d2 != d and not complete(d2, cfg, "FLASHINFER")
+        assert d2 != d and not complete(d2, cfg, "STATIC_FP8_TRITON")
         save(d2 / "status.json", {"status": "FAILED", "contract_id": CONTRACT_ID})
-        assert not complete(d2, cfg, "FLASHINFER")
+        assert not complete(d2, cfg, "STATIC_FP8_TRITON")
         # Corrupt only our temporary fixture: SUCCESS must not hide bad data.
         (d / "result.json").write_text("{}")
-        assert not complete(d, cfg, "FLASHINFER")
-    print("CPU self-test passed: complete/failed/interrupted/corrupt results and fresh attempts")
+        assert not complete(d, cfg, "STATIC_FP8_TRITON")
+        # Exercise the actual seven-run completion check and unchanged CSV writer.
+        global SESSION
+        args.result_dir = Path(tmp)
+        args.concurrencies = CONCURRENCIES
+        SESSION = Path(tmp) / "sessions/cpu-self-test"
+        assert not formal_complete()
+        for c in CONCURRENCIES:
+            last = fixture(args.result_dir / "runs" / f"c{c}" / "rep1" / BACKENDS[0], c)
+        assert formal_complete()
+        summary()
+        rows = list(csv.DictReader(next((Path(tmp) / "summaries").glob("*.csv")).open()))
+        assert len(rows) == 7 and all(r["status"] == "SUCCESS" and r["backend"] == BACKENDS[0] for r in rows)
+        (last / "result.json").write_text("{}")
+        assert not formal_complete()
+    print("CPU self-test passed: resume/corruption checks; exactly 7 Triton SUCCESS rows required")
 
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -727,9 +756,8 @@ try:
         parser.error("--result-dir is required")
     args.result_dir = args.result_dir.expanduser().resolve()
     args.concurrencies = tuple(int(c) for c in args.concurrencies.split(","))
-    if (not args.concurrencies or len(set(args.concurrencies)) != len(args.concurrencies)
-            or any(c not in CONCURRENCIES for c in args.concurrencies)):
-        parser.error("concurrencies must be a unique subset of 28,30,32,34,36,38,40")
+    if args.concurrencies != CONCURRENCIES:
+        parser.error("this sweep requires exactly 28,30,32,34,36,38,40 (seven formal runs)")
     if not 1 <= args.port <= 65535 or any(getattr(args, field) <= 0 for field in
             ("time_limit_seconds", "reserve_seconds", "run_budget_seconds", "ready_timeout", "client_timeout", "validation_timeout")):
         parser.error("port/time limits must be positive and valid")

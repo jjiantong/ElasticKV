@@ -118,6 +118,7 @@ class DecoderTests(unittest.TestCase):
         actual = namespace["decode_e4m3fn"](encoded)
         expected = reference_decode(encoded)
         finite = ~np.isnan(expected)
+        self.assertEqual(actual.dtype, np.dtype(np.float16))
         np.testing.assert_array_equal(np.isnan(actual), np.isnan(expected))
         np.testing.assert_array_equal(
             actual[finite].view(np.uint16), expected[finite].view(np.uint16)
@@ -128,6 +129,42 @@ class DecoderTests(unittest.TestCase):
         self.assertEqual(float(actual[7]), 7 * 2**-9)
         self.assertEqual(float(actual[126]), 448.0)
         self.assertEqual(float(actual[254]), -448.0)
+        self.assertEqual(actual[127].view(np.uint16), 0x7E00)
+        self.assertEqual(actual[255].view(np.uint16), 0xFE00)
+
+    def test_decode_preserves_preoptimization_bits(self):
+        namespace, _ = load_kernels()
+        # Keep the already GPU-validated decoder as an additional reference;
+        # the independent CPU PyTorch reference above remains authoritative.
+        source = subprocess.check_output(
+            [
+                "git",
+                "--no-optional-locks",
+                "-C",
+                str(ROOT),
+                "show",
+                "fd8144f0b2483feb565157f2fcd12102081a19e5:"
+                "vllm/v1/attention/ops/static_fp8.py",
+            ],
+            text=True,
+        )
+        original = next(
+            node
+            for node in ast.parse(source).body
+            if isinstance(node, ast.FunctionDef) and node.name == "decode_e4m3fn"
+        )
+        original.decorator_list = []
+        previous = {"tl": namespace["tl"]}
+        exec(
+            compile(
+                ast.Module(body=[original], type_ignores=[]), "<old decoder>", "exec"
+            ),
+            previous,
+        )
+        encoded = tensor(np.arange(256, dtype=np.uint8))
+        actual = namespace["decode_e4m3fn"](encoded)
+        expected = previous["decode_e4m3fn"](encoded)
+        np.testing.assert_array_equal(actual.view(np.uint16), expected.view(np.uint16))
 
     def test_scale_after_fp16_output_rounding(self):
         namespace, _ = load_kernels()
