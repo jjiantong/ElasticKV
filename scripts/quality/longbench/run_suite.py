@@ -141,6 +141,7 @@ def _run_stage(
     endpoint: str,
     request_concurrency: int | None = None,
     server_provenance: Mapping[str, Any] | None = None,
+    *, http_connector_limit: int | None = None,
 ) -> tuple[Path, dict[str, Any]]:
     run_id = _run_id()
     run_dir = _new_run_dir(config, run_id)
@@ -160,6 +161,10 @@ def _run_stage(
     # and diagnose it even when a later stage raises.
     print(f"run_dir={run_dir}", flush=True)
     try:
+        client_options = (
+            {"http_connector_limit": http_connector_limit}
+            if http_connector_limit is not None else {}
+        )
         predictions = asyncio.run(
             run_requests(
                 config,
@@ -167,6 +172,7 @@ def _run_stage(
                 run_dir / "predictions.jsonl",
                 endpoint,
                 request_concurrency,
+                **client_options,
             )
         )
         manifest.update(
