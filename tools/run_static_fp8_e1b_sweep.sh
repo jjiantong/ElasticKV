@@ -47,7 +47,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 ROOT = Path(os.environ["STATIC_FP8_SWEEP_ROOT"]).resolve()
-EXPECTED_ROOT = Path("/path/to/vllm-baseline")
 sys.path.insert(0, str(ROOT / "tools"))
 import run_static_fp8_e1b as e1b
 import run_static_fp8_triton as launch
@@ -564,8 +563,9 @@ print(json.dumps({"gpu":p.name,"sm":[8,0],"total_bytes":total,"free_bytes":free,
 
 def run():
     global SESSION, DEADLINE, CONTRACT_ID
-    if ROOT != EXPECTED_ROOT or git("rev-parse", "--show-toplevel") != str(ROOT) or git("branch", "--show-current") != "vllm-baseline":
-        raise ValueError("Must use the specified vllm-baseline worktree")
+    if (git("rev-parse", "--show-toplevel") != str(ROOT)
+            or git("branch", "--show-current") != "baseline-static-fp8-fig4"):
+        raise ValueError("Use a checkout of baseline-static-fp8-fig4")
     for worktree in re.findall(r"^worktree (.+)$", git("worktree", "list", "--porcelain"), re.M):
         if args.result_dir.is_relative_to(Path(worktree).resolve()):
             raise ValueError("Result directory must be outside all project worktrees")
@@ -667,25 +667,10 @@ def run():
                         gates[model].append(str(directory))
                 save(SESSION / "gates_passed.json", {"contract_id": CONTRACT_ID,
                      "numerical": str(numeric), "smoke": gates})
-            else:
-                matched = False
-                for marker in (args.result_dir / "sessions").glob("*/gates_passed.json"):
-                    try:
-                        record = read_json(marker)
-                        numeric = Path(record["numerical"])
-                        ok_numeric = read_json(numeric / "status.json")
-                        valid = (ok_numeric["status"] == "SUCCESS" and
-                                 ok_numeric["log_sha256"] == digest((numeric / "validation.log").read_bytes()))
-                        matched = (record["contract_id"] == CONTRACT_ID and valid and all(
-                            complete(Path(d), config_for(2, mode, model), "STATIC_FP8_TRITON")
-                            for model in MODEL_IDS
-                            for d, mode in zip(record["smoke"][model], ("eager", "graph"), strict=True)))
-                    except (OSError, ValueError, KeyError):
-                        matched = False
-                    if matched:
-                        break
-                if not matched:
-                    raise ValueError("sweep-only requires complete numerical/eager/Graph gates for this contract")
+            elif (validation_checkpoint("numerical", toolchain) is None or any(
+                    validation_checkpoint(mode, toolchain, model) is None
+                    for model in MODEL_IDS for mode in ("eager", "graph"))):
+                raise ValueError("sweep-only requires complete numerical/eager/Graph gates for this contract")
             if args.mode != "validate-only":
                 for model, c, rep, backend in MATRIX:
                     group = run_group(model, c, rep, backend)
