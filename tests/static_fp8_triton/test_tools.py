@@ -72,6 +72,31 @@ class EntryPointTests(unittest.TestCase):
         self.assertNotIn("--attention-backend", command)
         self.assertEqual(command[command.index("--max-concurrency") + 1], "40")
 
+    def test_qwen_disables_thinking_only_in_server_template_defaults(self):
+        self.config.write_text(
+            json.dumps(
+                {
+                    "model": "local qwen",
+                    "max_concurrency": 38,
+                    "default_chat_template_kwargs": {"enable_thinking": False},
+                }
+            )
+        )
+        plan, _ = runner.build_plan(self.args)
+        command = plan["argv"]
+        self.assertEqual(
+            json.loads(command[command.index("--default-chat-template-kwargs") + 1]),
+            {"enable_thinking": False},
+        )
+        self.assertNotIn("--max-num-seqs", command)
+        self.assertNotIn("--max-num-batched-tokens", command)
+        self.args.stage = "bench"
+        plan, _ = runner.build_plan(self.args)
+        self.assertNotIn("--default-chat-template-kwargs", plan["argv"])
+        self.assertEqual(
+            plan["argv"][plan["argv"].index("--max-concurrency") + 1], "38"
+        )
+
     def test_dry_run_never_launches_or_contacts_server_or_creates_output(self):
         for stage in ("serve", "bench"):
             argv = [
@@ -106,6 +131,7 @@ class EntryPointTests(unittest.TestCase):
             {"num_prompts": -1},
             {"enforce_eager": "false"},
             {"max_model_len": 4096},
+            {"default_chat_template_kwargs": []},
         ):
             with self.subTest(change=change):
                 self.config.write_text(json.dumps({"model": "local", **change}))
@@ -340,9 +366,7 @@ class SweepLifecycleTests(unittest.TestCase):
             args=SimpleNamespace(
                 result_dir=self.directory,
                 port=0,
-                model="/cpu-model",
-                max_num_seqs=None,
-                max_num_batched_tokens=None,
+                models={"llama": "/cpu-llama", "qwen": "/cpu-qwen"},
             ),
             RUN_ARTIFACTS=(
                 "config.json",
@@ -455,7 +479,7 @@ class SweepLifecycleTests(unittest.TestCase):
 
     def test_smoke_checkpoint_requires_complete_uncorrupted_artifacts(self):
         session = self.prior()
-        directory = session / "smoke/eager/attempt-0001"
+        directory = session / "smoke/llama/eager/attempt-0001"
         directory.mkdir(parents=True)
         config = self.scope["config_for"](2, "eager")
         metrics = {
@@ -497,6 +521,9 @@ class SweepLifecycleTests(unittest.TestCase):
             )
         )
         self.assertEqual(self.checkpoint("eager"), directory)
+        self.assertIsNone(
+            self.scope["validation_checkpoint"]("eager", self.toolchain, "qwen")
+        )
         self.assertIsNone(self.checkpoint("graph"))
         (directory / "serve.log").write_text("changed")
         self.assertIsNone(self.checkpoint("eager"))

@@ -40,6 +40,7 @@ DEFAULTS = {
     "output_len": 1024,
     "num_prompts": 600,
     "num_warmups": 0,
+    "default_chat_template_kwargs": None,
 }
 SOURCE_FILES = (
     "tools/run_static_fp8_e1b.py",
@@ -77,6 +78,12 @@ def load_config(path):
     )
     for name, default in DEFAULTS.items():
         value = config[name]
+        if name == "default_chat_template_kwargs":
+            if value is not None and not isinstance(value, dict):
+                raise ValueError(
+                    "default_chat_template_kwargs must be an object or null"
+                )
+            continue
         if name in ("max_num_seqs", "max_num_batched_tokens") and value is None:
             continue
         if isinstance(default, bool):
@@ -104,8 +111,10 @@ def load_config(path):
     return config
 
 
-def build_plan(args):
-    config = load_config(args.config.resolve())
+def build_plan(args, *, config=None):
+    # The sweep's CPU preview already has its generated config in memory.
+    if config is None:
+        config = load_config(args.config.resolve())
     directory = args.run_dir.resolve()
     environment = runtime_environment(args.wheel_package)
     environment.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
@@ -155,6 +164,11 @@ def build_plan(args):
             if config["enable_chunked_prefill"]
             else "--no-enable-chunked-prefill"
         ]
+        if config["default_chat_template_kwargs"] is not None:
+            command += [
+                "--default-chat-template-kwargs",
+                json.dumps(config["default_chat_template_kwargs"]),
+            ]
         if config["enforce_eager"]:
             command += ["--enforce-eager"]
     else:
