@@ -619,7 +619,7 @@ class RuntimeBindingTests(unittest.TestCase):
             / "site-packages/vllm"
         )
         if not (self.wheel / "_C.abi3.so").is_file():
-            self.skipTest("requires the existing vllm-env wheel (no GPU needed)")
+            self.skipTest("requires the installed vLLM 0.15.0 wheel (no GPU needed)")
         spec = importlib.util.spec_from_file_location(
             "static_fp8_hook_test", ROOT / "tools/static_fp8_runtime/sitecustomize.py"
         )

@@ -1,24 +1,24 @@
 #!/usr/bin/env bash
 # Fig. 4 A100 controller: Llama/Qwen, seven concurrencies each, three repeats.
-# Works within an interactive allocation or as the payload of an sbatch job.
+# Optional formal run. For a single point use scripts/benchmarks/static_fp8.sh.
 # Default is CPU-only dry-run; never requests GPU resources or submits jobs.
 # bash tools/run_static_fp8_e1b_sweep.sh --help
 set -euo pipefail
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-PYTHON=/path/to/vllm-env/bin/python
+PYTHON="${STATIC_FP8_PYTHON:-$(command -v python)}"
 exec env -u PYTHONPATH -u STATIC_FP8_TRITON_RUNTIME -u ELASTICKV_EVAL_BASELINE_RUNTIME \
   PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 STATIC_FP8_SWEEP_ROOT="$ROOT" \
   "$PYTHON" -B - "$@" <<'PY'
 """Allocation-local supervisor; delegates all attention and benchmark work.
 
 Examples (existing local Hugging Face cache, results OUTSIDE every Git worktree):
-  bash tools/run_static_fp8_e1b_sweep.sh --result-dir /results --dry-run
-  # Future allocation only:
-  bash tools/run_static_fp8_e1b_sweep.sh --result-dir /results --execute
+  bash tools/run_static_fp8_e1b_sweep.sh --result-dir ../fp8-results --dry-run
+  # Execute on one visible A100 (logical cuda:0):
+  bash tools/run_static_fp8_e1b_sweep.sh --result-dir ../fp8-results --execute
 Models: meta-llama/Llama-3.1-8B-Instruct and Qwen/Qwen3-8B, resolved strictly
 offline. Override local paths with --llama-model /path and --qwen-model /path.
 Exactly 42 formal STATIC_FP8_TRITON runs; scheduler limits stay at native
-defaults, not the settings from max_num_seqs/free-block-reserve experiments.
+defaults, with no admission or batching overrides.
 Modes: full (numerical + eager + Graph + matrix), validate-only, sweep-only.
 sweep-only requires previously complete validation gates for the SAME contract.
 Failed/interrupted attempts are retained and retried in new attempt directories.
@@ -60,7 +60,7 @@ MATRIX = tuple((model, c, rep, backend) for model, points in CONCURRENCIES.items
                for c in points for rep in REPETITIONS for backend in BACKENDS)
 METRICS = ("duration", "output_throughput", "mean_ttft_ms", "p90_ttft_ms",
            "mean_tpot_ms", "p90_tpot_ms", "native_preempt_count", "wall_seconds")
-LEGACY_MODEL_CACHE = Path("/path/to/hf_cache/hub")
+DEFAULT_MODEL_CACHE = Path(os.environ.get("HF_HOME", str(Path.home() / ".cache/huggingface"))) / "hub"
 RUN_ARTIFACTS = ("config.json", "serve.json", "serve.log", "serve_status.json",
                  "bench.json", "bench.log", "bench_status.json", "result.json")
 WHEEL = Path(sys.prefix) / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages/vllm"
@@ -426,16 +426,14 @@ def allocation_deadline():
 
 
 def resolve_model(model):
-    """Allow the historic HF ID without downloading or changing the runner."""
+    """Resolve a local directory or a cached model ID offline."""
     local = Path(model).expanduser()
     if local.is_dir():
         return local.resolve()
     if model not in MODEL_IDS.values():
         raise ValueError(f"Model must be one of {tuple(MODEL_IDS.values())} or an existing local directory: {model}")
     from huggingface_hub import snapshot_download
-    roots = [os.environ.get("ELASTICKV_MODEL_WEIGHT_CACHE"), LEGACY_MODEL_CACHE,
-             os.environ.get("HF_HUB_CACHE"),
-             Path(os.environ.get("HF_HOME", str(Path.home() / ".cache/huggingface"))) / "hub"]
+    roots = [os.environ.get("HF_HUB_CACHE"), DEFAULT_MODEL_CACHE]
     tried = []
     for root in dict.fromkeys(str(path) for path in roots if path):
         try:
@@ -563,14 +561,12 @@ print(json.dumps({"gpu":p.name,"sm":[8,0],"total_bytes":total,"free_bytes":free,
 
 def run():
     global SESSION, DEADLINE, CONTRACT_ID
-    if (git("rev-parse", "--show-toplevel") != str(ROOT)
-            or git("branch", "--show-current") != "baseline-static-fp8-fig4"):
-        raise ValueError("Use a checkout of baseline-static-fp8-fig4")
+    if Path(git("rev-parse", "--show-toplevel")).resolve() != ROOT:
+        raise ValueError("The controller must belong to the source checkout")
     for worktree in re.findall(r"^worktree (.+)$", git("worktree", "list", "--porcelain"), re.M):
         if args.result_dir.is_relative_to(Path(worktree).resolve()):
             raise ValueError("Result directory must be outside all project worktrees")
-    # Also check the existing offline model cache on the login node during
-    # --dry-run, so a missing checkpoint does not waste a scarce GPU allocation.
+    # Validate both local checkpoints even for the dry run.
     args.models = {"llama": resolve_model(args.llama_model), "qwen": resolve_model(args.qwen_model)}
     model_metadata = {model: check_model(model) for model in MODEL_IDS}
     # CPU metadata only; device calls and port probes occur below execute gate.
@@ -600,16 +596,13 @@ def run():
                 plan, _ = e1b.build_plan(with_config, config=config)
                 print(f"  {stage}: {plan['shell_command']}")
         return 0
-    # --execute is the user's explicit opt-in. A Slurm allocation is typical
-    # (both sinteractive and sbatch), but its environment variables are not
-    # required: the actual A100/SM80/VRAM preflight remains mandatory.
+    # The formal run always requires the A100/SM80/VRAM preflight.
     DEADLINE = allocation_deadline()
     check_time()
     wait_port_free()
     versions = {name: importlib.metadata.version(name) for name in
                 ("torch", "triton", "flashinfer-python", "transformers", "tokenizers", "safetensors", "aiohttp")}
-    # Only semantic sources belong in the resume contract. Changing the
-    # Slurm wrapper/controller must not invalidate otherwise comparable runs.
+    # Record the controller separately from the runtime and validation sources.
     source = {rel: digest((ROOT / rel).read_bytes()) for rel in
               (*e1b.SOURCE_FILES, "tools/validate_static_fp8_triton.py")}
     # JSON decodes arrays as lists, so contract values must already be lists;
@@ -639,7 +632,6 @@ def run():
              "git_status": git("status", "--porcelain=v1"), "binding": binding,
              "jit_toolchain": toolchain,
              "supervisor_sha256": digest((ROOT / "tools/run_static_fp8_e1b_sweep.sh").read_bytes()),
-             "slurm_wrapper_sha256": digest((ROOT / "tools/static_fp8_e1b.sbatch").read_bytes()),
              "CUDA_VISIBLE_DEVICES": os.environ.get("CUDA_VISIBLE_DEVICES")})
         (SESSION / "source.diff").write_text(git("diff", "--binary", "HEAD") + "\n")
         # /dev/stdin is used only INSIDE the authorized allocated process.
@@ -657,13 +649,11 @@ def run():
                     gates[model] = []
                     for mode in ("eager", "graph"):
                         directory = validation_checkpoint(mode, toolchain, model)
-                        if directory is not None:
-                            good = True
-                        else:
+                        if directory is None:
                             directory, good = group_run(SESSION / "smoke" / model / mode,
                                 config_for(2, mode, model), "STATIC_FP8_TRITON", mode == "graph")
-                        if not good:
-                            raise RuntimeError(f"{model} {mode} smoke failed; formal benchmark stopped")
+                            if not good:
+                                raise RuntimeError(f"{model} {mode} smoke failed; formal benchmark stopped")
                         gates[model].append(str(directory))
                 save(SESSION / "gates_passed.json", {"contract_id": CONTRACT_ID,
                      "numerical": str(numeric), "smoke": gates})
@@ -691,7 +681,7 @@ def run():
         except Interrupted as error:
             outcome = "DEFERRED"
             print(f"Resume later: {error}", flush=True)
-            return 0
+            return 75  # Deferred work is incomplete.
         finally:
             for process in list(CHILDREN.values()):
                 stop_child(process, emergency=True)

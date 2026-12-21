@@ -1,8 +1,8 @@
 """CPU-only tests; no platform probing, GPU compilation, or CUDA invocation."""
 
 import ast
+import hashlib
 import math
-import subprocess
 import unittest
 from types import SimpleNamespace
 from typing import ClassVar
@@ -134,36 +134,28 @@ class DecoderTests(unittest.TestCase):
 
     def test_decode_preserves_preoptimization_bits(self):
         namespace, _ = load_kernels()
-        # Keep the already GPU-validated decoder as an additional reference;
-        # the independent CPU PyTorch reference above remains authoritative.
-        source = subprocess.check_output(
-            [
-                "git",
-                "--no-optional-locks",
-                "-C",
-                str(ROOT),
-                "show",
-                "fd8144f0b2483feb565157f2fcd12102081a19e5:"
-                "vllm/v1/attention/ops/static_fp8.py",
-            ],
-            text=True,
-        )
-        original = next(
-            node
-            for node in ast.parse(source).body
-            if isinstance(node, ast.FunctionDef) and node.name == "decode_e4m3fn"
-        )
-        original.decorator_list = []
-        previous = {"tl": namespace["tl"]}
-        exec(
-            compile(
-                ast.Module(body=[original], type_ignores=[]), "<old decoder>", "exec"
-            ),
-            previous,
-        )
+        tl = namespace["tl"]
+
+        # Reference decoder from fd8144f. Keep the separate subnormal path
+        # here so the bitwise comparison also works in a shallow checkout.
+        def previous_decode(encoded):
+            bits = tl.cast(encoded, tl.uint16)
+            sign = (bits & 0x80) << 8
+            magnitude = bits & 0x7F
+            exponent = magnitude >> 3
+            mantissa = magnitude & 7
+            normal = ((exponent + 8) << 10) | (mantissa << 7)
+            subnormal = tl.cast(
+                tl.cast(mantissa, tl.float32) * 0.001953125, tl.float16
+            )
+            subnormal_bits = tl.cast(subnormal, tl.uint16, bitcast=True)
+            half_bits = tl.where(exponent == 0, subnormal_bits, normal) | sign
+            half_bits = tl.where(magnitude == 0x7F, 0x7E00 | sign, half_bits)
+            return tl.cast(tl.cast(half_bits, tl.uint16), tl.float16, bitcast=True)
+
         encoded = tensor(np.arange(256, dtype=np.uint8))
         actual = namespace["decode_e4m3fn"](encoded)
-        expected = previous["decode_e4m3fn"](encoded)
+        expected = previous_decode(encoded)
         np.testing.assert_array_equal(actual.view(np.uint16), expected.view(np.uint16))
 
     def test_scale_after_fp16_output_rounding(self):
@@ -180,22 +172,37 @@ class DecoderTests(unittest.TestCase):
 class AttentionTests(unittest.TestCase):
     def test_native_functions_are_unchanged_when_static_fp8_is_disabled(self):
         relative = "vllm/v1/attention/ops/triton_unified_attention.py"
-        # Pin the audited starting revision; HEAD will move when reviewed
-        # changes are eventually committed by the project maintainers.
-        reference = "b6f3e6c095706470fbc0539e5a2122cde587a381"
-        original = ast.parse(
-            subprocess.check_output(
-                [
-                    "git",
-                    "--no-optional-locks",
-                    "-C",
-                    str(ROOT),
-                    "show",
-                    f"{reference}:{relative}",
-                ],
-                text=True,
-            )
-        )
+
+        # Fingerprints of the native function ASTs before adding Static FP8
+        # (b6f3e6c). Ignore locations and empty type_params added in Python 3.12.
+        def fields(node):
+            if isinstance(node, ast.AST):
+                return (
+                    type(node).__name__,
+                    tuple(
+                        (key, fields(value))
+                        for key, value in ast.iter_fields(node)
+                        if key != "type_params" or value
+                    ),
+                )
+            if isinstance(node, list):
+                return tuple(map(fields, node))
+            return node
+
+        native_sha256 = {
+            "kernel_unified_attention_2d": (
+                "68db8dbdb5edcb41608ee8d69726dab5a7e7c87beec59628342f39a4245e6da9"
+            ),
+            "kernel_unified_attention_3d": (
+                "9acb401ef52f528b2f7230cd5e0d48e42263c3b9004a2a6f5c6088b01ef1585e"
+            ),
+            "reduce_segments": (
+                "15fbf603767b8b98a121f1386ac2c3bb2967219f9cb5c1d8fd44db46f86d3ae4"
+            ),
+            "unified_attention": (
+                "5bd3193d233ffc73d68e4816061a73544591f1517203e812b07a538bbfe22187"
+            ),
+        }
         current = ast.parse((ROOT / relative).read_text())
 
         class SpecializeNative(ast.NodeTransformer):
@@ -229,17 +236,12 @@ class AttentionTests(unittest.TestCase):
                 node.keywords = [kw for kw in node.keywords if kw.arg not in removed]
                 return node
 
-        old = {n.name: n for n in original.body if isinstance(n, ast.FunctionDef)}
         new = {n.name: n for n in current.body if isinstance(n, ast.FunctionDef)}
-        for name in (
-            "kernel_unified_attention_2d",
-            "kernel_unified_attention_3d",
-            "reduce_segments",
-            "unified_attention",
-        ):
+        for name, expected in native_sha256.items():
             with self.subTest(function=name):
                 specialized = SpecializeNative().visit(new[name])
-                self.assertEqual(ast.dump(specialized), ast.dump(old[name]))
+                actual = hashlib.sha256(repr(fields(specialized)).encode()).hexdigest()
+                self.assertEqual(actual, expected)
 
     def run_case(
         self,
