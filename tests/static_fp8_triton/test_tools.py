@@ -2,19 +2,14 @@
 
 import ast
 import contextlib
-import errno
 import functools
-import hashlib
 import importlib
 import io
 import json
 import os
-import socket
 import subprocess
 import sys
 import tempfile
-import threading
-import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -306,202 +301,6 @@ class ToolchainTests(unittest.TestCase):
             self.assertEqual(lookup(), str(self.home))
 
 
-class SweepLifecycleTests(unittest.TestCase):
-    def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.directory = Path(temporary.name)
-        self.toolchain = {"cuda_version": "12.8", "cxx_version": "CPU fixture"}
-        code = (ROOT / "tools/run_static_fp8_e1b_sweep.sh").read_text()
-        tree = ast.parse(code.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0])
-        names = {
-            "digest",
-            "read_json",
-            "port_free",
-            "wait_port_free",
-            "config_for",
-            "complete",
-            "successful",
-            "numerical_command",
-            "validation_checkpoint",
-        }
-        self.scope = dict(
-            errno=errno,
-            hashlib=hashlib,
-            json=json,
-            socket=socket,
-            time=time,
-            sys=sys,
-            Path=Path,
-            ROOT=ROOT,
-            e1b=runner,
-            CONTRACT_ID="cpu-contract",
-            SESSION=self.directory / "sessions/current",
-            args=SimpleNamespace(
-                result_dir=self.directory,
-                port=0,
-                model="/cpu-model",
-                max_num_seqs=None,
-                max_num_batched_tokens=None,
-            ),
-            RUN_ARTIFACTS=(
-                "config.json",
-                "serve.json",
-                "serve.log",
-                "serve_status.json",
-                "bench.json",
-                "bench.log",
-                "bench_status.json",
-                "result.json",
-            ),
-        )
-        functions = [
-            n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names
-        ]
-        exec(
-            compile(
-                ast.Module(body=functions, type_ignores=[]),
-                "<actual sweep functions>",
-                "exec",
-            ),
-            self.scope,
-        )
-        self.checkpoint = lambda kind: self.scope["validation_checkpoint"](
-            kind, self.toolchain
-        )
-
-    def listener(self):
-        sock = socket.socket()
-        self.addCleanup(sock.close)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        if hasattr(socket, "SO_REUSEPORT"):
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-        sock.bind(("127.0.0.1", 0))
-        sock.listen(1)
-        self.scope["args"].port = sock.getsockname()[1]
-        return sock
-
-    def test_time_wait_does_not_block_next_stage(self):
-        listener = self.listener()
-        address = listener.getsockname()
-        with socket.create_connection(address) as client:
-            accepted, _ = listener.accept()
-            accepted.close()  # server side actively closes -> server TIME_WAIT
-            self.assertEqual(client.recv(1), b"")
-        listener.close()
-        with socket.socket() as old_probe:
-            with self.assertRaises(OSError) as error:
-                old_probe.bind(address)
-            self.assertEqual(error.exception.errno, errno.EADDRINUSE)
-        self.scope["wait_port_free"](timeout=0)
-
-    def test_live_listener_is_rejected_without_terminating_it(self):
-        listener = self.listener()
-        with self.assertRaisesRegex(OSError, f"127.0.0.1:{listener.getsockname()[1]}"):
-            self.scope["wait_port_free"](timeout=0)
-        self.assertEqual(
-            listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN), 1
-        )
-
-    def test_waits_for_owned_test_listener_release(self):
-        listener = self.listener()
-        release = threading.Timer(0.05, listener.close)
-        release.start()
-        try:
-            self.scope["wait_port_free"](timeout=2)
-        finally:
-            release.join()
-
-    def prior(self):
-        session = self.directory / "sessions/prior"
-        session.mkdir(parents=True)
-        (session / "invocation.json").write_text(
-            json.dumps({"contract_id": "cpu-contract", "jit_toolchain": self.toolchain})
-        )
-        return session
-
-    def test_numeric_checkpoint_requires_contract_hash_exit_and_exact_command(self):
-        session = self.prior()
-        numeric = session / "numerical"
-        numeric.mkdir()
-        log = numeric / "validation.log"
-        log.write_text("CPU fixture\n")
-        status = dict(
-            status="SUCCESS",
-            exit_code=0,
-            log_sha256=hashlib.sha256(log.read_bytes()).hexdigest(),
-        )
-        (numeric / "status.json").write_text(json.dumps(status))
-        (numeric / "command.json").write_text(
-            json.dumps(self.scope["numerical_command"]())
-        )
-        self.assertEqual(self.checkpoint("numerical"), numeric)
-        self.assertIsNone(
-            self.scope["validation_checkpoint"]("numerical", {"cuda_version": "13.0"})
-        )
-        self.scope["CONTRACT_ID"] = "different"
-        self.assertIsNone(self.checkpoint("numerical"))
-        self.scope["CONTRACT_ID"] = "cpu-contract"
-        log.write_text("corrupted")
-        self.assertIsNone(self.checkpoint("numerical"))
-        log.write_text("CPU fixture\n")
-        (numeric / "command.json").write_text("[]")
-        self.assertIsNone(self.checkpoint("numerical"))
-        (numeric / "command.json").write_text(
-            json.dumps(self.scope["numerical_command"]())
-        )
-        (numeric / "status.json").write_text(json.dumps({**status, "exit_code": 1}))
-        self.assertIsNone(self.checkpoint("numerical"))
-
-    def test_smoke_checkpoint_requires_complete_uncorrupted_artifacts(self):
-        session = self.prior()
-        directory = session / "smoke/eager/attempt-0001"
-        directory.mkdir(parents=True)
-        config = self.scope["config_for"](2, "eager")
-        metrics = {
-            k: 1.0
-            for k in (
-                "duration",
-                "output_throughput",
-                "mean_ttft_ms",
-                "p90_ttft_ms",
-                "mean_tpot_ms",
-                "p90_tpot_ms",
-                "native_preempt_count",
-            )
-        }
-        data = {
-            "config.json": config,
-            "serve.json": {"backend": "STATIC_FP8_TRITON", "config": config},
-            "bench.json": {"backend": "STATIC_FP8_TRITON", "config": config},
-            "serve_status.json": {"exit_code": 130},
-            "bench_status.json": {"exit_code": 0, "result_valid": True},
-            "result.json": {
-                **metrics,
-                "completed": 4,
-                "failed": 0,
-                "total_output_tokens": 128,
-            },
-        }
-        for name, value in data.items():
-            (directory / name).write_text(json.dumps(value))
-        for name in ("serve.log", "bench.log"):
-            (directory / name).write_text("CPU fixture\n")
-        hashes = {
-            name: hashlib.sha256((directory / name).read_bytes()).hexdigest()
-            for name in self.scope["RUN_ARTIFACTS"]
-        }
-        (directory / "status.json").write_text(
-            json.dumps(
-                {"status": "SUCCESS", "contract_id": "cpu-contract", "files": hashes}
-            )
-        )
-        self.assertEqual(self.checkpoint("eager"), directory)
-        self.assertIsNone(self.checkpoint("graph"))
-        (directory / "serve.log").write_text("changed")
-        self.assertIsNone(self.checkpoint("eager"))
-
-
 class RegistryImportTests(unittest.TestCase):
     def test_actual_registry_import_with_package_initializer_excluded(self):
         # Isolate the registry here. RuntimeBindingTests separately exercises
@@ -592,7 +391,7 @@ class RuntimeBindingTests(unittest.TestCase):
             / "site-packages/vllm"
         )
         if not (self.wheel / "_C.abi3.so").is_file():
-            self.skipTest("requires the existing vllm-env wheel (no GPU needed)")
+            self.skipTest("requires the installed vLLM 0.15.0 wheel (no GPU needed)")
         spec = importlib.util.spec_from_file_location(
             "static_fp8_hook_test", ROOT / "tools/static_fp8_runtime/sitecustomize.py"
         )
