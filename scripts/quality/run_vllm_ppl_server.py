@@ -3,6 +3,7 @@ import asyncio
 import json
 import math
 import time
+from pathlib import Path
 
 import aiohttp
 from tqdm import tqdm
@@ -147,6 +148,11 @@ async def send_one(session, url, model, item, max_tokens, prompt_logprobs):
 async def main_async(args):
     url = args.base_url.rstrip("/") + "/completions"
 
+    output = Path(args.output)
+    if output.exists():
+        raise FileExistsError(f"Refusing to overwrite {output}")
+    output.parent.mkdir(parents=True, exist_ok=True)
+
     items = []
     with open(args.input) as f:
         for line in f:
@@ -204,7 +210,7 @@ async def main_async(args):
 
     print(json.dumps(summary, indent=2))
 
-    with open(args.output, "w") as f:
+    with output.open("x") as f:
         json.dump({"summary": summary, "per_window": results}, f, indent=2)
 
 

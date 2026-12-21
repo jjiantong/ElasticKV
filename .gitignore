@@ -200,9 +200,6 @@ AGENTS.md
 # DS Store
 .DS_Store
 
-# Results
-*.csv
-
 # Python pickle files
 *.pkl
 
@@ -239,15 +236,16 @@ vllm/grpc/vllm_engine_pb2.py
 vllm/grpc/vllm_engine_pb2_grpc.py
 vllm/grpc/vllm_engine_pb2.pyi
 
-# Downloaded wheels and data
-_wheels/
-sharegpt.json
-c4_val_1M_seq4096_stride1024.jsonl
-wikitext2_test_seq4096_stride1024.jsonl
+# Local wheels, model weights and inputs
+/_wheels/
+/models/
+/checkpoints/
+/data/sharegpt.json
+/sharegpt.json
+/data/quality/
+/c4_val_1M_seq4096_stride1024.jsonl
+/wikitext2_test_seq4096_stride1024.jsonl
 
-# Generated results
-results/
-data/quality/
-
-# Exp scripts
-scripts/
+# Local run directories
+/results/
+/logs/

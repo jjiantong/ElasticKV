@@ -1,40 +1,16 @@
 #!/usr/bin/env bash
+# All-BASE accuracy control. TRITON_ATTN writes 16-bit K/V with zero low bytes.
+# Use this checkout's editable vLLM installation in a separate environment.
 set -euo pipefail
-
-SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-REPO_ROOT=$(cd -- "$SCRIPT_DIR/.." && pwd)
-MODEL="NousResearch/Hermes-3-Llama-3.1-8B"
-TRACE_DIR="$REPO_ROOT/results/debug_traces"
-
-cd "$REPO_ROOT"
-
-if [[ $# -eq 0 ]]; then
-  exec vllm serve "$MODEL" \
-    --attention-backend FLASH_ATTN \
-    --kv-offloading-size 128 \
-    --disable-hybrid-kv-cache-manager \
-    --no-enable-prefix-caching \
-    --kv-cache-memory-bytes 2147483648
+if (( $# != 0 )); then
+  echo "Usage: MODEL=/path/to/model bash $0" >&2
+  exit 2
 fi
-
-if [[ $# -eq 2 && "$1" == "--debug" ]]; then
-  TRACE_FILENAME="$2"
-  mkdir -p "$TRACE_DIR"
-  exec env \
-    ELASTIC_KV_DEBUG=1 \
-    ELASTIC_KV_DEBUG_JSONL="results/debug_traces/$TRACE_FILENAME" \
-    vllm serve "$MODEL" \
-      --attention-backend FLASH_ATTN \
-      --kv-offloading-size 128 \
-      --disable-hybrid-kv-cache-manager \
-      --no-enable-prefix-caching \
-      --kv-cache-memory-bytes 2147483648
-fi
-
-if [[ $# -ge 1 && "$1" == "--debug" ]]; then
-  echo "Error: --debug requires a trace filename, e.g. --debug scheduler_steps.jsonl" >&2
-  exit 1
-fi
-
-echo "Error: unsupported arguments. Usage: $0 [--debug <trace_filename>]" >&2
-exit 1
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+model=${MODEL:-meta-llama/Llama-3.1-8B-Instruct}
+exec "${PYTHON:-python}" -m vllm.entrypoints.cli.main serve "$model" \
+  --host 127.0.0.1 --port "${PORT:-8000}" \
+  --dtype half --kv-cache-dtype auto --attention-backend TRITON_ATTN \
+  --max-model-len "${MAX_MODEL_LEN:-32768}" --generation-config vllm --seed 0 \
+  --no-enable-prefix-caching --disable-hybrid-kv-cache-manager \
+  --kv-cache-memory-bytes "${KV_CACHE_MEMORY_BYTES:-6442450944}"

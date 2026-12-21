@@ -27,7 +27,7 @@ def write_windows_from_ids(all_ids, tokenizer, out_path, seq_len, stride, max_ta
     n_target = 0
     prev_end = 0
 
-    with out_path.open("w") as f:
+    with out_path.open("x") as f:
         for begin in range(0, len(all_ids), stride):
             end = min(begin + seq_len, len(all_ids))
             target_tokens = end - prev_end
