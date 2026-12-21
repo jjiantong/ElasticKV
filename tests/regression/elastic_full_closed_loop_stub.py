@@ -515,6 +515,9 @@ def _init_hotpath_demotion_debug_fields(scheduler) -> None:
 
 
 def _init_run_summary_fields(scheduler) -> None:
+    scheduler._per_request_exposure = None
+    scheduler.async_kv_reload_declined_total = 0
+    scheduler.async_kv_reload_deferred_total = 0
     scheduler._run_summary_prev_busy = False
     scheduler._run_summary_seen_activity = False
     scheduler._run_summary_scheduler_steps = 0
@@ -2476,6 +2479,8 @@ def test_closed_loop_debug_summary_string_and_env(monkeypatch):
     scheduler._hotpath_demotion_demoted_pairs_sum = 45
     scheduler._hotpath_demotion_failed_steps = 50
     _init_run_summary_fields(scheduler)
+    scheduler.async_kv_reload_declined_total = 2
+    scheduler.async_kv_reload_deferred_total = 5
     scheduler._run_summary_scheduler_steps = 7
     scheduler._run_summary_shortage_estimator_predicted_pressure_steps = 13
     scheduler._run_summary_shortage_estimator_positive_shortage_blocks_sum = 40
@@ -2527,6 +2532,8 @@ def test_closed_loop_debug_summary_string_and_env(monkeypatch):
         "restore_pairs_completed_sum=0 "
         "restore_pairs_failed_sum=0 "
         "restore_pairs_missing_backing_sum=0 "
+        "async_kv_reload_declined_total=2 "
+        "async_kv_reload_deferred_total=5 "
         "exact_ready_steps=3 "
         "base_ready_steps=4 "
         "post_schedule_free_gpu_blocks_sum=36 "
@@ -2613,6 +2620,8 @@ def test_run_summary_logs_once_on_busy_to_idle_and_resets(monkeypatch):
             "restore_pairs_completed_sum",
             "restore_pairs_failed_sum",
             "restore_pairs_missing_backing_sum",
+            "async_kv_reload_declined_total",
+            "async_kv_reload_deferred_total",
             "exact_ready_steps",
             "base_ready_steps",
             "post_schedule_free_gpu_blocks_sum",

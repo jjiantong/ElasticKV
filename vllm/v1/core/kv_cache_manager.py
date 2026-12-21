@@ -300,7 +300,7 @@ class KVCacheManager:
         # restores never submitted because the pair's CPU FULL backing had
         # been evicted. Needed because restore_failed_pairs conflates the
         # finished-request rewrite with dropped-invalid events and cannot single this
-        # condition out (scripts/evaluation/mi355x/STEP2_RESTORE_AUDIT_REPORT_zh.md).
+        # condition out.
         self.restore_missing_backing = 0
         self.base_metadata_unsafe_base_pairs_detected = 0
         self._logical_block_canonical_group_index = next(

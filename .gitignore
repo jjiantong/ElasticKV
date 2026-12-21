@@ -197,9 +197,6 @@ AGENTS.md
 # DS Store
 .DS_Store
 
-# Results
-*.csv
-
 # Python pickle files
 *.pkl
 
@@ -214,9 +211,6 @@ _build/
 *.hip
 *_hip*
 hip_compat.h
-
-# Benchmark dataset
-benchmarks/**/*.json
 
 # Linting
 actionlint
@@ -236,50 +230,39 @@ vllm/grpc/vllm_engine_pb2.py
 vllm/grpc/vllm_engine_pb2_grpc.py
 vllm/grpc/vllm_engine_pb2.pyi
 
-# Downloaded wheels and data
-_wheels/
-sharegpt.json
-data/quality/
-
-# Generated results
-results/
-logs/
-
-# Documentation is local only
-/docs/
-
-# Ignore all scripts by default
-/scripts/*
-
-# Track maintained evaluation scripts
-!/scripts/evaluation/
-!/scripts/evaluation/**
-
-# Track reproducible regression and performance anchor runners
-!/scripts/regression/
-!/scripts/regression/**
-
-# Track maintained quality scripts
-!/scripts/quality/
-!/scripts/quality/**
-
-# Track maintained benchmark infrastructure
-!/scripts/benchmarks/
-!/scripts/benchmarks/**
-
-# Keep historical LongBench scripts local only
-/scripts/quality/longbench/legacy/
-
-# Keep paper draft local only
+# Local downloads, model snapshots and experiment outputs
+/_wheels/
+/models/
+/checkpoints/
+/data/quality/
+/data/workloads/
+/data/sharegpt.json
+/sharegpt.json
+/results/
+/logs/
+/mi355x_eval/
 /paper/
 
-# Re-apply generated Python exclusions after directory allow rules.
-**/__pycache__/
-*.py[cod]
+# Archived experiment records and machine-specific sweep configurations
+/scripts/evaluation/mi355x/*_zh.md
+/scripts/evaluation/mi355x/*_FREEZE_DECISION.md
+/scripts/evaluation/mi355x/ELASTICKV_MOE_EP1_LIVELOCK_FORENSICS.md
+/configs/quality/longbench/rescue/
+/scripts/quality/longbench/PHASE[23].md
+/scripts/quality/longbench/phase[23]_plan.json
 
-# MI355X canonical evaluation archive (mi355x_eval/): the archived research artifacts
-# are .csv / .log files that the global "Results" rules above would hide.  The archive
-# is data, not a run output directory, and its manifest.json lists every file, so the
-# whole directory is exempted here (narrow, path-scoped).
-!/mi355x_eval/
-!/mi355x_eval/**
+# Unpublished local helpers from the original checkout
+/scripts/quality/longbench/legacy/
+/scripts/aggregate_benchmark_repeats.py
+/scripts/inspect_triton_cache_resources.py
+/scripts/run_benchmark_repeat.sh
+/scripts/run_daily_benchmark.sh
+/scripts/run_daily_random_bench.sh
+/scripts/run_daily_random_bench_test.sh
+/scripts/run_exp_sweep.sh
+/scripts/run_quick_start_benchmark.sh
+/scripts/run_sharegpt.sh
+/scripts/start_daily_benchmark_server.sh
+/scripts/start_daily_benchmark_server_test.sh
+/scripts/start_quick_start_server.sh
+/scripts/start_sharegpt_server.sh

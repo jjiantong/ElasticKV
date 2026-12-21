@@ -9,15 +9,20 @@ import pytest
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 
-from scripts.quality.longbench.config import resolve_config
+from scripts.quality.longbench.config import resolve_config, selected_tasks
 
-CONFIG = ROOT / "configs/quality/longbench/experiment.yaml"
+CONFIG = ROOT / "configs/quality/longbench/experiment_full_21.yaml"
 
 
 @pytest.fixture
 def config(tmp_path):
     value = copy.deepcopy(
-        resolve_config(CONFIG, "llama31_8b_instruct", "native_fp16")
+        resolve_config(CONFIG, "llama31_8b_instruct", "elastickv")
+    )
+    # Small synthetic fixtures use raw prompts and a subset of the official tasks.
+    value["experiment"]["prompt_policy"] = "official_raw"
+    value["suite"]["tasks"] = selected_tasks(
+        value, ["narrativeqa", "qasper", "multifieldqa_en", "triviaqa"]
     )
     value["model"].update(
         id="fixture_model", model_id="fixture/model", tokenizer_id="fixture/tokenizer"

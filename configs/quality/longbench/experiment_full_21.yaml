@@ -1,7 +1,6 @@
 schema_version: 1
 
-# Generic standard LongBench v1 full-suite entry point. Additional system
-# matrices remain an explicit choice for later experiments.
+# The mode labels the external server. Start it separately with matching settings.
 experiment:
   id: longbench_full21_standard_quality
   display_name: LongBench Standard Full-21 Quality Evaluation
@@ -14,10 +13,7 @@ experiment:
     qwen3_8b:
       enable_thinking: false
   modes:
-    native_fp16: modes/native_fp16.yaml
-    native_fp8_e5m2: modes/native_fp8_e5m2.yaml
-    native_fp8_e4m3: modes/native_fp8_e4m3.yaml
-    all_base: modes/all_base.yaml
+    elastickv: modes/elastickv.yaml
 
 generation:
   temperature: 0.0

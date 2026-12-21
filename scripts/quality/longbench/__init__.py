@@ -1,1 +1,1 @@
-"""LongBench Phase 1 quality regression pipeline."""
+"""LongBench v1 quality regression pipeline."""

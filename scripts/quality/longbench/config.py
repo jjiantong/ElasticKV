@@ -8,20 +8,8 @@ from typing import Any
 
 import yaml
 
-TASKS = (
-    "narrativeqa",
-    "qasper",
-    "multifieldqa_en",
-    "2wikimqa",
-    "qmsum",
-    "triviaqa",
-    "passage_count",
-    "passage_retrieval_en",
-)
-
 # Standard LongBench v1 task order from THUDM/LongBench pred.py at
-# 2e00731f8d0bff23dc4325161044d0ed8af94c1e.  TASKS remains the historical
-# selected-8 suite so existing imports and resolved configurations stay stable.
+# 2e00731f8d0bff23dc4325161044d0ed8af94c1e.
 OFFICIAL_TASKS = (
     "narrativeqa",
     "qasper",
@@ -310,7 +298,7 @@ def resolve_config(path: str | Path, model_name: str, mode_name: str) -> dict[st
         root["generation"], {"temperature", "top_p", "seed", "concurrency"}, "generation"
     )
     if generation["temperature"] != 0 or generation["top_p"] != 1:
-        raise ConfigError("Phase 1 requires temperature=0 and top_p=1")
+        raise ConfigError("LongBench evaluation requires temperature=0 and top_p=1")
     if not isinstance(generation["concurrency"], int) or generation["concurrency"] <= 0:
         raise ConfigError("generation.concurrency must be positive")
     client = _fields(

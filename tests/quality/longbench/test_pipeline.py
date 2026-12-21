@@ -15,8 +15,7 @@ from scripts.quality.longbench.prepare import (
 from scripts.quality.longbench.run import run_requests
 from scripts.quality.longbench.run_suite import _start_manifest
 from scripts.quality.longbench.score import score_run
-from scripts.quality.longbench.summarize import summarize
-from scripts.quality.longbench.utils import read_jsonl, write_json, write_jsonl
+from scripts.quality.longbench.utils import read_json, read_jsonl, write_jsonl
 
 from .conftest import FakeTokenizer
 
@@ -144,7 +143,6 @@ def test_external_provenance_and_two_request_pipeline(config, monkeypatch):
         for row in predictions
     )
     manifest["status"] = "success"
-    write_json(run_dir / "run_manifest.json", manifest)
     metrics = score_run(
         config,
         [task],
@@ -156,24 +154,17 @@ def test_external_provenance_and_two_request_pipeline(config, monkeypatch):
     assert metrics["tasks"][0]["score"] == 100
     assert len(read_jsonl(run_dir / "per_example_metrics.jsonl")) == 2
 
-    failed = copy.deepcopy(metrics)
-    failed["status"] = "failure"
-    failed_path = run_dir.parent / "failed" / "metrics.json"
-    write_json(failed_path, failed)
-    mismatch = copy.deepcopy(metrics)
-    mismatch["tasks"][0]["protocol_sha256"] = "other-protocol"
-    write_json(run_dir.parent / "mismatch" / "metrics.json", mismatch)
-    summary = summarize(
-        config, {task["id"]: prepared_manifest["protocol_sha256"]}
-    )
-    assert len(summary) == 1
-    assert summary[0]["request_concurrency"] == 2
-    assert summary[0]["base_ratio"] is None
-    manifest["base_ratio"] = 0.05
-    write_json(run_dir / "run_manifest.json", manifest)
-    assert summarize(config, {task["id"]: prepared_manifest["protocol_sha256"]})[
-        0
-    ]["base_ratio"] == 0.05
+    assert read_json(run_dir / "metrics.json") == metrics
+
+    # Incomplete or incompatible predictions must never produce a score.
+    path = run_dir / "predictions.jsonl"
+    write_jsonl(path, predictions[:1])
+    with pytest.raises(ValueError, match="coverage mismatch"):
+        score_run(config, [task], prepared, path, run_dir, manifest)
+    predictions[0]["protocol_sha256"] = "different-protocol"
+    write_jsonl(path, predictions)
+    with pytest.raises(ValueError, match="protocol hash mismatch"):
+        score_run(config, [task], prepared, path, run_dir, manifest)
 
 
 def test_empty_predictions_are_successful_and_score_zero(config, tmp_path):
@@ -439,11 +430,11 @@ def test_stage_all_marks_manifest_failed_when_score_fails(
             [
                 "--config", "unused",
                 "--model", "llama31_8b_instruct",
-                "--mode", "native_fp16",
+                "--mode", "elastickv",
                 "--stage", "all",
             ]
         )
-    saved = __import__("json").loads((run_dir / "run_manifest.json").read_text())
+    saved = read_json(run_dir / "run_manifest.json")
     assert saved["status"] == "failure"
     assert saved["exception"] == "RuntimeError: score failed"
     assert saved["failed_stage"] == "score"

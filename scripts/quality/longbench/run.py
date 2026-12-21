@@ -108,7 +108,6 @@ async def run_requests(
     output: str | Path,
     external_server: str | None = None,
     request_concurrency: int | None = None,
-    http_connector_limit: int | None = None,
 ) -> list[dict[str, Any]]:
     endpoint = (
         external_server or config["client"]["external_server"]
@@ -122,14 +121,9 @@ async def run_requests(
     if not isinstance(concurrency, int) or concurrency <= 0:
         raise ValueError("request concurrency must be a positive integer")
     semaphore = asyncio.Semaphore(concurrency)
-    client_options = {}
-    if http_connector_limit is not None:
-        if type(http_connector_limit) is not int or http_connector_limit <= 0:
-            raise ValueError("HTTP connector limit must be a positive integer")
-        client_options["connector"] = aiohttp.TCPConnector(limit=http_connector_limit)
     tasks_by_id = {task["id"]: task for task in config["suite"]["tasks"]}
     calls = []
-    async with aiohttp.ClientSession(timeout=timeout, **client_options) as session:
+    async with aiohttp.ClientSession(timeout=timeout) as session:
         for task_id, (rows, manifest) in prepared.items():
             for row in rows:
                 calls.append(

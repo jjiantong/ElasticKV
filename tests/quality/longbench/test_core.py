@@ -34,8 +34,6 @@ from scripts.quality.longbench.run import build_request_payload
 
 from .conftest import CONFIG, FakeTokenizer
 
-FULL_CONFIG = CONFIG.parent / "experiment_full_21.yaml"
-
 
 class PolicyTokenizer:
     def __init__(self, chat_ids=(101, 102, 103), error=None):
@@ -112,9 +110,7 @@ def _examples(count):
     ]
 
 
-def test_prompt_policy_defaults_to_raw_and_keeps_encode(config):
-    resolved = resolve_config(CONFIG, "llama31_8b_instruct", "native_fp16")
-    assert resolved["experiment"]["prompt_policy"] == "official_raw"
+def test_raw_prompt_policy_keeps_encode(config):
     tokenizer = PolicyTokenizer()
     task = copy.deepcopy(config["suite"]["tasks"][1])
     task["prompt"] = "{context} {input}"
@@ -141,7 +137,7 @@ def test_chat_policy_uses_template_and_separate_path(config):
 
 
 def test_qwen_full21_chat_template_disables_thinking():
-    config = resolve_config(FULL_CONFIG, "qwen3_8b", "native_fp16")
+    config = resolve_config(CONFIG, "qwen3_8b", "elastickv")
     tokenizer = QwenPolicyTokenizer(chat_ids=(9, 8, 7))
     task = copy.deepcopy(
         next(t for t in config["suite"]["tasks"] if t["id"] == "qasper")
@@ -161,7 +157,7 @@ def test_qwen_full21_chat_template_disables_thinking():
 
 
 def test_qwen_full21_no_chat_task_stays_raw():
-    config = resolve_config(FULL_CONFIG, "qwen3_8b", "native_fp16")
+    config = resolve_config(CONFIG, "qwen3_8b", "elastickv")
     tokenizer = QwenPolicyTokenizer(error=AssertionError("chat template called"))
     task = copy.deepcopy(next(t for t in config["suite"]["tasks"] if t["id"] == "trec"))
     task["prompt"] = "{input}"
@@ -206,7 +202,9 @@ def test_chat_policy_middle_truncates_raw_prompt_before_wrapper(config):
 
 def test_triviaqa_uses_official_no_chat_path(config):
     config["experiment"]["prompt_policy"] = "model_chat_template"
-    task = copy.deepcopy(config["suite"]["tasks"][5])
+    task = copy.deepcopy(
+        next(t for t in config["suite"]["tasks"] if t["id"] == "triviaqa")
+    )
     task["prompt"] = "{context}"
     task["max_prompt_tokens"] = 2
     examples = [{"context": "1", "answers": ["answer"]}]
