@@ -11,10 +11,9 @@ Official implementation of our paper (**ICLR 2027**):
 ElasticKV is a mixed-fidelity KV runtime for LLM serving. The key idea is that **target KV fidelity need not gate execution**. Under GPU memory pressure, ElasticKV allows requests to continue executing with compact *BASE* KV states and asynchronously restores them to *TARGET* fidelity when resources become available.
 
 
-[**Overview**](#overview) 
-| [**Installation**](#installation) 
-| [**Quick Start (First Example)**](#quick-start) 
-| [**Running Under KV Cache Pressure**](#running-under-kv-cache-pressure) 
+[**Installation**](#installation) 
+| [**Quick Start**](#quick-start) 
+| [**Running Under Pressure**](#running-under-kv-cache-pressure) 
 | [**Evaluation**](#evaluation)
 | [**Supported Configurations**](#supported-configurations)
 | [**Citation**](#citation)
@@ -205,8 +204,6 @@ ElasticKV currently supports:
 - Internal multiprocessing data parallelism (DP).
 
 Each DP replica maintains its own CPU KV offloading budget, shared across its TP ranks.
-
-The current implementation does not support static FP8 KV caches within the ElasticKV runtime, MLA, prefix caching, hybrid KV cache management, the V2 model runner, pipeline parallelism, context parallelism, expert parallelism, or EPLB.
 
 ## Citation
 
